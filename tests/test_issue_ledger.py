@@ -120,6 +120,7 @@ class World:
 
     def urlopen(self, request: Any, *, absent_ok: bool) -> io.BytesIO:
         assert absent_ok
+        self.asked.append(request.full_url)
         place = re.search(r"/repos/example/(\w+)/issues/(\d+)$", request.full_url)
         assert place
         key = (place[1], int(place[2]))
@@ -657,8 +658,9 @@ def test_an_ended_record_claim_reads_a_finished_issue_or_an_old_row_again(
     world.add("a", 4)
     pull = world.add("a", 3, body="Closes #1", pull=True)
     settings = with_records(("shipru", "claims.json"))
-    write_record("claims.json", {"ran_at": iso(world.now + timedelta(hours=1, minutes=30)), "rows": []})
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": []})
     ledger.run(settings=settings)
+    world.now += timedelta(minutes=10)
     world.label(done, "started")
     world.close(pull, merged=True)
     world.close(done)
@@ -666,7 +668,7 @@ def test_an_ended_record_claim_reads_a_finished_issue_or_an_old_row_again(
     world.say(dropped, "Not needed any more.")
     world.close(dropped, reason="not_planned")
     ended = world.now + timedelta(minutes=30)
-    write_record("claims.json", {"ran_at": iso(world.now + timedelta(hours=1, minutes=30)), "rows": [
+    write_record("claims.json", {"ran_at": iso(ended), "rows": [
         {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": iso(ended)},
         {"table": "issue", "item": "example/a#2", "taken": iso(world.now), "ended": iso(ended)},
         {"table": "issue", "item": "example/a#4", "taken": iso(world.now - timedelta(hours=1)),
@@ -675,7 +677,7 @@ def test_an_ended_record_claim_reads_a_finished_issue_or_an_old_row_again(
     assert second["books"].state == "ok"
     assert {name: row[0] for name, row in ledger.items().items()} == {"a#1": "done", "a#2": "dropped"}
     # The finished issues are done and dropped, and a new ended row is not a claim; an old ended row is not either.
-    write_record("claims.json", {"ran_at": iso(world.now + timedelta(hours=1, minutes=30)), "rows": [
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
         {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": iso(world.now + timedelta(minutes=30))},
         {"table": "issue", "item": "example/a#2", "taken": iso(world.now), "ended": iso(world.now + timedelta(minutes=30))},
         {"table": "issue", "item": "example/a#4", "taken": iso(world.now - timedelta(hours=1)),
@@ -684,7 +686,7 @@ def test_an_ended_record_claim_reads_a_finished_issue_or_an_old_row_again(
     third = ledger.run(settings=settings)
     assert third["books"].state == "ok"
     assert {name: row[0] for name, row in ledger.items().items()} == {"a#1": "done", "a#2": "dropped"}
-    assert not [path for path in world.asked if "/timeline" in path and ("/1/" in path or "/2/" in path or "/4/" in path)]
+    assert not [path for path in world.asked if re.search(r"/a/issues/[124](?:/|$)", path)]
 
 
 @mock_aws

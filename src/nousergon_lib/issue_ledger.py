@@ -5,11 +5,12 @@ reports to it, so a worker that stops can't lose an issue.
 
 **What enters.** An issue with a start label, an assignee, a pull request that names it with a closing keyword or on a
 ``Tracker:`` line, or a claim in a work queue (``claims``) or in a tool's record in the bucket (``claim_records``). A
-record enters an issue from when it was taken, whether or not the program still holds it, with no label or person
-needed. An open pull request that names no open issue enters by itself. A closed sub-issue of a track (an issue of
-``track_repository`` with a label ``track:<name>``) that nothing started enters with its close, so that its proof is
-looked for too; one closed as not planned stays out. The authors in ``ignored_authors`` are left out. The first run
-takes every open issue whose history holds such a start; an issue that closed before that run stays out.
+record starts an issue at ``taken`` without a label or person. Claims that ended since the last run count too, unless
+the ledger already marked the issue done or dropped. An open pull request that names no open issue enters by itself.
+A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>``) that nothing started
+enters with its close, so that its proof is looked for too; one closed as not planned stays out. The authors in
+``ignored_authors`` are left out. The first run takes every open issue whose history holds such a start; an issue that
+closed before that run stays out.
 
 **Where an item stands** is worked out from its whole GitHub history, so a missed event repairs itself. A run reads the
 history of each item that is in progress or that something touched since the last run. The first run of each UTC day
@@ -803,8 +804,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                       and (found := reading.things.get(key) or github.one(key)) and found.merged), None)
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
-        claim = item_claims
-        begun = starts(item, past, named, claim, settings, row.started if row else None)
+        if (item.key in frozen_keys and row is not None and row.state not in ENDED and item.is_open
+                and not _holding(item, named, item_claims, settings)[0]):
+            return []
+        begun = starts(item, past, named, item_claims, settings, row.started if row else None)
         if not begun and item.closed and not item.not_planned and item.parent and _track(item, settings):
             track = reading.things.get(item.parent) or github.one(item.parent)
             if track and is_track(track, settings):
@@ -815,11 +818,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, claim, begun, proof, settings, now)
-        other_held = _holding(item, named, item_claims, settings)[0]
-        if (item.key in frozen_keys and row is not None and row.state not in ENDED and not other_held
-                and item.is_open):
-            return []
+            to = stand(item, past, named, item_claims, begun, proof, settings, now)
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
