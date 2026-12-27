@@ -53,6 +53,7 @@ from nousergon_lib.spend.models import (
     DeepInfraSource,
     Document,
     LastRead,
+    PublishedBalanceSource,
     RecordedBalanceSource,
     Row,
     SpendConfig,
@@ -165,8 +166,8 @@ def measure(
     stored_balances = {row.key: row for row in stored.balances} if stored else {}
     balances: dict[str, BalanceRow] = {}
     for source in config.balances:
-        if isinstance(source, DeepInfraBalanceSource):
-            balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret)
+        if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
+            balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
     document = Document(
         period=_period(now),
@@ -231,7 +232,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "step": "config",
                     "error": config_refusal(
-                        exc, SpendConfig, DeepInfraSource, DeepInfraBalanceSource, RecordedBalanceSource
+                        exc,
+                        SpendConfig,
+                        DeepInfraSource,
+                        DeepInfraBalanceSource,
+                        PublishedBalanceSource,
+                        RecordedBalanceSource,
                     ),
                 }
             ),

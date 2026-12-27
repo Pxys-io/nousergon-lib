@@ -20,23 +20,28 @@ condition stands.
 
   Known limit: a top-up smaller than the spend between two readings shows only as a smaller fall, so balances
   alone cannot see it and the burn reads low for that interval. The floor still catches a credit near empty.
+* ``published_balance`` reads a balance that another job publishes in S3, at the time that job read it, and
+  measures the burn the same way. A publisher that stops leaves its last reading, which turns unknown after
+  ``max_unread_hours``.
 * ``recorded_balance`` is for a credit no key we hold can read. What is left now is the recorded balance less
   the recorded burn since it was read. It is ``unknown`` once the record is older than ``max_record_days``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement
-from nousergon_lib.spend.meters import Secret, deepinfra_balance
+from nousergon_lib.spend.meters import Secret, deepinfra_balance, published_balance
 from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
     BalanceSource,
     DeepInfraBalanceSource,
+    PublishedBalanceSource,
     RecordedBalanceSource,
     SpendError,
 )
@@ -50,14 +55,29 @@ def _reason(exc: Exception) -> str:
 
 
 def read_balance(
-    source: DeepInfraBalanceSource, before: BalanceRow | None, now: datetime, secret: Secret
+    source: DeepInfraBalanceSource | PublishedBalanceSource,
+    before: BalanceRow | None,
+    now: datetime,
+    secret: Secret,
+    fetch: Callable[[str], bytes] | None = None,
 ) -> BalanceRow:
-    """This run's row: the stored readings of the burn window, and this run's when it could be read."""
+    """This run's row: the stored readings of the burn window, and this run's when it could be read. A
+    published balance is read at the publisher's own time, and a reading no newer than the last is not kept
+    again, so a publisher that stopped ages into unknown instead of looking current."""
     kept = [reading for reading in (before.readings if before else []) if now - reading.at <= source.burn_days * DAY]
     error = None
     try:
-        usd, suspended = deepinfra_balance(source, secret)
-        kept.append(BalanceReading(at=now, usd=usd, suspended=suspended))
+        if isinstance(source, PublishedBalanceSource):
+            if fetch is None:
+                raise SpendError("no S3 reader was given")
+            usd, at = published_balance(source, fetch)
+            if at > now:
+                raise SpendError(f"{source.at_field} is later than this run")
+            if not kept or at > kept[-1].at:
+                kept.append(BalanceReading(at=at, usd=usd, suspended=False))
+        else:
+            usd, suspended = deepinfra_balance(source, secret)
+            kept.append(BalanceReading(at=now, usd=usd, suspended=suspended))
     except Exception as exc:  # noqa: BLE001 - one unreadable balance must not hide another line
         error = _reason(exc)
     since = None
@@ -109,7 +129,10 @@ def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bo
     return "ok", detail
 
 
-def state_deepinfra(source: DeepInfraBalanceSource, row: BalanceRow | None, now: datetime) -> Measurement:
+def state_deepinfra(
+    source: DeepInfraBalanceSource | PublishedBalanceSource, row: BalanceRow | None, now: datetime
+) -> Measurement:
+    """The state of a balance read each run: DeepInfra's own, or one another job publishes."""
     key = f"balance:{source.line}"
     last = row.readings[-1] if row and row.readings else None
     if last is None:
