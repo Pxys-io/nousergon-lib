@@ -794,12 +794,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             row = rows[item_id]
             gone = Stand(WAITING, now, f"missing@{now.isoformat()}", MISSING)
             return moves(row, item_id, row.key, row.kind, row.track, row.pulls, Event("", row.at, None), gone)
-        if item.key.repo in shut:  # where it is now: a transfer out of the repository before its archive is followed
-            if row is None or row.state in ENDED:
-                return []
-            shelved = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=row.owner,
-                            evidence=f"https://github.com/{item.key.repo}")
-            return moves(row, item_id, item.key, row.kind, row.track, row.pulls, Event("", row.at, None), shelved)
+        # Judged where it is now, so a transfer out of the repository before its archive is followed.
+        archived_now = item.key.repo in shut
+        if archived_now and (row is None or row.state in ENDED):
+            return []
         item_claims = by_key.get(item.key, [])
         past = history(github.pages(f"/repos/{item.key.repo}/issues/{item.key.number}/timeline?per_page=100"), settings)
         naming = {pull.key: pull for pull in past.pulls if item.key in pull.names}
@@ -832,6 +830,9 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
             to = stand(item, past, named, item_claims, begun, proof, settings, now)
+        if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
+            to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
+                       evidence=f"https://github.com/{item.key.repo}")
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 

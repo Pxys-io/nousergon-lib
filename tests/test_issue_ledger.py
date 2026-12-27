@@ -202,13 +202,17 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
 
 
 def test_an_archived_repository_keeps_its_unfinished_items_open_on_the_books_forever(world: World, ledger: Ledger) -> None:
-    left = world.add("b", 1)
-    world.label(left, "started")
-    assert ledger.run()["in_progress"].value == 1
+    left, finished = world.add("b", 1), world.add("b", 2)
+    for item in (left, finished):
+        world.label(item, "started")
+    assert ledger.run()["in_progress"].value == 2
+    world.say(finished, "Seen working: https://runs.example/42")
+    world.close(finished)
     world.archived.add("b")
     after = ledger.run()
-    assert (after["books"].state, after["in_progress"].value, after["dropped"].value) == ("ok", 0, 1)
+    assert (after["books"].state, after["in_progress"].value, after["dropped"].value, after["done"].value) == ("ok", 0, 1, 1)
     assert ledger.items()["b#1"] == ("dropped", None, "https://github.com/example/b")
+    assert ledger.items()["b#2"] == ("done", None, "https://runs.example/42")
     world.add("a", 3, body="Fixes example/b#1", pull=True)
     asked = len(world.asked)
     assert ledger.run()["in_progress"].value == 1  # the new pull request alone, not b#1 again
