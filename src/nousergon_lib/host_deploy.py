@@ -98,6 +98,7 @@ from typing import Annotated, TypeVar, cast
 import yaml
 from pydantic import (
     AfterValidator,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
@@ -377,6 +378,23 @@ class ProductList(_Section):
     products: Annotated[tuple[PlainPath, ...], Field(min_length=1)]
 
 
+class LogAgent(_Section):
+    #: The tracked CloudWatch agent configuration, relative to the repository root.
+    config: Path
+    #: Service names the agent need not collect, by `fnmatch` pattern, each with a reason.
+    left_out: dict[str, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = {}
+
+
+class _JournalEntry(BaseModel):
+    units: tuple[str, ...] = ()
+
+
+class _AgentConfig(BaseModel):
+    collect_list: tuple[_JournalEntry, ...] = Field(
+        default=(), validation_alias=AliasPath("logs", "logs_collected", "journald", "collect_list")
+    )
+
+
 class RepositorySettings(_Section):
     """What `check-repository` is given, in a file at the repository's root."""
 
@@ -389,6 +407,8 @@ class RepositorySettings(_Section):
     artifact_registry: Path | None = None
     #: Operator-owned keys such as recovery or remediation.
     artifact_registry_extra_keys: tuple[str, ...] = ()
+    #: Require the agent to collect every service a product brings, except those explicitly left out.
+    log_agent: LogAgent | None = None
     #: The alarm of every product without one of its own.
     deploy_alarm: Path | None = None
     #: The host's nginx sites, loaded together in this order, and its cloud-config files (`host_files`). A pattern may
@@ -468,7 +488,7 @@ def _is_lock(name: str) -> bool:
     return any(fnmatch.fnmatchcase(Path(name).name, kind) for kind in ("*.lock", "*.lock.*", "*-lock.*"))
 
 
-S = TypeVar("S", bound=_Section)
+S = TypeVar("S", bound=BaseModel)
 
 
 def _document(config: Path) -> object:
@@ -875,6 +895,26 @@ def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> li
     return problems
 
 
+def _log_coverage(agent: LogAgent, config: _AgentConfig, brings: Mapping[Path, list[str]]) -> list[str]:
+    patterns = [pattern for entry in config.collect_list for pattern in entry.units]
+    problems: list[str] = []
+    used: set[str] = set()
+    for folder, units in sorted(brings.items()):
+        for unit in units:
+            if not unit.endswith(".service"):
+                continue
+            allowed = {key for key in agent.left_out if fnmatch.fnmatchcase(unit, key)}
+            used.update(allowed)
+            if not allowed and not any(fnmatch.fnmatchcase(unit, pattern) for pattern in patterns):
+                problems.append(
+                    f"{folder}: {unit} has no log coverage: add it to journald.collect_list[].units in {agent.config}"
+                    " or to log_agent.left_out with a reason"
+                )
+    for key in sorted(agent.left_out.keys() - used):
+        problems.append(f"log_agent.left_out: {key} allowed nothing; remove it")
+    return problems
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -888,6 +928,12 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
         if most is not None and (words := len((repository / name).read_text(encoding="utf-8").split())) > most:
             problems.append(f"{name}: {words} words, at most {most} here")
+    agent_config = None
+    if settings.log_agent is not None:
+        path = settings.log_agent.config
+        if str(path) not in tracked or not (repository / path).is_file():
+            raise Refused(f"log_agent.config: {path} is missing or not tracked")
+        agent_config = _validated(_AgentConfig, _document(repository / path), str(path))
     if settings.artifact_registry is not None:
         try:
             document = safe_load_unique((repository / settings.artifact_registry).read_text(encoding="utf-8"))
@@ -967,6 +1013,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for folder in brings:  # includes skipped products and excludes failed ones
             with suppress(OSError, UnicodeError, Refused):
                 deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
+        if settings.log_agent is not None and agent_config is not None:
+            problems += _log_coverage(settings.log_agent, agent_config, brings)
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
