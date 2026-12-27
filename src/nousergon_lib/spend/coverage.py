@@ -28,6 +28,7 @@ from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.spend.values import code as _code
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -94,10 +95,6 @@ def load_names_file(path: Path) -> list[str]:
     if not all(isinstance(item, str) and item.strip() for item in items):
         raise ValueError("names file must be a JSON list of non-empty strings")
     return [cast(str, item) for item in items]
-
-
-def _code(exc: ClientError) -> str:
-    return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
 
 
 def _m(key: str, state: Literal["ok", "attention", "unknown"], detail: str, now: datetime) -> Measurement:
