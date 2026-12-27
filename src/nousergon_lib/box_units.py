@@ -40,6 +40,12 @@ unit's own user, gives no search to its group or others and carries no ACL: no o
 file exposes nothing. An unknown record names each unit, file and reason it could not measure. The values are compared in memory only; the
 finding names the unit and the kind.
 
+With ``log_agent_config``, the path of the Amazon CloudWatch agent's JSON file, a third measurement, ``unit-logs``, is
+``attention`` when a service's name fits none of the file's journald selections, so what it writes never leaves the host.
+A selection is a ``collect_list`` entry with ``include`` filters that match on the unit's name in the entry, such as
+``"(_SYSTEMD_)?UNIT":"(example-|other)``. An entry with ``units`` is none: journalctl settles those patterns when the agent
+starts, and a unit whose first line comes later is left out.
+
 Command lines, environments and unit text are never printed or stored: one JSON line per
 step names only a count and a state.
 """
@@ -119,6 +125,8 @@ class Config(CheckSettings):
     unit_paths: Annotated[list[Annotated[str, StringConstraints(pattern=r"^/(?:.*/)?$")]], Field(min_length=1)]
     #: Keys whose value names a credential held elsewhere, never the credential itself.
     pointer_keys: list[Nonempty] = Field(default_factory=list)
+    #: The log agent's own file on this host. Without it, whether a unit's lines are sent is not measured.
+    log_agent_config: Path | None = None
 
 
 class Row(BaseModel):
@@ -433,6 +441,29 @@ def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool
                        final_at=now, condition="unit_secrets" if named else None, pages=True)
 
 
+def _logs_measurement(agent_config: Path, document: Document, now: datetime, max_age: timedelta) -> Measurement:
+    """Whether the log agent selects every service by name; a file that can't be read leaves it unknown."""
+    state: Literal["ok", "attention", "unknown"] = "unknown"
+    try:
+        entries = json.loads(agent_config.read_text(encoding="utf-8"))["logs"]["logs_collected"]["journald"]["collect_list"]
+        selections = [
+            [re.compile(found["expression"]) for found in entry.get("filters", []) if found["type"] == "include"]
+            for entry in entries if "units" not in entry]
+        unsent = [row.unit for row in document.rows if row.kind == "service" and not any(
+            chosen and all(found.search(f'"UNIT":"{row.unit}"') for found in chosen) for chosen in selections)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error) as exc:
+        detail = f"the log agent's file could not be read: {failure_location(exc)}"
+    else:
+        if unsent:
+            state, detail = "attention", "the log agent leaves out: " + ", ".join(unsent)
+        elif document.rows:
+            state, detail = "ok", "the log agent selects every service"
+        else:
+            detail = "no units found"
+    return Measurement(key="unit-logs", state=state, detail=detail, observed_at=now, max_age=max_age, final_at=now,
+                       condition="unit_logs" if state == "attention" else None)
+
+
 def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Measurement]:
     """One snapshot, its completeness verdict and the credential verdict; a missing block never looks healthy."""
     host = _host()
@@ -476,7 +507,10 @@ def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
         _log("published", units=len(document.rows))
     else:
         print(document.model_dump_json(), flush=True)
-    return [measured, secrets]
+    if config.log_agent_config is None:
+        return [measured, secrets]
+    return [measured, secrets, _logs_measurement(config.log_agent_config, document, now,
+                                                 timedelta(minutes=config.cadence_minutes))]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -487,7 +521,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     config, publish = loaded
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     return run_check(
-        config.check_id, lambda: measure(config, now, publish), label="Host units", expected=("systemd-read", "unit-secrets"),
+        config.check_id, lambda: measure(config, now, publish), label="Host units",
+        expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ())),
         bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
         publish=publish,
     )

@@ -427,3 +427,25 @@ def test_a_file_this_check_cannot_reach_is_healthy_only_behind_a_directory_only_
     if state == "unknown":  # the record names the unit to look at, so nobody has to rerun the check to find it
         assert secrets.detail.startswith(f"not measured: example-worker@one.service: {hidden} ")
         assert "behind" in secrets.detail or "ACL" in secrets.detail
+
+
+@pytest.mark.parametrize(("entry", "state"), [
+    ({"filters": [{"type": "exclude", "expression": "token"}, {"type": "include", "expression": '"(_SYSTEMD_)?UNIT":"example-'}]}, "ok"),
+    ({"filters": [{"type": "include", "expression": '"(_SYSTEMD_)?UNIT":"example-job'}]}, "attention"),
+    ({"units": ["example-*"]}, "attention"),  # settled at the agent's start, so a later unit is left out
+    ({"matches": [{"MESSAGE_ID": "0123"}]}, "attention"),  # failures only, not what a unit writes
+    ({"filters": [{"type": "include", "expression": "("}]}, "unknown"),
+])
+def test_a_service_whose_lines_the_log_agent_leaves_out_is_a_finding(
+    host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    entry: dict[str, object], state: str,
+) -> None:
+    """2026-12-27: after a move to a new machine 31 running services had no line in the log group, and nothing said so."""
+    agent = tmp_path / "agent.json"
+    agent.write_text(json.dumps({"logs": {"logs_collected": {"journald": {"collect_list": [entry]}}}}), encoding="utf-8")
+    recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", RUNNING + "\n\n" + FINISHED)
+    *_, logs = box_units.measure(CONFIG.model_copy(update={"log_agent_config": agent}), NOW, publish=False)
+    _ = capsys.readouterr()
+    assert (logs.key, logs.state) == ("unit-logs", state)
+    if state == "attention":
+        assert "example-worker@one.service" in logs.detail
