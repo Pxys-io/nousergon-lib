@@ -448,10 +448,14 @@ def _logs_measurement(agent_config: Path, document: Document, complete: bool, no
     try:
         entries = json.loads(agent_config.read_text(encoding="utf-8"))["logs"]["logs_collected"]["journald"]["collect_list"]
         selections = [
-            [re.compile(found["expression"]) for found in entry.get("filters", []) if found["type"] == "include"]
+            [(re.compile(found["expression"]), found["type"] == "include") for found in entry.get("filters", [])]
             for entry in entries if not {"units", "matches"} & set(entry)]
-        unsent = [row.unit for row in document.rows if row.kind == "service" and not any(
-            chosen and all(found.search(f'"_SYSTEMD_UNIT":"{row.unit}"') for found in chosen) for chosen in selections)]
+        # The agent tries its filters on the whole entry, one JSON object a line.
+        lines = {row.unit: json.dumps({"_SYSTEMD_UNIT": row.unit}, separators=(",", ":"))
+                 for row in document.rows if row.kind == "service"}
+        unsent = [unit for unit, line in lines.items() if not any(
+            any(include for _, include in chosen) and all(bool(found.search(line)) is include for found, include in chosen)
+            for chosen in selections)]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error) as exc:
         detail = f"the log agent's file could not be read: {failure_location(exc)}"
     else:
