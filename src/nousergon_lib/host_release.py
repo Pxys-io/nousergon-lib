@@ -24,7 +24,9 @@ A candidate is proven in two phases, as Kubernetes separates `progressDeadlineSe
 `minReadySeconds`: readiness is observed at once and retried until `health_seconds` have elapsed,
 then the ready workers are soaked for `soak_seconds` (the same `health_seconds` when unset), and
 must still be the same process with the same links. Readiness that arrives within its deadline is
-not rolled back for having been slow.
+not rolled back for having been slow. Every later run gives a program that runs the same
+`health_seconds` to answer, as Kubernetes' `failureThreshold` lets a probe fail more than once; a stopped
+worker or a changed unit is repaired at once.
 
 A release that goes bad after it was proven is watched for the time its configuration names
 (`Watch`): when two runs in a row end with its workers or its health
@@ -1204,25 +1206,28 @@ class Deployer:
             raise Unproven("health.report names another release than the current one")
         return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
 
-    def prove(self, release: Path) -> float:
-        """Record `release` as proven: ready within `health_seconds`, then the same units, enabled by
-        the same links, and the same worker invocations after `soak_seconds` (or `health_seconds`
-        when unset). Returns how many seconds readiness took."""
-        pin = self.pin(release)
-        limit = pin.health_seconds
+    def ready(self, release: Path, limit: float, *at_once: type[Unproven]) -> tuple[Proof, float]:
+        """The first proof `release` gives within `limit` seconds, and how long it took. What `at_once`
+        names is raised at once: waiting cannot mend it."""
         started = self.clock()
         while True:
             try:
-                first = self.observe(release)
-                break
-            except Drift:
+                return self.observe(release), self.clock() - started
+            except at_once:
                 raise
             except Unproven as failure:
                 elapsed = self.clock() - started
                 if elapsed >= limit:
                     raise failure
                 self.sleep(min(5, limit - elapsed))
-        ready_after = self.clock() - started
+
+    def prove(self, release: Path) -> float:
+        """Record `release` as proven: ready within `health_seconds`, then the same units, enabled by
+        the same links, and the same worker invocations after `soak_seconds` (or `health_seconds`
+        when unset). Returns how many seconds readiness took."""
+        pin = self.pin(release)
+        limit = pin.health_seconds
+        first, ready_after = self.ready(release, limit, Drift)
         soak = limit if pin.soak_seconds is None else pin.soak_seconds
         self.sleep(soak)
         last = self.observe(release)
@@ -1581,7 +1586,10 @@ class Deployer:
         boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
         root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
-            seen = self.observe(release)
+            # A running program may be too busy to answer once. It gets as long as it gets to start.
+            seen, late = self.ready(release, self.pin(release).health_seconds, Drift, Stopped)
+            if late >= 5:
+                self.log("health", "answered_late", release=release.name, seconds=round(late, 1))
             live = True
             if proven is None or (proven.release, proven.links) != (release.name, seen.links):
                 raise Drift("the units are not installed as last proven")

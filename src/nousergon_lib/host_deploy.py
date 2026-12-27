@@ -197,7 +197,7 @@ class Metric(_Section):
 class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
-    #: How long a release may take to become ready.
+    #: How long a release may take to become ready, and later, on each run, a busy one to answer.
     seconds: float = Field(default=120, gt=0, le=900)
     #: How long the release must stay ready after it becomes ready; without it, `seconds`.
     soak_seconds: float | None = Field(default=None, gt=0, le=900)

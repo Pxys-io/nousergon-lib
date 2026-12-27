@@ -9,8 +9,8 @@ import shlex
 import shutil
 import sys
 import threading
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -215,6 +215,8 @@ class Host:
         #: The deployer's sleeps, and its monotonic clock, advanced by them and by each probe's `probe_seconds`.
         self.slept: list[float] = []
         self.now, self.probe_seconds = 0.0, 0.0
+        #: Called at each health report, before it answers.
+        self.probing: Callable[[], object] = lambda: None
         #: What the product's `in_use` command prints: release directories a reloaded worker still reads.
         self.using: list[str] = []
         #: One-shot raw reports of the readiness probe, by the release it is asked about.
@@ -369,6 +371,7 @@ class Host:
             )
         elif "health" in argv:
             self.now += self.probe_seconds
+            self.probing()
             asked = Path(os.path.realpath(argv[argv.index("--config") + 1])).parent.parent.name
             if asked in self.silent:
                 raise CommandFailed(1)
@@ -3051,6 +3054,19 @@ def test_a_held_release_pruned_from_releases_is_still_refused(tmp_path: Path) ->
     shutil.rmtree(host.root / "releases" / B)
     assert host.deploy() == ("error", "0", A)
     assert not any("--render" in line for line in host.calls) and not (host.root / "releases" / B).exists()
+
+
+@pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
+def test_a_running_worker_too_busy_to_answer_once_fails_the_deploy_job(tmp_path: Path, busy: int) -> None:
+    host = Host(tmp_path)
+    host.installs = replace(host.installs, health_seconds=60, soak_seconds=2)
+    _ = host.deploy()
+    left, began = iter([True] * busy), host.now
+    host.probing = lambda: setattr(host, "unhealthy", next(left, False))
+    with pytest.raises(deploy.Unproven) if busy == 99 else nullcontext():
+        assert host.deploy()[0] == "ok"
+    assert host.now - began == (60 if busy == 99 else 15)
+    assert not any(" restart " in call for call in host.calls)
 
 
 def test_a_failed_readiness_probe_never_logs_or_publishes_what_the_probe_printed(
