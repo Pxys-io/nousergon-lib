@@ -464,9 +464,17 @@ class Reading(BaseModel):
                     "consumption history names no storage metric, and the project's synthetic_storage_size reads "
                     "0, which Neon reports on this plan whatever the size"
                 )
-        if value <= 0 and self.endpoints:
-            raise NeonError("billed storage reads 0 for a project that has a compute: Neon did not give the figure")
+        if value <= 0:
+            raise NeonError(
+                "billed storage reads 0 or less, and a database is never empty: Neon did not give the figure"
+            )
         return value / BYTES_PER_GB
+
+    def unit(self, axis: str) -> str:
+        """Storage billed from consumption history is GB-months for the period, not a size in GB."""
+        if axis == "storage" and self.usage is not None and self.usage.storage_bytes_month() is not None:
+            return "GB-month"
+        return UNITS[axis]
 
 
 def _number(value: float | None) -> float:
@@ -502,7 +510,7 @@ def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> 
     if axis == "transfer" and reading.usage is None:
         return _grade_transfer_bound(reading, line, config)
     used = reading.used(axis)
-    unit = UNITS[axis]
+    unit = reading.unit(axis)
     billed = reading.usage is not None and (axis != "storage" or reading.usage.storage_bytes_month() is not None)
     source = (
         (", GB-months billed this period" if billed else ", project size")
@@ -685,7 +693,7 @@ def _snapshot_entry(
             continue  # no reading: left out, because readers format "used" as a number
         axes[axis] = {
             "used": round(used, 4),
-            "unit": UNITS[axis],
+            "unit": reading.unit(axis),
             "quota": lines.get(axis),
             "level": level(used, lines.get(axis), config.alert_at_percent),
         }
