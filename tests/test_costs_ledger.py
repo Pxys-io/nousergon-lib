@@ -22,7 +22,15 @@ from pydantic import ValidationError
 from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
-from nousergon_lib.costs.ledger.lines import Line, credit_split, fell_from, line_forecast, trend_daily, trend_line
+from nousergon_lib.costs.ledger.lines import (
+    Line,
+    credit_split,
+    fell_from,
+    line_forecast,
+    spend_document_lines,
+    trend_daily,
+    trend_line,
+)
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, daily_spend, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
@@ -882,6 +890,87 @@ def test_budgets_come_from_the_config_never_the_source(world: tuple[FakeS3, Fake
     run(ledger(tmp, s3, db))
     rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
     assert rows["vendor_a"]["budget_usd"] == 40.0  # the monitor said 999.0
+
+
+def test_aws_budgets_come_from_the_capability_file_and_expire_with_it(tmp_path: Path) -> None:
+    """One home for an AWS budget: a second copy, or a temporary allocation left in after its end, is refused or gone."""
+    raw = settings().model_dump(mode="json")
+    raw["aws"] |= {
+        "monthly_budget_usd": None,
+        "services": {"Example Compute": {"stopped": True}},
+        "budgets_file": "capability.yaml",
+    }
+    services: dict[str, object] = {
+        "Example Compute": {
+            "monthly_budget_usd": 40.0,
+            "temporary_allocation": {"monthly_budget_usd": 55.5, "expires": "2026-03-31"},
+        },
+        "Example Storage": {"monthly_budget_usd": 3.25},
+    }
+    capability = {
+        "check_id": "example",
+        "checks_bucket": BUCKET,
+        "cadence_minutes": 60,
+        "grace_minutes": 5,
+        "enforcement": {"loop_calls_per_day": 1000, "alert_cycle_days": 2},
+        "services": services,
+        "capability_gate": {},
+    }
+    path = tmp_path / "ledger.yaml"
+    path.write_text(json.dumps(raw))
+    (tmp_path / "capability.yaml").write_text(json.dumps(capability))
+
+    aws = cfg.load(path, date(2026, 3, 31)).aws
+    assert {k: v.monthly_budget_usd for k, v in aws.services.items()} == {
+        "Example Compute": 55.5,
+        "Example Storage": 3.25,
+    }
+    assert aws.monthly_budget_usd == 58.75
+    assert aws.services["Example Compute"].stopped
+    after = cfg.load(path, date(2026, 4, 1)).aws
+    assert after.services["Example Compute"].monthly_budget_usd == 40.0
+    assert after.monthly_budget_usd == 43.25
+
+    raw["aws"]["services"]["Exampel Storage"] = {"stopped": True}
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="no budget in budgets_file"):
+        cfg.load(path)
+    raw["aws"]["services"] = {"Example Compute": {"monthly_budget_usd": 40.0}}
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="no AWS budget is stated here"):
+        cfg.load(path)
+
+
+def test_a_providers_temporary_budget_ends_by_itself(tmp_path: Path) -> None:
+    raw = settings().model_dump(mode="json")
+    raw["providers"]["vendor_a"]["temporary_allocation"] = {"monthly_budget_usd": 90.0, "expires": "2026-03-31"}
+    path = tmp_path / "ledger.yaml"
+    path.write_text(json.dumps(raw))
+    assert cfg.load(path, date(2026, 3, 31)).providers["vendor_a"].monthly_budget_usd == 90.0
+    assert cfg.load(path, date(2026, 4, 1)).providers["vendor_a"].monthly_budget_usd == 40.0
+    del raw["providers"]["vendor_a"]["monthly_budget_usd"]
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="needs the budget that follows it"):
+        cfg.load(path)
+
+
+def test_a_metered_line_without_a_stated_budget_carries_the_spend_monitors() -> None:
+    document = {
+        "period": "2026-03",
+        "providers": [
+            {
+                "key": "metered",
+                "last_read": {"at": "2026-03-19T23:30:00+00:00", "mtd_cost_usd": 4.0, "budget_usd": 25.0},
+            }
+        ],
+    }
+
+    def budget(spec: cfg.LineSpec) -> float | None:
+        ((line, _),) = spend_document_lines(document, "2026-03", {"metered": spec})
+        return line.budget_usd
+
+    assert budget(cfg.LineSpec()) == 25.0
+    assert budget(cfg.LineSpec(monthly_budget_usd=10.0)) == 10.0
 
 
 # ----------------------------------------------------------------------------- forecast
