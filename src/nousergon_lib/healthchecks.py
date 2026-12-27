@@ -16,9 +16,10 @@ once more: one that isn't armed then is ``attention``. An update names only the 
 twice changes nothing.
 
 It never deletes, pauses or resumes a check. One that the list lacks, one that exists twice and one that is
-paused are ``attention``, for a person to settle on the project's page. So is a list longer than
-``--max-checks``, of which nothing is written. A check that is ``down`` is fine here, unless this run had to
-change its channel: the vendor alarms once, on the channel of that moment.
+paused are ``attention``, for a person to settle on the project's page. A list longer than ``--max-checks`` is
+``attention`` too, and while such a list stands, or a check the list lacks, nothing is written. A check that is
+``down`` is fine here, unless this run had to change its channel: the vendor alarms once, on the channel of that
+moment.
 
 Only checks with a ``timeout`` are supported. One that has a cron ``schedule`` when the run reads the checks is
 ``attention`` and is not written, because the vendor drops the schedule when it gets a ``timeout``. The vendor has no
@@ -180,9 +181,9 @@ def sync(project: Project, declared: Sequence[Declared], *, kind: str, most: int
         problems.append(f"{len(channels)} channels of the kind {kind}, but exactly one is needed")
     if len(declared) > most:
         problems.append(f"{len(declared)} checks are declared and {most} are allowed")
-    write = write and not problems
     if undeclared := sum(check.slug not in slugs for check in held):
         problems.append(f"{undeclared} checks are not in the list: delete them on the project's page, or declare them")
+    write = write and not problems
     found: dict[str, tuple[State, str]] = {
         PROJECT: ("attention", "; ".join(problems)) if problems else ("ok", f"one channel, {len(declared)} of {most} checks")}
     for check in declared:
