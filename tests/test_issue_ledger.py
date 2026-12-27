@@ -60,6 +60,7 @@ class World:
         self.plans: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
         self.priorities: str | None = "Not a rank: #1\n"
+        self.archived = {"past"}
 
     def add(self, repo: str, number: int, *, body: str = "", pull: bool = False) -> dict[str, Any]:
         item = {
@@ -156,7 +157,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "store_rows", lambda _id, rows, *, name="rows", **_: (
         world.plans if name == "rows" else world.merges).append(rows))
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
-        {"full_name": f"example/{name}", "name": name, "archived": name == "past"} for name in ("a", "b", "plans", "old", "past")])
+        {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
     return world
 
 
@@ -198,6 +199,21 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     assert second["proven_percent"].value == 75
     with pytest.raises(psycopg2.errors.RaiseException):
         ledger.ask("DELETE FROM nousergon.issue_move RETURNING 1")
+
+
+def test_an_archived_repository_keeps_its_unfinished_items_open_on_the_books_forever(world: World, ledger: Ledger) -> None:
+    left = world.add("b", 1)
+    world.label(left, "started")
+    assert ledger.run()["in_progress"].value == 1
+    world.archived.add("b")
+    asked = len(world.asked)
+    after = ledger.run()
+    assert (after["books"].state, after["in_progress"].value, after["dropped"].value) == ("ok", 0, 1)
+    assert ledger.items()["b#1"] == ("dropped", None, "https://github.com/example/b")
+    assert not any("/b/issues/1" in path for path in world.asked[asked:])
+    world.add("a", 3, body="Fixes example/b#1", pull=True)
+    assert ledger.run()["in_progress"].value == 1  # the new pull request alone, not b#1 again
+    assert ledger.items()["b#1"][0] == "dropped"
 
 
 def test_an_issue_whose_only_pull_request_was_abandoned_long_ago_is_lost(world: World, ledger: Ledger) -> None:

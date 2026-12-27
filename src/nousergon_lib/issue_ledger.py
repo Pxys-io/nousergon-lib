@@ -707,9 +707,16 @@ def _track(item: Thing, settings: Settings) -> str | None:
 
 def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], since: datetime | None,
              opened: datetime, claims: Iterable[Claim], settings: Settings, now: datetime,
-             pool: ThreadPoolExecutor, frozen: Iterable[Key] = ()) -> tuple[Reading, list[Move]]:
-    """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read."""
+             pool: ThreadPoolExecutor, frozen: Iterable[Key] = (),
+             archived: Iterable[str] = ()) -> tuple[Reading, list[Move]]:
+    """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read.
+
+    ``archived`` names the repositories (owner/name) that GitHub has made read-only. Nobody can finish an item there, so
+    one that has not ended is dropped, with the repository as its evidence, and is not read again.
+    """
     reading = read_lists(github, repos, since, settings, pool)
+    shut = {repo.lower() for repo in archived}
+    shelved = {row.item: row for row in rows.values() if row.state not in ENDED and row.key.repo in shut}
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
         by_key.setdefault(claim.key, []).append(claim)
@@ -743,7 +750,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                if untouched(row, reading.ids.get(row.item) or reading.things.get(row.key))}
     # Items on the ledger, found by id, by place, or by asking GitHub, which follows a move to another repository.
     homeless = {row.item: row.key for row in rows.values()
-                if row.state not in ENDED and row.item not in reading.ids and row.item not in settled}
+                if row.state not in ENDED and row.item not in reading.ids and row.item not in settled
+                and row.item not in shelved}
     asked = fetch(homeless.values())
     items: dict[str, Thing | None] = {}
     for row in rows.values():
@@ -778,7 +786,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         # the settings changed.
         news = (since is None or one.updated >= since or one.key in reading.naming or one.key in claimed
                 or one.assignees or one.labels & set(settings.start_labels))
-        if one.key not in taken and recent(one) and (alone(one) if one.is_pull else news):
+        if (one.key not in taken and one.key.repo not in shut and one.id not in shelved and recent(one)
+                and (alone(one) if one.is_pull else news)):
             items[one.id] = one
 
     def look(item_id: str) -> list[Move]:
@@ -822,7 +831,12 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
-    return reading, [move for made in pool.map(look, [item for item in items if item not in settled]) for move in made]
+    dropped = [move for row in shelved.values() for move in moves(
+        row, row.item, row.key, row.kind, row.track, row.pulls, Event("", row.started, None),
+        Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=row.owner,
+              evidence=f"https://github.com/{row.key.repo}"))]
+    return reading, dropped + [move for made in pool.map(look, [item for item in items if item not in settled | set(shelved)])
+                               for move in made]
 
 
 def read_tracks(github: GitHub, settings: Settings, now: datetime,
@@ -1041,8 +1055,10 @@ def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
 def measure(settings: Settings, check_id: str, console_schema: str, bucket: str, publish: bool,
             now: datetime) -> list[Measurement]:
     token, run_id = required_env("GITHUB_TOKEN"), uuid4().hex
-    covered = [cast("str", repo["full_name"]) for repo in org_repos(settings.org, token)
+    repos = org_repos(settings.org, token)
+    covered = [cast("str", repo["full_name"]) for repo in repos
                if not repo.get("archived") and cast("str", repo["name"]) not in settings.left_out]
+    archived = [cast("str", repo["full_name"]) for repo in repos if repo.get("archived")]
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
     since, opened, claims, last_run = None, now, [], None
@@ -1067,7 +1083,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     github = GitHub(token)
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
-        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen)
+        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
+                                 archived=archived)
         tracks = read_tracks(github, settings, now, pool)
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
