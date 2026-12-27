@@ -1,17 +1,4 @@
-"""Run identity primitives: a run id and the code sha it ran at.
-
-The same two primitives serve more than one manifest writer — a lexically
-sortable run id and a refused, never-guessed commit sha. Crucible's
-``run_manifest.v2`` writer needs them just as ``run_manifest``'s
-``data_run_manifest.v1`` writer does, and importing them from ``run_manifest``
-would couple crucible's writer to a schema module that is not its own. Hence
-this module.
-
-Neither function reads or writes anything schema-shaped: no ``schema_version``,
-no manifest field name, nothing from either contract. That is what makes this
-module safe for both writers to import directly. ``run_manifest`` re-exports
-both names unchanged, so every existing importer keeps working.
-"""
+"""Run identity: a sortable run id, and the commit that a run ran at, refused rather than guessed."""
 
 from __future__ import annotations
 
@@ -36,8 +23,7 @@ CODE_SHA_ENV = "NE_DATA_CODE_SHA"
 #: A real, non-placeholder git sha: forty lowercase hex characters, explicitly
 #: NOT the all-zero placeholder.
 _REAL_SHA_RE = re.compile(r"^(?!0{40}$)[0-9a-f]{40}$")
-#: Public name for :data:`_REAL_SHA_RE`, for modules that refuse the same shape
-#: (``run_manifest``) without re-deriving it.
+#: Public name for :data:`_REAL_SHA_RE`.
 REAL_SHA_RE = _REAL_SHA_RE
 
 _ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"

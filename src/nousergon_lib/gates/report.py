@@ -32,7 +32,7 @@ import datetime as dt
 import json
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, cast, runtime_checkable
 
@@ -44,25 +44,19 @@ __all__ = [
     "TRIGGER_UNKNOWN",
     "TRIGGER_VARS",
     "WITHHELD_MARKER",
-    "MessageTooLongError",
     "DeferPredicate",
     "Move",
     "MovedResult",
     "Read",
     "UndeliveredError",
-    "assert_within_budget",
     "deliver",
     "escape",
     "filter_withheld_clauses",
-    "history_row",
     "moved_since",
     "read_optional",
-    "read_required",
-    "render_history_index",
     "resolve_trigger",
     "staleness",
     "transport_prefix",
-    "wire_budget",
     "wire_length",
 ]
 
@@ -92,24 +86,6 @@ TRIGGER_VARS: tuple[str, ...] = ("GITHUB_EVENT_NAME",)
 #: rendered in their place, because a clause that vanished without a trace is
 #: indistinguishable from a source that never carried it.
 WITHHELD_MARKER = "[{n} clause{s} withheld — {note}]"
-
-#: What a history index renders where a cell was not filed.
-_MISSING_CELL = "—"
-
-#: Recognises the trading-day segment of a history-row key, so a row that
-#: could not be PARSED still lands under the day it belongs to. Deliberately a
-#: segment match, not a substring search: a bucket or prefix carrying a date
-#: would otherwise capture every row in the listing.
-_DAY_IN_KEY_RE = re.compile(r"(?:^|/)(\d{4}-\d{2}-\d{2})(?:/|$)")
-
-
-class MessageTooLongError(RuntimeError):
-    """The rendered body does not fit the wire budget.
-
-    A distinct type because the only correct response is to render LESS, and
-    that is a decision for the caller who knows which section is expendable.
-    Truncating here would ship a report that reads complete and is not.
-    """
 
 
 class UndeliveredError(RuntimeError):
@@ -157,33 +133,6 @@ def transport_prefix(*, severity: str, source: str) -> str:
     report.
     """
     return f"[{severity.upper()}] {source}: "
-
-
-def wire_budget(*, severity: str, source: str, max_chars: int) -> int:
-    """How many characters of BODY fit, once the transport prefix is paid for.
-
-    The failure this arithmetic prevents is total: a body that overshoots the
-    transport's limit is refused whole, so the report is not delivered at all
-    and no retry fires.
-    """
-    return max_chars - wire_length(transport_prefix(severity=severity, source=source))
-
-
-def assert_within_budget(body: str, *, budget: int) -> None:
-    """RAISE when ``body`` does not fit ``budget``. Never truncate.
-
-    A truncated report is worse than an absent one: it arrives, it reads
-    complete, and the section it silently dropped is the one nobody knows to
-    go look for. Raising makes the job's manifest ``failed``, which the
-    absence/failure sweeps already watch.
-    """
-    length = wire_length(body)
-    if length > budget:
-        raise MessageTooLongError(
-            f"the rendered body is {length} characters and the budget is {budget} — "
-            f"{length - budget} over. Render less; truncating here would deliver a "
-            "report that reads complete and is not."
-        )
 
 
 @dataclass(frozen=True)
@@ -304,17 +253,6 @@ def read_optional(store: object, key: str) -> Read:
             return Read(None, f"absent at {key}", None)
         return Read(None, f"unreadable at {key}: {code}", code)
     return Read(document, None, None)
-
-
-def read_required(store: object, key: str) -> JSONDocument:
-    """Read ``key``, or RAISE.
-
-    The artifact the whole report is ABOUT is not optional: a missing, corrupt
-    or denied read of it must reach the caller's manifest as ``failed``,
-    naming why, rather than becoming a report that renders around the hole it
-    was supposed to describe.
-    """
-    return _fetch_document(store, key)
 
 
 def staleness(
@@ -721,97 +659,3 @@ def deliver(
             "this job closes."
         )
     return str(getattr(result, "telegram_destination", None) or "telegram")
-
-
-def history_row(
-    *,
-    trading_day: str,
-    delivered_local: str,
-    columns: dict[str, str],
-    update_url: str,
-) -> JSONDocument:
-    """The compact facts one delivery contributes to the history index.
-
-    Built by a caller from the SAME inputs the full update renders from —
-    never a second read — so the index cannot disagree with the comment it
-    links to about what that day's reading said. ``columns`` is already
-    RENDERED text keyed by column title: the index is a view, and a view that
-    re-derived a cell would be a second opinion.
-    """
-    return {
-        "trading_day": str(trading_day),
-        "delivered_local": str(delivered_local),
-        "columns": {str(k): str(v) for k, v in columns.items()},
-        "update_url": str(update_url),
-    }
-
-
-def _day_of(key: str, document: JSONDocument | None) -> str:
-    """Which trading day a history row belongs to, readable or not.
-
-    A row that could not be PARSED still has to land under its day, or a
-    corrupt row would sit beside the good row it replaced and the index would
-    show a day twice. The key is the only evidence left in that case, so a
-    ``YYYY-MM-DD`` path SEGMENT is read out of it; a key carrying none falls
-    back to the key itself, which is ugly and true rather than tidy and
-    invented.
-    """
-    if document is not None:
-        day = document.get("trading_day")
-        if day:
-            return str(day)
-    match = _DAY_IN_KEY_RE.search(key)
-    return match.group(1) if match else key
-
-
-def render_history_index(
-    *,
-    rows: Iterable[tuple[str, JSONDocument | None, str | None]],
-    column_titles: list[str],
-    title: str = "Daily update history",
-) -> str:
-    """The rolling issue's regenerated BODY: a newest-first history index.
-
-    One row per trading day — the LAST entry for that day wins, so a
-    re-delivery replaces its row rather than growing the table — carrying that
-    day's rendered cells and a link to the update holding the detail.
-
-    ``rows`` is ``(key, parsed document or None, problem or None)`` in the
-    listing's own ASCENDING key order, which is what makes "last wins" mean
-    "most recent delivery".
-
-    **A corrupt row gets its own ``unreadable:`` row, never a drop.** The
-    index is a VIEW over each day's durable update; a fault in one day's row
-    must not blank the rest of the history, and must not be invisible either.
-    """
-    latest: dict[str, JSONDocument] = {}
-    faulted: dict[str, str] = {}
-    for key, document, problem in rows:
-        day = _day_of(key, document)
-        if document is not None:
-            latest[day] = document
-            faulted.pop(day, None)
-        else:
-            faulted[day] = problem or "unreadable for an unstated reason"
-            latest.pop(day, None)
-
-    header = ["trading day", "delivered", *column_titles, "update"]
-    lines = [f"# {title}", "", "| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
-
-    days = sorted(set(latest) | set(faulted), reverse=True)
-    for day in days:
-        if day in faulted:
-            filler = " | ".join([_MISSING_CELL] * (len(header) - 2))
-            lines.append(f"| {day} | unreadable: {faulted[day]} | {filler} |")
-            continue
-        row = latest[day]
-        columns_value = row.get("columns")
-        columns = columns_value if isinstance(columns_value, dict) else {}
-        cells = [str(columns.get(name, _MISSING_CELL)) for name in column_titles]
-        url = row.get("update_url")
-        link = f"[update]({url})" if url else _MISSING_CELL
-        lines.append(f"| {day} | {row.get('delivered_local', _MISSING_CELL)} | " + " | ".join(cells) + f" | {link} |")
-    if not days:
-        filler = " | ".join([_MISSING_CELL] * (len(header) - 1))
-        lines.append(f"| _no delivery has filed a history row yet_ | {filler} |")
-    return "\n".join(lines)

@@ -67,28 +67,11 @@ check-github-rate-limit = "nousergon_lib.github_rate_limit:main"
 # in the static-schema DataError that daily_append keys on (alpha-engine-config-I14262).
 arcticdb = ["arcticdb>=6.11,<7", "pandas>=2.0,<3"]
 # Quantitative portfolio analytics (nousergon_lib.quant). Only the
-# factor-risk module needs numpy; the VaR/CVaR, riskstats, returns, and
-# attribution modules are pure stdlib and import without this extra.
+# factor-risk module needs numpy.
 quant = ["numpy>=1.24"]
-# Per-series L2 data-contract validation gates (nousergon_lib.series_contract
-# — alpha-engine-config#2456): schema/sanity/staleness/continuity/outlier/
-# calendar-monotonic checks over an OHLCV DataFrame. pandas-only (no numpy
-# API used directly; pandas vendors it) — kept as its own extra rather than
-# folded into [arcticdb] so a pure-validation consumer (predictor,
-# backtester) doesn't have to pull the ArcticDB C++ extension transitively.
-series-contract = ["pandas>=2.0"]
-# Statistical evaluation utilities (nousergon_lib.quant.stats).
-quant-stats = ["numpy>=1.24", "pandas>=2.0"]
 # GitHub App installation-token minting (nousergon_lib.github_app) — RS256
 # App JWTs need PyJWT with its crypto backend (config-I2785).
 github_app = ["PyJWT[crypto]>=2.8"]
-contracts = ["jsonschema>=4.21"]
-# The gate engine (nousergon_lib.gates) validates every ladder document against
-# its shipped JSON Schema before the bytes reach a store. Producer-side
-# validation is not an optional degradation -- a malformed ladder reaches a
-# console that renders it as state -- so the dependency is declared rather than
-# guarded by a try/except that would publish unvalidated.
-gates = ["jsonschema>=4.21"]
 # Postgres driver alone, for writers that need no vector stack (actions_billing, success_share, alerts_catalog, issue_ledger).
 postgres = ["psycopg2-binary>=2.9"]
 # The cost ledger (nousergon_lib.costs.ledger): its Postgres tables and the CUR 2.0 export's parquet files.
@@ -96,31 +79,10 @@ costs-ledger = ["psycopg2-binary>=2.9", "pyarrow>=14.0"]
 repo-lines = ["psycopg2-binary>=2.9", "pygount>=3.2,<4"]
 # The console tables (nousergon_lib.console_metrics).
 console-metrics = ["psycopg2-binary>=2.9"]
-rag = [
-    "psycopg2-binary>=2.9",
-    "pgvector>=0.2",
-    "numpy>=1.24",
-]
-# S3 parquet batch-tier mirror (nousergon_lib.rag.parquet_mirror, config#2958).
-# Referenced by that module's own docstring and by .github/actions/test-setup —
-# added here to make the reference true (nousergon-lib-I265): it did not
-# previously exist, so `pip install nousergon-lib[rag-parquet]` silently
-# installed nothing extra and mirror writes failed via the module's
-# best-effort except-Exception swallow (missing pyarrow -> None return,
-# indistinguishable from a real mirror bug without this extra to name it).
-rag-parquet = [
-    "pandas>=2.0",
-    "pyarrow>=14.0",
-]
-# Batch reads of the parquet mirror (nousergon_lib.rag.local_ann, config#2958). Needs [rag-parquet]'s
-# pandas/pyarrow.
-rag-local-ann = [
-    "pandas>=2.0",
-    "pyarrow>=14.0",
-]
 # The rubric check (nousergon_lib.pr_rubric) finds its block with a CommonMark parser.
 pr-body = ["markdown-it-py>=3.0"]
 dev = [
+    "jsonschema>=4.21",
     "nousergon-lib[pr-body]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
@@ -158,24 +120,11 @@ where = ["src"]
 # holds a deployment's settings: a loader reads those from a path the operator gives.
 "nousergon_lib" = ["principles/config.yaml", "principles/rules.semgrep.yaml", "py.typed", "review-rubric.md"]
 "nousergon_lib.contracts" = [
-    "apply_audit.schema.json",
     "arena_cycle.schema.json",
-    "attractiveness_eval.schema.json",
-    "data_run_manifest.schema.json",
-    "experiment.schema.json",
-    "experiment_record.schema.json",
-    "outcome_record.schema.json",
-    "predictions.schema.json",
-    "producer_champion_audit.schema.json",
-    "report_card.schema.json",
-    "research_intel.schema.json",
-    "signals.schema.json",
 ]
-"nousergon_lib.gates" = ["schemas/phase_ladder.v1.json"]
 # The derived, prefix-only cost SSoT the gate grades against. GENERATED in
 # the private repo and published by PR — see cost_gate/data/README.md.
 "nousergon_lib.cost_gate" = ["data/aws_iam_prefixes.txt", "data/budget_prefixes.yaml", "data/resource_map.yaml"]
-"nousergon_lib.rag" = ["schema.sql", "migrations/0001_content_tsv.sql", "migrations/0002_news_external_id.sql"]
 "nousergon_lib.egress" = ["routes.v1.json", "routes.schema.v1.json"]
 
 [tool.pytest.ini_options]
@@ -204,10 +153,7 @@ source = ["src"]
 patch = ["subprocess"]
 
 [tool.coverage.report]
-# Ratchet floor (config#2530): measured 92.78% with the same [dev,rag,
-# arcticdb,quant,quant-stats,contracts] extras that .github/actions/
-# test-setup installs, rounded down to integer. Prevents regression; raise
-# opportunistically as coverage grows.
+# Floor: what .github/actions/test-setup measured, rounded down. Raise it when coverage grows.
 fail_under = 92
 
 [tool.basedpyright]
@@ -230,7 +176,7 @@ reportIgnoreCommentWithoutRule = "error"
 reportUnnecessaryTypeIgnoreComment = "error"
 # Optional-extra imports (pandas/numpy/psycopg2/jsonschema/etc) resolve from
 # the active interpreter, into which the CI job installs
-# ".[dev,rag,rag-parquet,rag-local-ann,arcticdb,quant,quant-stats,contracts,github-app,type-check]".
+# ".[dev,arcticdb,quant,github-app,postgres,type-check]".
 
 [tool.ruff]
 line-length = 120
@@ -278,7 +224,3 @@ ignore = ["E501", "S603", "ANN401"]
 "tests/**" = ["S101", "S105", "S106", "S311", "E402", "ANN"]
 # The run with nothing to do ends before this module's imports, which cost more than all of its work.
 "src/nousergon_lib/host_deploy.py" = ["E402"]
-# load_allowlist's schema_version assert is a fail-loud config-shape guard
-# raised at import/collection time in every consumer's own test run, not a
-# security-sensitive check disabled by `python -O` in production.
-"src/nousergon_lib/testing/debug_swallow_guard.py" = ["S101"]

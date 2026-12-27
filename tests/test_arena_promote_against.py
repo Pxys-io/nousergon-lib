@@ -34,6 +34,7 @@ from nousergon_lib.arena import (
 )
 from nousergon_lib.arena.engine import ArenaConfigError
 from nousergon_lib.arena.ranking import EVIDENCE_ANYTIME_VALID, EVIDENCE_POINT
+from tests.arena_cycle_schema import contract_errors
 
 AS_OF = "2026-10-03"
 
@@ -344,9 +345,6 @@ def _register(names):
 
 
 def test_a_whole_cycle_under_every_arm_conforms_and_round_trips():
-    pytest.importorskip("jsonschema")
-    from nousergon_lib import contracts
-
     reg, ids = _register(["inc", "a", "b"])
     raw = _cross_window_fixture()
     series = {ids[k]: ArmSeries(ids[k], dict(v.scores)) for k, v in raw.items()}
@@ -354,7 +352,7 @@ def test_a_whole_cycle_under_every_arm_conforms_and_round_trips():
     assert cycle.decision.champion == ids["a"]
     payload = cycle.to_dict()
     assert payload["config"]["promote_against"] == PROMOTE_AGAINST_EVERY_ARM
-    assert contracts.conformance_errors("arena_cycle", payload) == []
+    assert contract_errors(payload) == []
     assert ArenaCycle.from_dict(payload).to_dict() == payload
 
 

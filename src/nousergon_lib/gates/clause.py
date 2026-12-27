@@ -13,10 +13,10 @@ answer). Neither is "the system failed", and neither is ever met.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import wraps
-from typing import Callable, ParamSpec, cast
+from typing import Callable, ParamSpec
 
 __all__ = [
     "CLAUSE_FUNCTION_PREFIX",
@@ -24,7 +24,6 @@ __all__ = [
     "Clause",
     "ClauseMisconfiguredError",
     "clause_member_status",
-    "contain_clause_exceptions",
     "contained",
     "unmeasurable",
 ]
@@ -184,37 +183,3 @@ def contained(fn: Callable[_P, Clause]) -> Callable[_P, Clause]:
 
     _guarded.__dict__["_contained"] = True
     return _guarded
-
-
-def contain_clause_exceptions(namespace: MutableMapping[str, object], *, prefix: str = CLAUSE_FUNCTION_PREFIX) -> int:
-    """Wrap every ``prefix``-named callable in ``namespace`` with :func:`contained`.
-
-    Called once at import time from the bottom of a clause module, with
-    ``globals()``. Rebinding the module global is what makes it reach assemblers
-    that look their clauses up by name at call time: they get the contained
-    version without being edited.
-
-    Raises if it wraps nothing — a containment pass that silently matched no
-    clause is the shape of a guard that grades an empty set.
-    """
-    wrapped = 0
-    for name, value in list(namespace.items()):
-        if not name.startswith(prefix) or not callable(value):
-            continue
-        if getattr(value, "_contained", False):
-            continue
-        # `cast`, not a looser signature on `contained`: the wrapper's contract
-        # IS "a callable returning a Clause", and widening it to `object` to
-        # satisfy a walk over `globals()` would let a non-clause function be
-        # wrapped and rendered as a clause row. The narrowing is unprovable here
-        # — a namespace walk has no types — and the prefix convention is what
-        # carries it, which the module docstring states.
-        namespace[name] = contained(cast("Callable[..., Clause]", value))
-        wrapped += 1
-    if wrapped == 0:
-        raise ClauseMisconfiguredError(
-            f"contain_clause_exceptions wrapped no function under prefix {prefix!r}. A "
-            "containment pass that matches nothing is a guard over an empty set: it "
-            "reports success having protected no clause at all."
-        )
-    return wrapped

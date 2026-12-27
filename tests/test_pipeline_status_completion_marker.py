@@ -15,11 +15,9 @@ import pytest
 
 from nousergon_lib.pipeline_status.completion_marker import (
     CLAIM_SF_EXECUTION_TERMINAL,
-    VERDICT_UNKNOWN,
     augment_marker,
     decode_marker,
     marker_key,
-    marker_verdict,
     merge_cycle_shape,
     read_marker,
 )
@@ -69,17 +67,6 @@ def _recovered_shape():
     )
 
 
-def _partial_shape():
-    return build_cycle_shape(
-        pipeline=PIPELINE,
-        run_date="2026-08-22",
-        outcomes=[
-            (_outcome(RunStatus.SUCCEEDED, ["A"], name="watch-rerun-2026-08-22-3", arn="arn:b"), "watch-rerun", ["A"]),
-        ],
-        stage_spine=SPINE,
-    )
-
-
 # ── The double-encoding ──────────────────────────────────────────────────────
 
 
@@ -107,22 +94,15 @@ def test_a_marker_that_is_not_an_object_is_an_error_not_an_empty_dict():
         decode_marker(json.dumps(json.dumps([1, 2])).encode())
 
 
-# ── The verdict reader ───────────────────────────────────────────────────────
-
-
-def test_the_live_2026_08_22_marker_resolves_to_unknown_not_a_pass():
-    """It says SUCCEEDED and names ONE execution. That is not a cycle verdict."""
-    assert LIVE_MARKER["status"] == "SUCCEEDED"
-    assert marker_verdict(LIVE_MARKER) == VERDICT_UNKNOWN
-
-
-def test_an_absent_marker_is_unknown():
-    assert marker_verdict(None) == VERDICT_UNKNOWN
-
-
-def test_an_augmented_marker_carries_the_verdict():
-    merged = merge_cycle_shape(LIVE_MARKER, _recovered_shape())
-    assert marker_verdict(merged) == "completed"
+def _partial_shape():
+    return build_cycle_shape(
+        pipeline=PIPELINE,
+        run_date="2026-08-22",
+        outcomes=[
+            (_outcome(RunStatus.SUCCEEDED, ["A"], name="watch-rerun-2026-08-22-3", arn="arn:b"), "watch-rerun", ["A"]),
+        ],
+        stage_spine=SPINE,
+    )
 
 
 # ── The merge ────────────────────────────────────────────────────────────────
@@ -155,7 +135,6 @@ def test_a_marker_written_by_a_tail_that_did_not_complete_the_cycle_says_so():
     assert merged["status"] == "SUCCEEDED", "the envelope claim is preserved"
     assert merged["cycle_verdict"] == "incomplete"
     assert merged["cycle"]["stages_missing"] == ["B", "C"]
-    assert marker_verdict(merged) != "completed"
 
 
 # ── The S3 round trip ────────────────────────────────────────────────────────

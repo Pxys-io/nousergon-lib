@@ -17,17 +17,7 @@ import pytest
 # The modules relocated to krepis in v0.66.0.
 RELOCATED = [
     "secrets",
-    "trading_calendar",
-    "http_retry",
-    "ec2_spot",
-    "ssm_log_capture",
-    "locks",
-    "telegram",
-    "email_sender",
-    "logging",
     "alerts",
-    "dates",
-    "yfinance_quiet",
 ]
 
 

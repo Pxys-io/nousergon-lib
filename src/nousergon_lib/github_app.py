@@ -61,10 +61,9 @@ _cache_lock = threading.Lock()
 
 def _safe_urlopen(req: urllib.request.Request, *, timeout: float) -> http.client.HTTPResponse:
     """urlopen wrapper that fails loudly on any non-https scheme (S310:
-    bandit cannot statically prove the URL's scheme — mirrors
-    ``preflight._safe_urlopen``; the only call site builds the URL from the
-    https ``GITHUB_API`` default or a caller-supplied ``api`` base, and this
-    makes the https guarantee enforced at runtime)."""
+    bandit cannot statically prove the URL's scheme — the only call site
+    builds the URL from the https ``GITHUB_API`` default or a caller-supplied ``api``
+    base, and this makes the https guarantee enforced at runtime)."""
     if not req.full_url.startswith("https://"):
         raise GitHubAppTokenError(f"refusing non-https URL: {req.full_url!r}")
     return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 -- scheme validated above
@@ -192,7 +191,7 @@ def mint_installation_token(
     url = f"{api}/app/installations/{installation_id}/access_tokens"
     # S310 can't see through the ``api`` parameter indirection (kept for
     # testability); constructing a Request does no I/O — the https scheme is
-    # enforced at runtime by _safe_urlopen below, mirroring preflight.py.
+    # enforced at runtime by _safe_urlopen below.
     req = urllib.request.Request(  # noqa: S310 -- scheme validated in _safe_urlopen
         url,
         data=body,

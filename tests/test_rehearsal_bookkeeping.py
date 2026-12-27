@@ -12,8 +12,6 @@ import pytest
 
 from nousergon_lib import fleet_check_result as fcr
 from nousergon_lib import rehearsal
-from nousergon_lib.health import Deliverable, health_key, write_health
-from nousergon_lib.phase_registry import REHEARSAL_EXECUTION_PREFIX
 
 TOKEN = "rehearsal-2026-10-16-2"
 # A production Step Functions execution name (UUID + suffix). Held in a
@@ -29,10 +27,6 @@ def _no_ambient_marker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # ── the signal ───────────────────────────────────────────────────────────────
-
-
-def test_the_prefix_is_the_one_phase_markers_key_on() -> None:
-    assert rehearsal.REHEARSAL_EXECUTION_PREFIX == REHEARSAL_EXECUTION_PREFIX
 
 
 @pytest.mark.parametrize(
@@ -58,40 +52,6 @@ def test_namespaced_key() -> None:
     )
     assert rehearsal.namespaced_key("health/backtester.json", None) == "health/backtester.json"
     assert rehearsal.namespaced_key("x.json", TOKEN) == f".rehearsal/{TOKEN}/x.json"
-
-
-# ── health/<module>.json ─────────────────────────────────────────────────────
-
-
-class _S3:
-    def __init__(self) -> None:
-        self.keys: list[str] = []
-
-    def put_object(self, *, Bucket, Key, Body, ContentType=None):  # noqa: N803
-        self.keys.append(Key)
-
-
-def _write(s3: _S3) -> None:
-    write_health(
-        module_name="backtester",
-        deliverables=[Deliverable(name="report", required=True, produced=True)],
-        run_date="2026-10-15",
-        duration_seconds=5.0,
-        s3_client=s3,
-    )
-
-
-def test_a_production_heartbeat_keeps_its_live_key() -> None:
-    s3 = _S3()
-    _write(s3)
-    assert s3.keys == [health_key("backtester")]
-
-
-def test_a_rehearsal_heartbeat_goes_to_its_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RUN_TOKEN", TOKEN)
-    s3 = _S3()
-    _write(s3)
-    assert s3.keys == [f"health/.rehearsal/{TOKEN}/backtester.json"]
 
 
 # ── ops/checks/<id>/latest.json ──────────────────────────────────────────────

@@ -48,8 +48,7 @@ unknown``), and the coverage sweep — which already reads the cycle to
 establish its own denominator — merges the real shape in afterwards under
 ``cycle``. A consumer that reads only ``status`` is unaffected. A consumer that
 wants the verdict reads ``cycle.verdict``, and a marker with **no** ``cycle``
-block resolves to UNKNOWN rather than to a pass, which is what
-:func:`marker_verdict` returns for it.
+block resolves to UNKNOWN rather than to a pass.
 
 ## The double-encoding, handled rather than rediscovered
 
@@ -64,7 +63,6 @@ Public surface:
 
 - :func:`marker_key` / :func:`decode_marker` / :func:`read_marker`
 - :func:`merge_cycle_shape` — pure ``(marker, shape) -> marker``.
-- :func:`marker_verdict` — the ONE reader every consumer should use.
 - :func:`augment_marker` — read, merge, write back.
 """
 
@@ -91,11 +89,9 @@ class _S3(Protocol):
 __all__ = [
     "CLAIM_SF_EXECUTION_TERMINAL",
     "MARKER_PREFIX",
-    "VERDICT_UNKNOWN",
     "augment_marker",
     "decode_marker",
     "marker_key",
-    "marker_verdict",
     "merge_cycle_shape",
     "read_marker",
 ]
@@ -105,9 +101,6 @@ MARKER_PREFIX = "_sf_completion"
 #: The claim the STATE MACHINE makes by writing the object: this execution
 #: reached a real terminal. Narrower than the file's name, and now said so.
 CLAIM_SF_EXECUTION_TERMINAL = "sf_execution_terminal"
-
-#: What a marker with no cycle block resolves to. Never ``completed``.
-VERDICT_UNKNOWN = "unknown"
 
 
 def marker_key(pipeline: str, run_date: str, *, prefix: str = MARKER_PREFIX) -> str:
@@ -177,25 +170,6 @@ def merge_cycle_shape(marker: Mapping[str, object], shape: CycleShape) -> dict[s
     merged["cycle_verdict"] = shape.verdict.value
     merged["cycle"] = shape.to_dict()
     return merged
-
-
-def marker_verdict(marker: Mapping[str, object] | None) -> str:
-    """The ONE reader every consumer of this prefix should use.
-
-    Returns the cycle verdict, or :data:`VERDICT_UNKNOWN` for an absent marker
-    and for a marker written before the augmentation existed. Deliberately
-    does NOT fall back to ``status``: a bare ``SUCCEEDED`` is the claim that
-    could not tell a four-hour full run from a fourteen-minute recovery tail,
-    and returning it here would reintroduce that ambiguity behind a function
-    whose name promises a verdict (``sf-pipeline-policy.md`` §2.3a: a missing
-    verdict propagates as UNKNOWN, never as a pass).
-    """
-    if not marker:
-        return VERDICT_UNKNOWN
-    verdict = marker.get("cycle_verdict")
-    if isinstance(verdict, str) and verdict:
-        return verdict
-    return VERDICT_UNKNOWN
 
 
 def augment_marker(

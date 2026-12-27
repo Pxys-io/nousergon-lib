@@ -23,7 +23,6 @@ from typing import Any
 import pytest
 
 from nousergon_lib.pipeline_status.cycle_shape import (
-    REHEARSAL_EXECUTION_PREFIX,
     CycleVerdict,
     build_cycle_shape,
     declared_skips_from_input,
@@ -246,13 +245,6 @@ def test_the_exclusion_reaches_the_marker_payload_and_the_explanation():
 )
 def test_is_rehearsal_execution(desc, expected):
     assert is_rehearsal_execution(desc) is expected
-
-
-def test_the_prefix_matches_the_phase_registry_literal():
-    pytest.importorskip("yaml")
-    from nousergon_lib.phase_registry import REHEARSAL_EXECUTION_PREFIX as PHASE_PREFIX
-
-    assert REHEARSAL_EXECUTION_PREFIX == PHASE_PREFIX
 
 
 # ── The launch-time skip set is on the record ────────────────────────────────

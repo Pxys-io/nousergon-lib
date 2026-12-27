@@ -22,8 +22,6 @@ from nousergon_lib.pipeline_status import (
     classify_work,
     pending_definition_stages_for,
     registry,
-    stale_pending_stages,
-    undefined_spine_stages,
 )
 from nousergon_lib.pipeline_status.cycle_shape import CycleVerdict, build_cycle_shape
 
@@ -48,15 +46,6 @@ def new_stage_pending(new_stage_declared, monkeypatch):
     return pending
 
 
-def _definition(*, with_new: bool) -> set[str]:
-    # Subtract any REAL pending stages (the live registry marks
-    # WaitForCollectionManifests as pending in EOD's own pending map) — this
-    # helper models "the live definition", which by construction does not yet
-    # contain a stage the library declares ahead of its own definition.
-    states = (set(PIPELINE_STAGE_ORDER[EOD]) | {"MarketHoursBlocked"}) - pending_definition_stages_for(EOD)
-    return states | {NEW} if with_new else states
-
-
 def test_every_pipeline_has_a_pending_map_and_every_entry_names_a_spine_stage():
     assert set(PENDING_DEFINITION_STAGES) == set(PIPELINE_STAGE_ORDER)
     for pipeline, entries in PENDING_DEFINITION_STAGES.items():
@@ -68,33 +57,6 @@ def test_every_pipeline_has_a_pending_map_and_every_entry_names_a_spine_stage():
             assert ref.strip(), f"{pipeline}:{stage} pending marker must name its tracking issue"
 
 
-def test_unmarked_new_stage_is_undefined_against_a_definition_without_it(new_stage_declared):
-    """The RED proof: without the marker the consumer's existence check fails."""
-    assert undefined_spine_stages(EOD, _definition(with_new=False)) == (NEW,)
-
-
-def test_consumer_first_order_is_not_red_when_the_stage_is_pending(new_stage_pending):
-    """Mirror of the consumer side: pin bumped, definition not yet on main."""
-    assert undefined_spine_stages(EOD, _definition(with_new=False)) == ()
-    assert stale_pending_stages(EOD, _definition(with_new=False)) == ()
-
-
-def test_definition_first_order_is_not_red_for_a_consumer(new_stage_pending):
-    """Mirror of the definition side, seen from a consumer on the pending pin."""
-    assert undefined_spine_stages(EOD, _definition(with_new=True)) == ()
-
-
-def test_the_definition_owner_sees_the_marker_as_stale_once_the_state_exists(new_stage_pending):
-    assert stale_pending_stages(EOD, _definition(with_new=True)) == (NEW,)
-
-
-def test_a_misspelled_stage_is_still_undefined_while_another_is_pending(new_stage_pending, monkeypatch):
-    order = dict(registry.PIPELINE_STAGE_ORDER)
-    order[EOD] = (*order[EOD], "CaptureSnapshto")
-    monkeypatch.setattr(registry, "PIPELINE_STAGE_ORDER", order)
-    assert undefined_spine_stages(EOD, _definition(with_new=False)) == ("CaptureSnapshto",)
-
-
 def test_arn_and_bare_name_resolve_the_same_pending_set(new_stage_pending):
     arn = f"arn:aws:states:us-east-1:000000000000:stateMachine:{EOD}"
     # >=, not ==: the registry declares a real pending entry
@@ -102,11 +64,6 @@ def test_arn_and_bare_name_resolve_the_same_pending_set(new_stage_pending):
     # fixture's synthetic NEW.
     assert pending_definition_stages_for(arn) == pending_definition_stages_for(EOD)
     assert NEW in pending_definition_stages_for(EOD)
-
-
-def test_undeclared_pipeline_raises_rather_than_passing():
-    with pytest.raises(KeyError):
-        undefined_spine_stages("ne-no-such-pipeline", set())
 
 
 def _eod_run(entered):
@@ -181,25 +138,3 @@ def test_there_is_a_wait_named_spine_stage_to_check():
     assert ("ne-postclose-reconcile-pipeline", "WaitForCollectionManifests") in (
         _wait_named_spine_stages()
     )
-
-
-def test_every_wait_named_spine_stage_rolls_up_into_itself():
-    wrong = {
-        (pipeline, stage, registry.WAIT_GROUPING.get(stage))
-        for pipeline, stage in _wait_named_spine_stages()
-        if registry.WAIT_GROUPING.get(stage) != stage
-    }
-    assert not wrong, (
-        f"spine stages named WaitFor* must map to THEMSELVES in WAIT_GROUPING "
-        f"(absent fails every consumer's name-keyed wait-companion guard; any "
-        f"other parent folds a spine stage into a row it is not): {sorted(wrong, key=str)}"
-    )
-
-
-def test_a_definition_carrying_the_pending_wait_stage_passes_the_wait_companion_guard():
-    """The dashboard's guard, run over a definition that HAS the stage: every
-    ``WaitFor*`` state name must be a WAIT_GROUPING key, and every substantive
-    Task not rolled up must still have a registry entry."""
-    for pipeline, stage in _wait_named_spine_stages():
-        assert stage in registry.WAIT_GROUPING, f"{pipeline}:{stage}"
-        assert stage in registry.STATE_TO_ARCHIVE_PAGE, f"{pipeline}:{stage}"

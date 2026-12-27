@@ -38,6 +38,7 @@ from nousergon_lib.arena.ranking import (
     ArmStanding,
     PairwiseRanking,
 )
+from tests.arena_cycle_schema import contract_errors
 
 AS_OF = "2026-08-29"
 
@@ -960,9 +961,6 @@ def test_promotable_arms_equals_active_arms_when_no_controls():
 
 
 def test_the_emitted_cycle_conforms_to_the_arena_cycle_contract():
-    pytest.importorskip("jsonschema")
-    from nousergon_lib import contracts
-
     reg, ids, series = _cycle_fixture()
     cycle = run_cycle(
         _config(),
@@ -972,7 +970,7 @@ def test_the_emitted_cycle_conforms_to_the_arena_cycle_contract():
         incumbent=ids["b"],
         preconditions={ids["c"]: [ServingPrecondition("veto", False, "collapsed")]},
     )
-    assert contracts.conformance_errors("arena_cycle", cycle.to_dict()) == []
+    assert contract_errors(cycle.to_dict()) == []
 
 
 # ── Slot-supplied lineage on the verdict surface (alpha-engine-config-I9903) ─
@@ -1056,9 +1054,6 @@ class TestSeriesLineageReachesTheVerdictArtifact:
         """The field is ADDITIVE and optional, so the contract stays at v1:
         a new document validates against the old schema's `required` list and
         an old document (no `lineage` key at all) validates against this one."""
-        pytest.importorskip("jsonschema")
-        from nousergon_lib import contracts
-
         reg, ids, series = _cycle_fixture()
         series[ids["a"]] = ArmSeries(
             ids["a"], series[ids["a"]].scores, lineage={"feature_version": ("beef", "f00d")}
@@ -1066,24 +1061,21 @@ class TestSeriesLineageReachesTheVerdictArtifact:
         cycle = run_cycle(_config(), AS_OF, reg, series, incumbent=ids["a"])
         payload = cycle.to_dict()
         assert payload["schema_version"] == 1
-        assert contracts.conformance_errors("arena_cycle", payload) == []
+        assert contract_errors(payload) == []
 
         # An artifact written before the field existed. ABSENT is legal and
         # means "not recorded"; `{}` means "the slot declares none".
         for entry in payload["ladders"]:
             entry.pop("lineage")
-        assert contracts.conformance_errors("arena_cycle", payload) == []
+        assert contract_errors(payload) == []
 
     def test_the_schema_refuses_a_dimension_with_an_empty_value_list(self):
         """§7.4 — the guard has to FAIL on the shape it exists to catch."""
-        pytest.importorskip("jsonschema")
-        from nousergon_lib import contracts
-
         reg, ids, series = _cycle_fixture()
         cycle = run_cycle(_config(), AS_OF, reg, series, incumbent=ids["a"])
         payload = cycle.to_dict()
         payload["ladders"][0]["lineage"] = {"feature_version": []}
-        assert contracts.conformance_errors("arena_cycle", payload) != []
+        assert contract_errors(payload) != []
 
 
 # --------------------------------------------------------------------------

@@ -32,25 +32,12 @@ head. Every key, status, nesting and type is exactly as written in production.
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import pathlib
-import types
 
 import pytest
 
-from nousergon_lib import contracts, run_manifest
-from nousergon_lib.run_manifest import (
-    DEFAULT_MANIFEST_PREFIX,
-    SCHEMA_VERSION,
-    NotApplicable,
-    S3ManifestSink,
-    UnitRun,
-    run_unit,
-)
-
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "run_manifest"
-BUCKET = "example-research-bucket"
 
 GOLDEN = {
     "ok": "ok_D24.json",
@@ -103,164 +90,7 @@ def _golden(status: str) -> dict:
     return json.loads(_golden_bytes(status).decode("utf-8"))
 
 
-def _parse_utc(stamp: str) -> dt.datetime:
-    return dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
-
-
-class _NotFound(Exception):
-    def __init__(self):
-        super().__init__("404")
-        self.response = {"Error": {"Code": "404"}}
-
-
-class _RecordingS3:
-    """A boto3-shaped S3 client: keeps the manifest PUT's raw bytes, and
-    answers HeadObject for the outputs the golden manifest says were published."""
-
-    def __init__(self, heads: dict[str, dict]):
-        self.heads = heads
-        self.puts: list[dict] = []
-
-    def put_object(self, *, Bucket, Key, Body, ContentType):
-        self.puts.append({"Bucket": Bucket, "Key": Key, "Body": Body, "ContentType": ContentType})
-        return {"ETag": '"manifest-etag"'}
-
-    def head_object(self, *, Bucket, Key):
-        if Bucket != BUCKET or Key not in self.heads:
-            raise _NotFound()
-        return self.heads[Key]
-
-
-def _replay(golden: dict, monkeypatch) -> tuple[_RecordingS3, object]:
-    """Drive the PUBLIC API with the facts a real run recorded, and capture what
-    the production sink writes.
-
-    The body only records what the collector's own body recorded (inputs,
-    guards, metrics, outputs, rejects, spend) and ends the way that run ended.
-    Everything else on the manifest — its key set, ``schema_version``,
-    ``rows_out``, the ``rows_rejected`` shape, ``compute``, both timestamps'
-    format, the serialization, and the object key — is the library's to
-    produce, which is what is under test.
-    """
-    compute = golden["compute"]
-    monkeypatch.setenv("NE_DATA_INSTANCE_TYPE", compute["instance_type"])
-    monkeypatch.setenv("NE_DATA_LIFECYCLE", "spot" if compute["spot"] else "on-demand")
-    monkeypatch.setenv("NE_DATA_ESCALATED_ON_DEMAND", "true" if compute["escalated_on_demand"] else "false")
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
-    monkeypatch.setenv("AWS_REGION", compute["region"])
-
-    # The two values a real run cannot reproduce on demand: its ULID (80 random
-    # bits) and the wall-clock instant its `finally` ran.
-    monkeypatch.setattr(run_manifest, "new_run_id", lambda _started: golden["run_id"])
-    finished = _parse_utc(golden["finished"])
-
-    class _FrozenDatetime(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return finished
-
-    monkeypatch.setattr(
-        run_manifest,
-        "dt",
-        types.SimpleNamespace(datetime=_FrozenDatetime, timezone=dt.timezone, date=dt.date),
-    )
-
-    heads = {
-        o["key"]: {"ETag": f'"{o["etag"]}"', "VersionId": o["version_id"], "ContentLength": o["bytes"]}
-        for o in golden["outputs"]
-        if o.get("version_capture") == "head_object"
-    }
-    client = _RecordingS3(heads)
-    sink = S3ManifestSink(bucket=BUCKET, s3_client=client)
-
-    def body(ctx: UnitRun):
-        for ref in golden["inputs"]:
-            ctx.record_input(ref["key"], etag=ref["etag"], version=ref["version"], schema_version=ref["schema_version"])
-        ctx.rows_in = golden["rows_in"]
-        for row in golden["rows_rejected"]:
-            ctx.reject(row["reason"], row["count"])
-        if golden["cost_usd"]:
-            ctx.spend(golden["cost_usd"])
-        for g in golden.get("guards", []):
-            ctx.record_guard(
-                g["guard"],
-                mode=g["mode"],
-                verdict=g["verdict"],
-                detail=g["detail"],
-                key=g["key"],
-                value=g["value"],
-                baseline=g["baseline"],
-            )
-        for m in golden.get("metrics", []):
-            ctx.record_metric(m)
-        for o in golden["outputs"]:
-            ctx.record_output(o["key"], rows_out=o["rows_out"], schema_version=o["schema_version"])
-        if golden["status"] == "not_applicable":
-            raise NotApplicable(golden["reason"], "replayed from the golden fixture")
-        if golden["status"] == "failed":
-            type_name, _, message = golden["reason"].partition(": ")
-            raise type(type_name, (Exception,), {})(message)
-        return "done"
-
-    def run():
-        return run_unit(
-            golden["unit_id"],
-            body,
-            sink=sink,
-            trigger=golden["trigger"],
-            trading_day=golden["trading_day"],
-            calendar_date=golden["calendar_date"],
-            log_location=golden["log_location"],
-            code_sha=golden["code_sha"],
-            now=_parse_utc(golden["started"]),
-        )
-
-    if golden["status"] == "failed":
-        with pytest.raises(Exception) as excinfo:
-            run()
-        # The body's own exception is re-raised AFTER the record is durable.
-        assert type(excinfo.value).__name__ == golden["reason"].partition(": ")[0]
-        return client, None
-    return client, run()
-
-
-# ── the bytes ─────────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("status", sorted(GOLDEN))
-def test_the_production_writer_reproduces_a_real_manifest_byte_for_byte(status, monkeypatch):
-    client, _ = _replay(_golden(status), monkeypatch)
-
-    assert len(client.puts) == 1, "exactly one manifest per execution, on every path"
-    put = client.puts[0]
-    assert put["Body"] == _golden_bytes(status)
-    assert put["ContentType"] == "application/json"
-
-
-@pytest.mark.parametrize("status", sorted(GOLDEN))
-def test_the_object_lands_at_the_layout_readers_list(status, monkeypatch):
-    golden = _golden(status)
-    client, result = _replay(golden, monkeypatch)
-
-    expected = f"data_collection/runs/{golden['unit_id']}/{golden['trading_day']}/{golden['run_id']}.json"
-    assert DEFAULT_MANIFEST_PREFIX == "data_collection/runs"
-    assert client.puts[0]["Bucket"] == BUCKET
-    assert client.puts[0]["Key"] == expected
-    if result is not None:
-        assert result.key == expected
-        assert result.status == status
-
-
 # ── the fixtures themselves ───────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("status", sorted(GOLDEN))
-def test_each_golden_fixture_conforms_to_the_published_schema(status):
-    pytest.importorskip("jsonschema")
-    golden = _golden(status)
-    assert golden["schema_version"] == SCHEMA_VERSION
-    assert golden["status"] == status
-    assert contracts.conformance_errors("data_run_manifest", golden) == []
 
 
 @pytest.mark.parametrize("status", sorted(GOLDEN))
@@ -274,23 +104,3 @@ def test_each_golden_fixture_carries_exactly_the_contract_keys(status):
         assert set(output) == OUTPUT_KEYS
     for guard in golden.get("guards", []):
         assert set(guard) == GUARD_KEYS
-
-
-def test_a_bare_run_writes_exactly_the_always_present_keys(monkeypatch):
-    """A body that records nothing gets every always-present key and no
-    optional one — so a reader may index the former unconditionally."""
-    client = _RecordingS3({})
-    run_unit(
-        "D24",
-        lambda ctx: None,
-        sink=S3ManifestSink(bucket=BUCKET, s3_client=client),
-        trigger="scheduled",
-        trading_day="2026-10-01",
-        log_location="cloudwatch:/alpha-engine/data-spot",
-        code_sha=_golden("ok")["code_sha"],
-    )
-    manifest = json.loads(client.puts[0]["Body"].decode("utf-8"))
-    assert set(manifest) == ALWAYS_PRESENT_KEYS
-    assert set(manifest["compute"]) == COMPUTE_KEYS
-    assert manifest["rows_rejected"] == []
-    assert manifest["inputs"] == [] and manifest["outputs"] == []

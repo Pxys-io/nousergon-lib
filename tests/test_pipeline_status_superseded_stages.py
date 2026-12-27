@@ -18,7 +18,6 @@ import pytest
 
 from nousergon_lib.pipeline_status import (
     PIPELINE_STAGE_ORDER,
-    STATE_TO_ARCHIVE_PAGE,
     SUPERSEDED_STAGES,
     RunStatus,
     WorkVerdict,
@@ -74,20 +73,6 @@ def test_every_pipeline_has_a_map_and_no_other_pipeline_carries_an_entry():
     for pipeline, table in SUPERSEDED_STAGES.items():
         if pipeline not in EXPECTED:
             assert table == {}, pipeline
-
-
-@pytest.mark.parametrize("pipeline", sorted(SUPERSEDED_STAGES))
-def test_every_successor_is_a_spine_stage_and_every_predecessor_is_not(pipeline):
-    """A predecessor still on the spine would be graded twice; a successor
-    off the spine would excuse nothing and hide a stale entry."""
-    spine = set(PIPELINE_STAGE_ORDER[pipeline])
-    for successor, preds in SUPERSEDED_STAGES[pipeline].items():
-        assert successor in spine
-        assert preds, f"{pipeline}:{successor} names no predecessor"
-        for pred in preds:
-            assert pred not in spine
-            # Kept for history, so pre-change executions still render.
-            assert pred in STATE_TO_ARCHIVE_PAGE
 
 
 def test_arn_and_bare_name_resolve_the_same_served_set():
@@ -194,3 +179,14 @@ def test_a_pre_cutover_cycle_recovered_across_executions_is_complete():
     )
     assert shape.verdict is CycleVerdict.COMPLETED
     assert shape.stages_missing == ()
+
+
+@pytest.mark.parametrize("pipeline", sorted(SUPERSEDED_STAGES))
+def test_every_successor_is_a_spine_stage_and_every_predecessor_is_not(pipeline):
+    """A predecessor still on the spine would be graded twice; a successor
+    off the spine would excuse nothing and hide a stale entry."""
+    spine = set(PIPELINE_STAGE_ORDER[pipeline])
+    for successor, preds in SUPERSEDED_STAGES[pipeline].items():
+        assert successor in spine
+        assert preds, f"{pipeline}:{successor} names no predecessor"
+        assert spine.isdisjoint(preds)

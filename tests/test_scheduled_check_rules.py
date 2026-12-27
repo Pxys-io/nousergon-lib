@@ -1,14 +1,12 @@
 """Rules that stop a scheduled check's result, a health stamp or a unit's blame going wrong."""
 
-import io
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import boto3
-import pytest
 
-from nousergon_lib import fleet_check_result, health, retired_uses, workflow_dispatch
+from nousergon_lib import fleet_check_result, retired_uses, workflow_dispatch
 
 
 def test_emit_dry_run_writes_nothing_to_fake_s3_even_when_test_writes_allowed(monkeypatch):
@@ -50,64 +48,6 @@ def test_emit_writes_to_fake_s3_when_not_dry_run_and_test_writes_allowed(monkeyp
     assert uri is not None
     assert len(writes) == 1
     assert writes[0]["Bucket"] == "throwaway-bucket"
-
-
-def test_read_health_treats_a_json_list_stamp_as_no_stamp():
-    """A stamp that is valid JSON but not an object must read as unknown, not as a health record."""
-
-    class FakeClient:
-        def get_object(self, **kwargs):
-            return {"Body": io.BytesIO(json.dumps(["not", "a", "stamp"]).encode())}
-
-    assert health.read_health("demo", s3_client=FakeClient()) is None
-
-
-def test_verify_fresh_s3_keeps_the_claim_when_s3_gives_no_last_modified():
-    """A head response without LastModified must leave produced=True and not raise."""
-
-    class FakeClient:
-        def head_object(self, **kwargs):
-            return {}
-
-    deliverable = health.Deliverable(
-        name="artifact", required=True, produced=True, detail="built", artifact_key="some/key"
-    )
-
-    result = health.verify_fresh_s3(
-        deliverable,
-        bucket="throwaway-bucket",
-        s3_client=FakeClient(),
-        since=datetime.now(timezone.utc),
-    )
-
-    assert result.produced is True
-    assert result.name == "artifact"
-
-
-@pytest.mark.parametrize(
-    "stamp",
-    [
-        {"status": "ok"},
-        {"status": "ok", "last_success": ""},
-        {"status": "ok", "last_success": 123},
-        {"status": "ok", "last_success": "not-a-date"},
-    ],
-)
-def test_check_upstream_health_treats_unusable_last_success_as_stale(stamp):
-    """A missing, empty, numeric or undated last_success must be unknown/stale with age -1, never raise.
-
-    Making the ``isinstance(last_success, str) and last_success`` guard always true cannot change
-    this test's outcome: ``fromisoformat`` rejects each non-string with TypeError (or a bad string
-    with ValueError), both caught below, so the age stays -1 either way.
-    """
-
-    class FakeClient:
-        def get_object(self, **kwargs):
-            return {"Body": io.BytesIO(json.dumps(stamp).encode())}
-
-    result = health.check_upstream_health(["demo"], s3_client=FakeClient())
-
-    assert result["demo"] == {"status": "ok", "age_hours": -1.0, "stale": True}
 
 
 def test_command_lines_ignores_an_empty_group_even_when_other_groups_have_processes(tmp_path, monkeypatch):

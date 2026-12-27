@@ -18,22 +18,16 @@ from nousergon_lib.gates.report import (
     TRIGGER_RE,
     TRIGGER_UNKNOWN,
     TRIGGER_VARS,
-    MessageTooLongError,
     Read,
     UndeliveredError,
-    assert_within_budget,
     deliver,
     escape,
     filter_withheld_clauses,
-    history_row,
     moved_since,
     read_optional,
-    read_required,
-    render_history_index,
     resolve_trigger,
     staleness,
     transport_prefix,
-    wire_budget,
     wire_length,
 )
 
@@ -147,15 +141,6 @@ def test_a_non_botocore_exception_propagates_rather_than_being_classified():
     store = JsonStore({}, raises={"a/b.json": RuntimeError("a defect in this job")})
     with pytest.raises(RuntimeError, match="a defect in this job"):
         read_optional(store, "a/b.json")
-
-
-def test_read_required_raises_so_the_manifest_reads_failed():
-    with pytest.raises(KeyError):
-        read_required(JsonStore({}), "a/b.json")
-
-
-def test_read_required_returns_the_document_when_it_is_there():
-    assert read_required(JsonStore({"a/b.json": {"x": 1}}), "a/b.json") == {"x": 1}
 
 
 def test_the_read_record_is_frozen():
@@ -315,37 +300,6 @@ class TestTheWireBodyFitsTheCap:
         ours = transport_prefix(severity=severity, source=source)
         assert theirs == f"{ours}BODY"
 
-    def test_the_budget_is_the_cap_minus_that_prefix(self):
-        from krepis.alerts import _format_message
-
-        severity, source = "info", "data-collector/report.daily"
-        prefix = len(_format_message("", severity, source))
-        assert wire_budget(severity=severity, source=source, max_chars=4096) == 4096 - prefix
-
-    def test_the_crucible_measurement_reproduces(self):
-        # A 4117-character body POSTed at 4152 was refused `400 message is
-        # too long` — not an entity-parse error, so krepis' plain-text retry
-        # never fired and the report was not delivered at all.
-        #
-        # The prefix is 35 characters: 4117 + 35 = 4152, which is the number the
-        # wire actually showed. Pinned here as the arithmetic rather than as a
-        # remembered figure, which is the whole reason this budget is derived
-        # from krepis' own formatter instead of restated as a literal.
-        prefix = transport_prefix(severity="info", source="crucible-v2/report.morning")
-        assert len(prefix) == 35
-        assert 4117 + len(prefix) == 4152
-        budget = wire_budget(severity="info", source="crucible-v2/report.morning", max_chars=4096)
-        with pytest.raises(MessageTooLongError):
-            assert_within_budget("x" * 4117, budget=budget)
-
-    def test_an_over_budget_body_raises_and_is_never_truncated(self):
-        with pytest.raises(MessageTooLongError) as excinfo:
-            assert_within_budget("x" * 101, budget=100)
-        assert "1 over" in str(excinfo.value)
-
-    def test_a_body_exactly_at_budget_is_accepted(self):
-        assert assert_within_budget("x" * 100, budget=100) is None
-
 
 def test_wire_length_is_the_declared_unit_of_measure():
     assert wire_length("abc") == 3
@@ -476,110 +430,3 @@ def test_a_transport_result_that_cannot_say_is_not_recorded_as_delivered(monkeyp
     _capture(monkeypatch, object())
     with pytest.raises(TypeError, match="any_ok"):
         deliver("b", severity="info", source="s", console_artifact="a")
-
-
-# --------------------------------------------------------------------------
-# the history index
-
-
-TITLES = ["units", "acceptance"]
-
-
-def _row(day, url="https://x/1", **columns):
-    return history_row(
-        trading_day=day,
-        delivered_local="2026-09-17 06:00 PDT",
-        columns=columns or {"units": "3/3", "acceptance": "2/5"},
-        update_url=url,
-    )
-
-
-def test_a_row_renders_its_cells_and_its_update_link():
-    body = render_history_index(
-        rows=[("runs/2026-09-17/history_row.json", _row("2026-09-17"), None)],
-        column_titles=TITLES,
-    )
-    assert "| 2026-09-17 | 2026-09-17 06:00 PDT | 3/3 | 2/5 | [update](https://x/1) |" in body
-
-
-def test_the_last_row_for_a_trading_day_wins():
-    rows = [
-        ("runs/2026-09-17/a/history_row.json", _row("2026-09-17", units="1/3"), None),
-        ("runs/2026-09-17/b/history_row.json", _row("2026-09-17", units="3/3"), None),
-    ]
-    body = render_history_index(rows=rows, column_titles=TITLES)
-    assert body.count("2026-09-17 |") == 1
-    assert "3/3" in body
-    assert "1/3" not in body
-
-
-def test_days_render_newest_first():
-    rows = [
-        ("runs/2026-09-16/history_row.json", _row("2026-09-16"), None),
-        ("runs/2026-09-17/history_row.json", _row("2026-09-17"), None),
-    ]
-    body = render_history_index(rows=rows, column_titles=TITLES)
-    assert body.index("2026-09-17") < body.index("2026-09-16")
-
-
-def test_a_corrupt_row_gets_its_own_unreadable_row_and_does_not_blank_the_rest():
-    rows = [
-        ("runs/2026-09-16/history_row.json", _row("2026-09-16"), None),
-        ("runs/2026-09-17/history_row.json", None, "not valid JSON"),
-    ]
-    body = render_history_index(rows=rows, column_titles=TITLES)
-    assert "| 2026-09-17 | unreadable: not valid JSON |" in body
-    assert "2026-09-16" in body
-
-
-def test_a_corrupt_row_replaces_that_days_earlier_good_row():
-    rows = [
-        ("runs/2026-09-17/a/history_row.json", _row("2026-09-17"), None),
-        ("runs/2026-09-17/b/history_row.json", None, "vanished between listing and read"),
-    ]
-    body = render_history_index(rows=rows, column_titles=TITLES)
-    assert "unreadable: vanished between listing and read" in body
-    assert "[update]" not in body
-
-
-def test_a_corrupt_row_with_no_stated_problem_still_says_unreadable():
-    body = render_history_index(rows=[("runs/2026-09-17/history_row.json", None, None)], column_titles=TITLES)
-    assert "unreadable:" in body
-
-
-def test_a_corrupt_row_whose_key_carries_no_date_falls_back_to_the_key():
-    body = render_history_index(rows=[("runs/latest.json", None, "bad")], column_titles=TITLES)
-    assert "runs/latest.json" in body
-
-
-def test_a_missing_cell_renders_a_dash_not_a_fabricated_value():
-    row = _row("2026-09-17", units="3/3")
-    body = render_history_index(rows=[("runs/2026-09-17/history_row.json", row, None)], column_titles=TITLES)
-    assert "| 3/3 | — |" in body
-
-
-def test_a_row_with_no_update_url_renders_a_dash_not_an_empty_link():
-    row = _row("2026-09-17", url="")
-    body = render_history_index(rows=[("runs/2026-09-17/history_row.json", row, None)], column_titles=TITLES)
-    assert "[update]" not in body
-
-
-def test_an_empty_history_says_so_rather_than_rendering_a_bare_header():
-    body = render_history_index(rows=[], column_titles=TITLES)
-    assert "no delivery has filed a history row yet" in body
-
-
-def test_the_header_carries_every_declared_column():
-    body = render_history_index(rows=[], column_titles=TITLES)
-    assert "| trading day | delivered | units | acceptance | update |" in body
-
-
-def test_history_row_stringifies_its_cells_so_the_index_never_re_derives_one():
-    row = history_row(
-        trading_day="2026-09-17",
-        delivered_local="06:00",
-        columns={"units": 3},
-        update_url="https://x/1",
-    )
-    assert row["columns"] == {"units": "3"}
-    assert row["trading_day"] == "2026-09-17"

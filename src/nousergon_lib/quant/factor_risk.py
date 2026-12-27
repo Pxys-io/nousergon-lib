@@ -44,15 +44,6 @@ class PortfolioRisk(TypedDict):
     idio_pct: float
 
 
-class TrackingError(TypedDict):
-    """What :func:`tracking_error` returns; volatilities are annualized."""
-
-    tracking_error: float
-    active_factor_vol: float
-    active_idio_vol: float
-    active_exposures: dict[str, float]
-
-
 def ledoit_wolf_cov(observations: Floats, *, shrinkage: str = "ledoit_wolf") -> Floats:
     """Covariance of an ``(n_obs, k)`` matrix, optionally Ledoit-Wolf shrunk.
 
@@ -160,17 +151,6 @@ def estimate_factor_model(
     )
 
 
-def benchmark_exposure(benchmark_returns: Sequence[float], factor_returns: dict[str, Sequence[float]]) -> Floats:
-    """Benchmark's factor exposure — OLS betas of its return series on the factors.
-
-    A diversified benchmark's idiosyncratic risk is ≈ 0, so only its factor
-    exposure is needed for tracking error.
-    """
-    _, fmat = _factor_matrix(factor_returns)
-    beta, _ = _ols(np.asarray(benchmark_returns, dtype=float), fmat)
-    return beta
-
-
 def _weight_vector(model: FactorRiskModel, weights: dict[str, float]) -> Floats:
     """Weights aligned to ``model.tickers``, renormalized to sum 1 over the covered set."""
     w = np.array([float(weights.get(t, 0.0)) for t in model.tickers])
@@ -205,26 +185,4 @@ def portfolio_risk(model: FactorRiskModel, weights: dict[str, float]) -> Portfol
         "factor_exposures": {f: float(v) for f, v in zip(model.factors, x)},
         "factor_pct_contrib": pct,
         "idio_pct": (idio_var / total_var if total_var > 0 else 0.0),
-    }
-
-
-def tracking_error(model: FactorRiskModel, weights: dict[str, float], benchmark_exposures: Floats) -> TrackingError:
-    """Annualized tracking error (active risk) vs a benchmark.
-
-    Active factor exposure is ``Bᵀw − x_b``; the portfolio's idiosyncratic risk is
-    treated as fully active (a diversified benchmark contributes ≈ 0 idio). Also
-    returns the per-factor active exposures so you can see which tilts drive the
-    deviation from the benchmark.
-    """
-    w = _weight_vector(model, weights)
-    ann = model.periods_per_year
-    active = model.betas.T @ w - np.asarray(benchmark_exposures, dtype=float)
-    active_factor_var = float(active @ model.factor_cov @ active)
-    active_idio_var = float(np.sum(w**2 * model.idio_var))
-    te_var = active_factor_var + active_idio_var
-    return {
-        "tracking_error": float(np.sqrt(max(te_var, 0.0) * ann)),
-        "active_factor_vol": float(np.sqrt(max(active_factor_var, 0.0) * ann)),
-        "active_idio_vol": float(np.sqrt(max(active_idio_var, 0.0) * ann)),
-        "active_exposures": {f: float(v) for f, v in zip(model.factors, active)},
     }

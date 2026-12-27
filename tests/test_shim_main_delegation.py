@@ -44,7 +44,7 @@ def _cli_shims() -> list[tuple[str, str]]:
 def test_cli_shim_enumeration_is_not_empty():
     """An empty enumeration would make the delegation tests vacuous."""
     shims = dict(_cli_shims())
-    assert "nousergon_lib.ssm_log_capture" in shims
+    assert "nousergon_lib.alerts" in shims
 
 
 @pytest.mark.parametrize(
@@ -73,33 +73,3 @@ def test_shim_delegates_main_under_dash_m(shim, target):
         f"{target}.main(); add the `if __name__ == '__main__'` guard "
         "(the silent-no-op bug class)."
     )
-
-
-def test_ssm_log_capture_shim_executes_inner_command(tmp_path):
-    """End-to-end: the SF's exact invocation shape must run the inner cmd."""
-    log = tmp_path / "wrapper.log"
-    sentinel = "SENTINEL_SHIM_DELEGATION"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "nousergon_lib.ssm_log_capture",
-            "run",
-            "--slug",
-            "shim-delegation-test",
-            "--log",
-            str(log),
-            "--correlation-id",
-            "shim-delegation-test",
-            "--",
-            sys.executable,
-            "-c",
-            f"print('{sentinel}')",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert sentinel in proc.stdout
-    assert log.exists() and sentinel in log.read_text()
-    assert proc.returncode == 0
