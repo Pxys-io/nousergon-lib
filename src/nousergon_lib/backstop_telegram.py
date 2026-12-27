@@ -56,6 +56,7 @@ class _Message(TypedDict, total=False):
     """The fields this function reads: CloudWatch's alarm notification, or ``message``."""
 
     AlarmName: str
+    AlarmArn: str
     OldStateValue: str
     NewStateValue: str
     NewStateReason: str
@@ -113,7 +114,9 @@ def _send_telegram(bot_token: str, chat_id: str, text: str, thread_id: str | Non
 def _format_alarm_message(sns_message: _Message, env: Mapping[str, str] = os.environ) -> str:
     """A compact, phone-readable text from a CloudWatch alarm notification."""
     alarm_name = sns_message.get("AlarmName", "unknown")
-    region = sns_message.get("Region", _region(env))
+    # The notification's "Region" is a display name ("US East (N. Virginia)"); the ARN carries the code.
+    arn_parts = str(sns_message.get("AlarmArn", "")).split(":")
+    region = arn_parts[3] if len(arn_parts) > 3 and arn_parts[3] else _region(env)
     lines = [
         f"🔴 BACKSTOP: {alarm_name}",
         f"State: {sns_message.get('OldStateValue', '?')} → {sns_message.get('NewStateValue', '?')}",
@@ -137,7 +140,7 @@ def _format_alarm_message(sns_message: _Message, env: Mapping[str, str] = os.env
     for key in ("AUTO_FIX_LINE", "RESOLUTION_LINE"):
         if env.get(key):
             lines.append(env[key])
-    return "\n".join(lines)
+    return "\n".join(lines)[:MAX_TEXT]  # long dimension values must not push it past Telegram's limit
 
 
 def _text(message: str, env: Mapping[str, str] = os.environ) -> str | None:
@@ -152,7 +155,7 @@ def _text(message: str, env: Mapping[str, str] = os.environ) -> str | None:
     if "AlarmName" in body:  # only the start of an alarm: one message per incident
         return _format_alarm_message(body, env) if body.get("NewStateValue") == "ALARM" else None
     text = body.get("message")
-    return str(text)[:MAX_TEXT] if text else None
+    return text[:MAX_TEXT] if isinstance(text, str) and text else None
 
 
 def handler(event: _Event, context: object) -> dict[str, object]:

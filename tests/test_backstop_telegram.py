@@ -22,7 +22,8 @@ ALARM = {
     "OldStateValue": "OK",
     "NewStateValue": "ALARM",
     "NewStateReason": "Threshold Crossed",
-    "Region": "us-east-1",
+    "Region": "US East (N. Virginia)",  # CloudWatch sends the display name here
+    "AlarmArn": "arn:aws:cloudwatch:us-east-1:acct:alarm:test-alarm",
     "Trigger": {"MetricName": "Errors", "Namespace": "AWS/Lambda", "Dimensions": [{"value": "my-function"}]},
 }
 
@@ -50,9 +51,26 @@ def sns(message: object) -> dict[str, object]:
 
 
 def test_alarm_text_names_alarm_state_metric_and_console_link() -> None:
-    text = bt._format_alarm_message({**ALARM, "Region": "us-east-2"}, {})
-    for part in ("BACKSTOP", "test-alarm", "OK → ALARM", "AWS/Lambda / Errors my-function", "us-east-2", "cloudwatch"):
+    text = bt._format_alarm_message({**ALARM, "AlarmArn": "arn:aws:cloudwatch:us-east-2:acct:alarm:test-alarm"}, {})
+    for part in ("BACKSTOP", "test-alarm", "OK → ALARM", "AWS/Lambda / Errors my-function", "cloudwatch"):
         assert part in text
+    assert "https://us-east-2.console.aws.amazon.com/cloudwatch/home?region=us-east-2#" in text
+
+
+def test_console_link_falls_back_to_the_function_region_without_an_arn() -> None:
+    alarm = {k: v for k, v in ALARM.items() if k != "AlarmArn"}
+    assert "https://eu-west-1.console.aws.amazon.com/" in bt._format_alarm_message(alarm, {"AWS_REGION": "eu-west-1"})
+
+
+def test_long_dimension_values_cannot_push_an_alarm_past_telegrams_limit() -> None:
+    dims = [{"value": "d" * 3000} for _ in range(3)]
+    alarm = {**ALARM, "Trigger": {"MetricName": "Errors", "Namespace": "AWS/Lambda", "Dimensions": dims}}
+    assert len(bt._format_alarm_message(alarm, {})) <= bt.MAX_TEXT
+
+
+@pytest.mark.parametrize("value", [{"a": 1}, ["a"], 7, True])
+def test_a_message_that_is_not_text_is_skipped(value: object) -> None:
+    assert bt._text(json.dumps({"message": value}), {}) is None
 
 
 def test_long_reason_is_cut_well_under_telegrams_limit() -> None:
