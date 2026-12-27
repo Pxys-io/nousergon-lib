@@ -1564,3 +1564,50 @@ def test_without_product_lists_a_product_list_builds_no_installer_environment(
     assert capsys.readouterr().err == ""
     assert not [call for call in repository.calls if "box" in call]
     assert len([call for call in repository.calls if "uv --no-config venv" in call]) == 1
+
+
+def test_two_spellings_of_a_list_do_not_hide_an_incompatible_installer(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _installer(repository)
+    repository.host.block["reload"] = {"check": ["{release}/venv/bin/example", "may-reload"]}
+    _ = repository.host.write(repository.root / "example")
+    repository.put("box/products.yaml", {"products": ["example/config.yaml"]})
+    _product_lists(repository, {"./box/products.yaml": "box", "box/products.yaml": "own"})
+    _old_installer(repository, monkeypatch)
+    assert repository.check() == 1
+    assert "example/config.yaml: installer box: deploy: Value error, unknown key at position " in capsys.readouterr().err
+
+
+def test_since_checks_a_new_installer_when_only_the_list_mapping_changes(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _installer(repository)
+    repository.host.block["reload"] = {"check": ["{release}/venv/bin/example", "may-reload"]}
+    _ = repository.host.write(repository.root / "example")
+    repository.put("box/products.yaml", {"products": ["example/config.yaml"]})
+    _product_lists(repository, {"box/products.yaml": "own"})
+    _old_installer(repository, monkeypatch)
+    assert repository.check() == 0
+    _ = capsys.readouterr()
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    _product_lists(repository, {"box/products.yaml": "box"})
+    assert repository.check("--since", "HEAD") == 1
+    assert "example/config.yaml: installer box: deploy: Value error, unknown key at position " in capsys.readouterr().err
+
+
+def test_an_installer_waiting_for_a_release_cannot_use_another_products_build(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _installer(repository, "a+b")
+    released = yaml.safe_load((repository.root / "a+b/config.yaml").read_text())
+    released["deploy"]["product"] = "released"
+    repository.put("a+b/config.yaml", released)
+    waiting = yaml.safe_load((repository.root / "waiting/config.yaml").read_text())
+    waiting["deploy"]["source"]["config"] = "a/b/config.yaml"
+    repository.put("a/b/config.yaml", waiting)
+    repository.put("a/b/check.yaml", {"first_release": True})
+    repository.put("products.yaml", {"products": ["example/config.yaml"]})
+    _product_lists(repository, {"products.yaml": "a/b"})
+    assert repository.check() == 1
+    assert capsys.readouterr().err.strip() == "products.yaml: installer a/b: no release was built for it"

@@ -65,8 +65,8 @@ folder, with `origin` `systemd:<unit>` or the same name with only its final `.ti
 A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
 `product_lists` maps each product list to the folder of the product whose release installs it: every product
 the list names is read with that installer's own nousergon-lib, strictly as `deploy-missing` reads it, so a key the
-installer does not know fails the check. With `--since COMMIT` this runs when the list, the installer's folder or a
-listed product's `config.yaml` changes, and builds the installer even when it is otherwise skipped.
+installer does not know fails the check. With `--since COMMIT` this runs when the settings file, the list,
+the installer's folder or a listed product's `config.yaml` changes, even when the installer is otherwise skipped.
 `--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
 With `log_agent`, products that render units or use `deploy_unit` are always built so every service can be checked.
@@ -428,7 +428,7 @@ class RepositorySettings(_Section):
     #: `fnmatch` patterns of the files below the root whose change reaches every product, such as the one that pins
     #: the checker itself. A file at the root always does. Of a product's configuration only its `deploy.release` does.
     reaches_every_product: tuple[str, ...] = ()
-    product_lists: dict[Path, Path] = {}
+    product_lists: dict[str, Path] = {}
 
 
 def _release_moved(name: str, repository: Path, since: str) -> bool:
@@ -988,7 +988,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     problems.append(f"{name}:{line}: uses {repo}, which is retired")
                 else:
                     used.add(key)
-    checked = 0
+    interpreters: dict[Path, Path] = {}
     with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
         # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
         root = Path(temporary).resolve()
@@ -1002,7 +1002,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         installing: dict[str, Lock] = {}
         skipped: list[Path] = []
         run = partial(run_command, show_failure=True)
-        lists: dict[Path, tuple[Path, list[Path]]] = {}
+        lists: dict[str, tuple[Path, list[Path]]] = {}
         for listed, installer in settings.product_lists.items():
             try:
                 document = _document(tree / listed)
@@ -1018,18 +1018,19 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                 problems.append(f"product_lists: {listed}: {reason(failure)}")
                 continue
             lists[listed] = (installer, [Path(product) for product in listed_products.products])
-        selected: dict[Path, tuple[Path, list[Path]]] = {}
+        selected: dict[str, tuple[Path, list[Path]]] = {}
         if since is not None:
             diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
             changed = [name for name in diff.split("\0") if name]
             changed_set = set(changed)
+            settings_changed = settings_file.resolve().name in changed_set
             every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
             due = reached(changed, folders, repository, since, every)
             for listed, (installer, products) in lists.items():
                 folder = installer.as_posix()
-                list_changed = listed.as_posix() in changed_set
+                list_changed = Path(listed).as_posix() in changed_set
                 installer_changed = any(name == folder or name.startswith(folder + "/") for name in changed)
-                if list_changed or installer_changed:
+                if settings_changed or list_changed or installer_changed:
                     chosen = products
                 else:
                     chosen = [product for product in products if product.as_posix() in changed_set]
@@ -1056,7 +1057,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     folders.append(installer)
             folders.sort()
 
-        def product(folder: Path) -> list[str] | None | Exception:
+        def product(folder: Path) -> tuple[list[str], Path] | None | Exception:
             try:
                 return _check_product(
                     root,
@@ -1075,23 +1076,26 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         logged = {folder: _unbuilt_units(tree / folder) for folder in skipped}
         failed: set[Path] = set()
         with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
-            for folder, units in zip(folders, pool.map(product, folders)):
-                if isinstance(units, Exception):
+            for folder, result in zip(folders, pool.map(product, folders)):
+                if isinstance(result, Exception):
                     failed.add(folder)
-                    problems.append(f"{folder}: {reason(units)}")
+                    problems.append(f"{folder}: {reason(result)}")
                     continue
-                checked += units is not None
-                brings[folder] = units or []
-                logged[folder] = _unbuilt_units(tree / folder) if units is None else units
+                if result is None:
+                    units = []
+                    logged[folder] = _unbuilt_units(tree / folder)
+                else:
+                    units, interpreters[folder] = result
+                    logged[folder] = units
+                brings[folder] = units
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
         for listed, (installer, products) in selected.items():
             if installer in failed:
                 continue
-            built = root / "releases" / "+".join(installer.parts)
-            if not built.is_dir():
+            python = interpreters.get(installer)
+            if python is None:
                 problems.append(f"{listed}: installer {installer}: no release was built for it")
                 continue
-            python = built / "venv/bin/python"
             for product_file in products:
                 config = tree / product_file
                 if not config.is_file():
@@ -1144,12 +1148,12 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             else:
                 origins = {cast(str, row["origin"]) for row, _ in rows.values()}
                 problems += _component_coverage(deploys, origins)
-    if not checked and not skipped and not problems:
+    if not interpreters and not skipped and not problems:
         problems.append("no product was checked")
     for problem in problems:
         print(problem, file=sys.stderr)
     unreached = {"unreached": [str(folder) for folder in skipped]} if since is not None else {}
-    print(json.dumps({"ok": not problems, "products": checked, "registries": len(registries), **unreached}))
+    print(json.dumps({"ok": not problems, "products": len(interpreters), "registries": len(registries), **unreached}))
     return 1 if problems else 0
 
 
@@ -1182,8 +1186,8 @@ def _check_product(
     allowed: bool = False,
     found: set[str] | None = None,
     shared_alarm: Path | None = None,
-) -> list[str] | None:
-    """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
+) -> tuple[list[str], Path] | None:
+    """The rendered unit names and release Python for `<root>/source/<file>`. None when the product is staged
     and waits for its first release. Raises when anything is wrong."""
     source = root / "source"
     config, beside = source / file, source / file.with_name("check.yaml")
@@ -1252,7 +1256,7 @@ def _check_product(
                 found.add(str(file.parent))
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
-    return sorted(rendered)
+    return sorted(rendered), Path(python)
 
 
 def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
