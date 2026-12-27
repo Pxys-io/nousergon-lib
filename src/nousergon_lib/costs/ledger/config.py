@@ -6,7 +6,8 @@ amount come from the operator's file, so this public package holds no account's 
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
+from math import fsum
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -14,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.costs.capability import TemporaryAllocation, effective_budget, load_config
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -71,6 +73,8 @@ class LineSpec(_Model):
 
     label: Annotated[str, Field(min_length=1)] | None = None
     monthly_budget_usd: Usd | None = None
+    #: Another budget until its last day. Only for a line whose budget stands here.
+    temporary_allocation: TemporaryAllocation | None = None
     #: Days of the month whose charge is a one-time fee: in the month to date, never in the pace.
     one_off_days: list[Annotated[int, Field(ge=1, le=31)]] = []
     #: A fixed fee: every day is one-off, and the forecast is at least the fee.
@@ -78,6 +82,19 @@ class LineSpec(_Model):
     #: A lane that no longer spends (or only in bursts): its month to date is its forecast.
     stopped: bool = False
     credits: list[CreditSpec] = []
+
+    @model_validator(mode="after")
+    def _temporary_needs_a_standing_budget(self) -> Self:
+        if self.temporary_allocation is not None and self.monthly_budget_usd is None:
+            raise ValueError("a temporary allocation needs the budget that follows it")
+        return self
+
+    def on(self, day: date) -> LineSpec:
+        """This line with the budget that applies on ``day``."""
+        if self.temporary_allocation is None:
+            return self
+        budget = effective_budget(self, day)
+        return self.model_copy(update={"monthly_budget_usd": budget, "temporary_allocation": None})
 
 
 class AwsSpec(_Model):
@@ -88,6 +105,26 @@ class AwsSpec(_Model):
     cur_bucket: Key
     cur_prefix: Prefix
     services: dict[str, LineSpec] = {}
+    #: The capability check's file (``nousergon_lib.costs.capability``), beside this one. Its ``services``
+    #: then hold every AWS budget: ``services`` here says only how a line is forecast, and the total is their sum.
+    budgets_file: Annotated[str, Field(pattern=r"^[^/\s]+$")] | None = None
+
+    @model_validator(mode="after")
+    def _one_home_for_a_budget(self) -> Self:
+        stated = [self.monthly_budget_usd, *(line.monthly_budget_usd for line in self.services.values())]
+        if self.budgets_file is not None and any(usd is not None for usd in stated):
+            raise ValueError("budgets_file is set, so no AWS budget is stated here")
+        return self
+
+    def budgeted(self, budgets: dict[str, float]) -> AwsSpec:
+        """These lines with ``budgets``, which names every one of them."""
+        if not self.services.keys() <= budgets.keys():
+            raise ValueError("an AWS line has no budget in budgets_file")
+        services = {
+            name: self.services.get(name, LineSpec()).model_copy(update={"monthly_budget_usd": usd})
+            for name, usd in budgets.items()
+        }
+        return self.model_copy(update={"services": services, "monthly_budget_usd": round(fsum(budgets.values()), 2)})
 
 
 class LiveMeterSpec(_Model):
@@ -298,5 +335,13 @@ class LedgerConfig(_Model):
         return self.providers.get(line_id, LineSpec())
 
 
-def load(path: Path) -> LedgerConfig:
-    return LedgerConfig.model_validate(safe_load_unique(path.read_text(encoding="utf-8")))
+def load(path: Path, on: date | None = None) -> LedgerConfig:
+    """The settings, with each budget as it stands ``on`` that UTC day (default today)."""
+    config = LedgerConfig.model_validate(safe_load_unique(path.read_text(encoding="utf-8")))
+    day = on or datetime.now(timezone.utc).date()
+    aws = config.aws.model_copy(update={"services": {k: v.on(day) for k, v in config.aws.services.items()}})
+    if aws.budgets_file is not None:
+        lines = load_config(path.parent / aws.budgets_file).services
+        aws = aws.budgeted({name: effective_budget(line, day) for name, line in lines.items()})
+    providers = {k: v.on(day) for k, v in config.providers.items()}
+    return config.model_copy(update={"aws": aws, "providers": providers})

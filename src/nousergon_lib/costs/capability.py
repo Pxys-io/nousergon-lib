@@ -225,12 +225,21 @@ def load_config(path: Path) -> CapabilityConfig:
     return CapabilityConfig.model_validate(safe_load_unique(path.read_text(encoding="utf-8")))
 
 
-def effective_budget(line: ServiceLine, on: date) -> float:
+class Budgeted(Protocol):
+    """A line with a standing amount and, for a while, another one."""
+
+    @property
+    def monthly_budget_usd(self) -> float | None: ...
+    @property
+    def temporary_allocation(self) -> TemporaryAllocation | None: ...
+
+
+def effective_budget(line: Budgeted, on: date) -> float:
     """The amount a line carries on ``on``: its temporary allocation through its expiry, else standing."""
     alloc = line.temporary_allocation
     if alloc is not None and on <= alloc.expires:
         return float(alloc.monthly_budget_usd)
-    return float(line.monthly_budget_usd)
+    return float(line.monthly_budget_usd or 0.0)
 
 
 def worst_case_per_alert_cycle(unit_price_usd: float, enforcement: Enforcement) -> float:
