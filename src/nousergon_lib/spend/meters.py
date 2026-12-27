@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Annotated, cast
@@ -16,6 +17,9 @@ from nousergon_lib.spend.models import DeepInfraBalanceSource, DeepInfraSource, 
 
 DEEPINFRA_USAGE_URL = "https://api.deepinfra.com/payment/usage"
 DEEPINFRA_CHECKLIST_URL = "https://api.deepinfra.com/payment/checklist"
+
+#: A time ends in Z or a valid offset: hours 00-23, minutes 00-59.
+_OFFSET = re.compile(r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$")
 
 #: Reads a secret by its full parameter name.
 Secret = Callable[[str], str]
@@ -83,13 +87,18 @@ def published_balance(source: PublishedBalanceSource, fetch: Callable[[str], byt
         raise SpendError("the published balance is not a JSON object")
     fields = cast("dict[str, object]", found)
     usd = fields.get(source.usd_field)
-    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd):
+    try:
+        dollars = float(usd) if isinstance(usd, (int, float)) and not isinstance(usd, bool) else math.nan
+    except OverflowError:  # an integer past the float range
+        dollars = math.nan
+    if not math.isfinite(dollars):
         raise SpendError(f"{source.usd_field} is not a number")
     at = fields.get(source.at_field)
+    # fromisoformat folds an offset such as +00:60 into +01:00, so the offset's form is checked first.
     try:
-        when = datetime.fromisoformat(at) if isinstance(at, str) else None
+        when = datetime.fromisoformat(at) if isinstance(at, str) and _OFFSET.search(at) else None
     except ValueError:
         when = None
     if when is None or when.tzinfo is None:
         raise SpendError(f"{source.at_field} is not a time with its offset")
-    return float(usd), when.astimezone(timezone.utc)
+    return dollars, when.astimezone(timezone.utc)

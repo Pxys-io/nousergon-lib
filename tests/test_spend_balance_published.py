@@ -128,6 +128,8 @@ def test_a_publisher_that_stopped_turns_to_an_error_instead_of_looking_current(w
         {"available_usd": True, "generated_at": NOW.isoformat()},
         {"available_usd": 62.0, "generated_at": "2031-12-14T15:00:00"},
         {"available_usd": 62.0},
+        {"available_usd": 62.0, "generated_at": "2031-12-14T15:00:00+00:60"},
+        {"available_usd": 10**400, "generated_at": NOW.isoformat()},
         ["not", "an", "object"],
     ],
 )
