@@ -433,6 +433,7 @@ def test_a_file_this_check_cannot_reach_is_healthy_only_behind_a_directory_only_
     ({"filters": [{"type": "exclude", "expression": "token"}, {"type": "include", "expression": '"(_SYSTEMD_)?UNIT":"example-'}]}, "ok"),
     ({"filters": [{"type": "include", "expression": '"(_SYSTEMD_)?UNIT":"example-job'}]}, "attention"),
     ({"filters": [{"type": "include", "expression": "example-"}, {"type": "exclude", "expression": "example-worker"}]}, "attention"),
+    ({"filters": [{"type": "include", "expression": "example-"}, {"type": "exclude", "expression": '"MESSAGE":'}]}, "attention"),
     ({"units": ["example-*"]}, "attention"),  # settled at the agent's start, so a later unit is left out
     ({"matches": [{"MESSAGE_ID": "0123"}], "filters": [{"type": "include", "expression": "example-"}]}, "attention"),  # failures only
     ({"filters": [{"type": "include", "expression": '"UNIT":"example-'}]}, "attention"),  # what systemd says of it, not its own lines

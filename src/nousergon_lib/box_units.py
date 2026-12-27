@@ -446,12 +446,12 @@ def _logs_measurement(agent_config: Path, document: Document, complete: bool, no
     """Whether the log agent selects every service by name; a file that can't be read leaves it unknown."""
     state: Literal["ok", "attention", "unknown"] = "unknown"
     try:
-        entries = json.loads(agent_config.read_text(encoding="utf-8"))["logs"]["logs_collected"]["journald"]["collect_list"]
+        entries = json.loads(agent_config.read_text(encoding="utf-8"))["logs"]["logs_collected"].get("journald", {"collect_list": []})["collect_list"]
         selections = [
             [(re.compile(found["expression"]), found["type"] == "include") for found in entry.get("filters", [])]
             for entry in entries if not {"units", "matches"} & set(entry)]
         # The agent tries its filters on the whole entry, one JSON object a line.
-        lines = {row.unit: json.dumps({"_SYSTEMD_UNIT": row.unit}, separators=(",", ":"))
+        lines = {row.unit: json.dumps({"MESSAGE": "x", "_SYSTEMD_UNIT": row.unit}, separators=(",", ":"))
                  for row in document.rows if row.kind == "service"}
         unsent = [unit for unit, line in lines.items() if not any(
             any(include for _, include in chosen) and all(bool(found.search(line)) is include for found, include in chosen)
