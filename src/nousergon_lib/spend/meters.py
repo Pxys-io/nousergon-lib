@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, cast
 
 import requests
@@ -92,4 +92,4 @@ def published_balance(source: PublishedBalanceSource, fetch: Callable[[str], byt
         when = None
     if when is None or when.tzinfo is None:
         raise SpendError(f"{source.at_field} is not a time with its offset")
-    return round(float(usd), 4), when
+    return float(usd), when.astimezone(timezone.utc)

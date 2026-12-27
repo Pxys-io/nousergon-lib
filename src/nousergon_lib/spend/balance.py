@@ -71,8 +71,8 @@ def read_balance(
             if fetch is None:
                 raise SpendError("no S3 reader was given")
             usd, at = published_balance(source, fetch)
-            if at > now + timedelta(minutes=5):
-                raise SpendError(f"{source.at_field} is in the future")
+            if at > now:
+                raise SpendError(f"{source.at_field} is later than this run")
             if not kept or at > kept[-1].at:
                 kept.append(BalanceReading(at=at, usd=usd, suspended=False))
         else:

@@ -139,10 +139,26 @@ def test_a_malformed_published_balance_is_an_error_never_zero_or_full(world: Wor
 
 
 def test_a_published_time_in_the_future_is_refused(world: World) -> None:
-    world.left(62.0, NOW + 2 * HOUR)
+    world.left(62.0, NOW + timedelta(minutes=1))
     status, detail = world.run(config(), NOW)
     assert status == "error"
-    assert "future" in detail
+    assert "later than this run" in detail
+
+
+def test_a_balance_just_over_the_floor_is_not_rounded_onto_the_wrong_side(world: World) -> None:
+    world.left(20.00004, NOW)
+    status, _ = world.run(config(floor_usd=20.00004), NOW)
+    assert status == "attention"
+
+
+def test_a_time_with_another_offset_is_stated_in_utc_when_a_later_read_fails(world: World) -> None:
+    cfg = config()
+    world.left(90.0, datetime(2031, 12, 14, 19, 30, tzinfo=timezone(timedelta(hours=5))))
+    world.run(cfg, NOW)
+    world.publish({"available_usd": "broken"})
+    status, detail = world.run(cfg, NOW + HOUR)
+    assert status == "ok"
+    assert "14:30 UTC" in detail
 
 
 def test_a_missing_published_document_is_an_error(world: World) -> None:
