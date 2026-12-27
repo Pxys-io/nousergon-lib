@@ -515,7 +515,9 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     holder = (active_claim.owner if active_claim else None) or next(iter(item.assignees), None) or (
         live[-1].author if live else None)
     held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
-    holder = holder or (next((start.who for start in reversed(begun) if start.who), None) if held else None)
+    ended_ids = {f"claim:{one.owner}@{one.since.isoformat()}" for one in claims if one.ended is not None}
+    holder = holder or (next((start.who for start in reversed(begun)
+                              if start.who and start.id not in ended_ids), None) if held else None)
     for comment in reversed(past.comments):
         if waits := WAITS.search(comment.body):
             if comment.at > begun[-1].at:
@@ -808,7 +810,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                           or any(one.ended is None for one in item_claims)
                           or any(pull.is_open for pull in naming.values()))
         if (item.key in frozen_keys and row is not None and row.state == IN_PROGRESS and not other_held
-                and to.state == WAITING and to.waits_for == NEW_OWNER):
+                and item.is_open):
             return []
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
@@ -1064,7 +1066,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
     else:
         rows = {move.row.item: move.row for move in made}
-    wrong = (broken + disagreements(reading, rows, settings) + record_problems
+    wrong = (record_problems + broken + disagreements(reading, rows, settings)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,

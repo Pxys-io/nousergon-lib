@@ -592,3 +592,57 @@ def test_a_stale_claim_record_keeps_its_issue_and_still_records_other_work(
     assert second["books"].detail is not None and "claims.json" in second["books"].detail
     assert ledger.items() == {"a#1": ("in progress", None, None), "b#1": ("in progress", None, None)}
     assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1 ORDER BY repo") == [("shipru",), ("bob",)]
+
+
+@mock_aws
+def test_a_stale_record_does_not_move_its_issue_to_an_older_waiting_comment(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    world.label(issue, "started", on=False)
+    world.now += timedelta(minutes=10)
+    world.say(issue, "Waiting for: the vendor")
+    world.now += timedelta(minutes=10)
+    taken = world.now
+    write_record("claims.json", {"ran_at": iso(taken + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(taken), "ended": None}]})
+    settings = with_records(("shipru", "claims.json"))
+    ledger.run(settings=settings)
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    write_record("claims.json", {"ran_at": iso(world.now - timedelta(hours=2)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(taken), "ended": None}]})
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "attention"
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+
+
+@mock_aws
+def test_an_ended_record_claim_is_not_the_holder_of_a_labeled_issue(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    taken, ended = world.now + timedelta(minutes=10), world.now + timedelta(minutes=20)
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(taken), "ended": iso(ended)}]})
+    first = ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert first["books"].state == "ok"
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("bob",)]
+
+
+@mock_aws
+def test_a_failed_claim_record_is_named_even_when_other_problems_fill_the_books_detail(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    write_record("claims.json", b"not json")
+    monkeypatch.setattr(issue_ledger, "disagreements", lambda *_: [f"disagreement {n}" for n in range(12)])
+    second = ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert second["books"].state == "attention"
+    assert second["books"].detail is not None and "shipru" in second["books"].detail
+    assert second["books"].detail is not None and "claims.json" in second["books"].detail
