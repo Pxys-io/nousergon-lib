@@ -687,12 +687,14 @@ def repository(host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> R
     return Repository(host, tmp_path, monkeypatch)
 
 
-def _log_agent(repository: Repository, entries: list[dict[str, list[str]]], **settings: object) -> None:
+def _log_agent(
+    repository: Repository, entries: list[dict[str, list[str]]], *, config: str = "agent.json", **settings: object
+) -> None:
     repository.put(
         "repository.yaml",
-        {"allowed_files": ["*"], "refusal": "configuration only", "log_agent": {"config": "agent.json", **settings}},
+        {"allowed_files": ["*"], "refusal": "configuration only", "log_agent": {"config": config, **settings}},
     )
-    repository.put("agent.json", json.dumps({"logs": {"logs_collected": {"journald": {"collect_list": entries}}}}))
+    repository.put(config, json.dumps({"logs": {"logs_collected": {"journald": {"collect_list": entries}}}}))
 
 
 @pytest.mark.parametrize(
@@ -722,6 +724,44 @@ def test_a_missing_or_untracked_agent_file_does_not_pass(
         repository.put(".gitignore", "agent.json\n")
     assert repository.check() == 1
     assert "log_agent.config: agent.json" in capsys.readouterr().err
+
+
+def test_tab_indented_agent_json_is_not_refused_as_yaml(repository: Repository) -> None:
+    _log_agent(repository, [{"units": ["*.service"]}])
+    agent = repository.root / "agent.json"
+    repository.put("agent.json", json.dumps(json.loads(agent.read_text()), indent="\t"))
+    assert repository.check() == 0
+
+
+def test_invalid_agent_json_names_the_file_and_line(repository: Repository, capsys: pytest.CaptureFixture[str]) -> None:
+    _log_agent(repository, [])
+    repository.put("agent.json", "logs: {}")
+    assert repository.check() == 1
+    assert "agent.json is not valid JSON at line 1" in capsys.readouterr().err
+
+
+def test_since_does_not_discard_exceptions_for_generated_services(repository: Repository) -> None:
+    repository.host.block["deploy_unit"] = {}
+    repository.put("example/config.yaml", {"deploy": repository.host.block})
+    for name in ("example-deploy.service", TIMER):
+        (repository.root / "example/units" / name).unlink()
+    _log_agent(repository, [{"units": [WORKER]}],
+               left_out={"own.service": "logs elsewhere", "example-deploy.service": "logs elsewhere"})
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.put("notes/change.yaml", "x: 1")
+    assert repository.check("--since", "HEAD") == 0
+
+
+def test_since_catches_a_rendered_service_dropped_from_a_nested_agent_file(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _log_agent(repository, [{"units": ["*.service"]}], config="logs/agent.json")
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.put("logs/agent.json", "{}")
+    assert repository.check("--since", "HEAD") == 1
+    assert "own: own.service has no log coverage" in capsys.readouterr().err
 
 
 def test_an_uncovered_service_names_the_product_and_both_remedies(

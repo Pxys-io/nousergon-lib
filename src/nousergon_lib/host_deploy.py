@@ -65,6 +65,7 @@ folder, with `origin` `systemd:<unit>` or the same name with only its final `.ti
 A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
 `--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
+With `log_agent`, products that render units or use `deploy_unit` are always built so every service can be checked.
 Two products that bring the same unit fail the check, because the host has one folder for all. Of a product that
 `--since` leaves out, only the names in its `units/` folder are known.
 """
@@ -933,7 +934,11 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         path = settings.log_agent.config
         if str(path) not in tracked or not (repository / path).is_file():
             raise Refused(f"log_agent.config: {path} is missing or not tracked")
-        agent_config = _validated(_AgentConfig, _document(repository / path), str(path))
+        try:
+            document = json.loads((repository / path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as failure:
+            raise Refused(f"log_agent.config: {path} is not valid JSON at line {failure.lineno}") from None
+        agent_config = _validated(_AgentConfig, document, str(path))
     if settings.artifact_registry is not None:
         try:
             document = safe_load_unique((repository / settings.artifact_registry).read_text(encoding="utf-8"))
@@ -982,6 +987,11 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             changed = [name for name in diff.split("\0") if name]
             every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
             due = reached(changed, folders, repository, since, every)
+            if settings.log_agent is not None:
+                for folder in set(folders) - due:
+                    block = load(tree / folder / "config.yaml", other_release=True)
+                    if block.render or block.deploy_unit:
+                        due.add(folder)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
 
