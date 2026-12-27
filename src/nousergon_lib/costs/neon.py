@@ -13,7 +13,9 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
   has no row, compute comes from the project's counter. Transfer then uses the project's counter only as an
   upper bound, because it includes private transfer: ``ok`` while the bound is under the alert level,
   ``unknown`` once it is not. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
-  Storage is the project's ``synthetic_storage_size``, a level that does not reset with the period.
+  Storage is the period's billed GB-months from v2 (root, child, restore history and snapshots); without a
+  v2 row, the project's ``synthetic_storage_size``. A storage of 0 is ``unknown``: Neon reports 0 where it
+  does not measure it. Compute's line is the lower of the line and a hard quota, which stops the project.
 * ``<id>:awake``, for a project with ``awake_max_percent``: the share of wall time the project's
   compute was awake, from ``active_time_seconds`` between two daily snapshots taken
   ``cadence_minutes`` apart (plus or minus ``grace_minutes``). ``attention`` when each of the last
@@ -74,6 +76,14 @@ PAGE_LIMIT = 400
 #: Consumption history v2's page size for projects.
 V2_PAGE_LIMIT = 100
 V2_METRICS = {"compute": "compute_unit_seconds", "transfer": "public_network_transfer_bytes"}
+#: The billed storage of a period, in byte-months: their sum is what Neon charges for storage
+#: (https://neon.com/docs/guides/consumption-metrics). ``synthetic_storage_size`` reads 0 on the Launch plan.
+STORAGE_METRICS = (
+    "root_branch_bytes_month",
+    "child_branch_bytes_month",
+    "instant_restore_bytes_month",
+    "snapshot_storage_bytes_month",
+)
 BYTES_PER_GB = 1e9
 SECONDS_PER_HOUR = 3600.0
 #: The awake share compares one day's snapshot with the next, so it needs a daily cadence.
@@ -240,7 +250,16 @@ class Usage(_Answer):
     period_start: str
     compute_unit_seconds: float | None = None
     public_network_transfer_bytes: float | None = None
+    root_branch_bytes_month: float | None = None
+    child_branch_bytes_month: float | None = None
+    instant_restore_bytes_month: float | None = None
+    snapshot_storage_bytes_month: float | None = None
     whole: bool = True
+
+    def storage_bytes_month(self) -> float | None:
+        """The period's billed storage, or ``None`` when the answer named none of its metrics."""
+        named = [value for value in (getattr(self, metric) for metric in STORAGE_METRICS) if value is not None]
+        return sum(named) if named else None
 
 
 # -- The snapshot. Field names are the earlier monitor's, which other programs read. --
@@ -360,7 +379,7 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
                     "from": _iso(frm),
                     "to": _iso(to),
                     "granularity": granularity,
-                    "metrics": ",".join(V2_METRICS.values()),
+                    "metrics": ",".join((*V2_METRICS.values(), *STORAGE_METRICS)),
                     "limit": V2_PAGE_LIMIT,
                 },
             )
@@ -378,7 +397,7 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
                     raise NeonError("consumption history returned a period_start with no time zone")
                 entry = by_period.setdefault(begun, {})
                 for metric in (m for frame in period.consumption for m in frame.metrics):
-                    if metric.metric_name in V2_METRICS.values():
+                    if metric.metric_name in (*V2_METRICS.values(), *STORAGE_METRICS):
                         if not math.isfinite(metric.value):
                             raise NeonError("consumption history returned a value that is not a number")
                         entry[metric.metric_name] = entry.get(metric.metric_name, 0.0) + metric.value
@@ -402,7 +421,7 @@ class Reading(BaseModel):
 
     def used(self, axis: str) -> float:
         if axis == "storage":
-            return _number(self.project.synthetic_storage_size) / BYTES_PER_GB
+            return self._storage()
         if self.usage is not None:
             if not self.usage.whole:
                 raise NeonError(
@@ -427,6 +446,27 @@ class Reading(BaseModel):
 
     def period_start(self, now: datetime) -> str:
         return self.project.consumption_period_start or _iso(billing_month(now)[0])
+
+    def _storage(self) -> float:
+        """GB-months billed this period. A database is never empty, so a 0 is a figure Neon does not give."""
+        found = self.usage.storage_bytes_month() if self.usage is not None else None
+        if self.usage is not None and found is not None:
+            if not self.usage.whole:
+                raise NeonError(
+                    f"the billing period began {self.usage.period_start}, before this month, so its billed "
+                    "storage was only partly read"
+                )
+            value = found
+        else:
+            value = _number(self.project.synthetic_storage_size)
+            if value <= 0:
+                raise NeonError(
+                    "consumption history names no storage metric, and the project's synthetic_storage_size reads "
+                    "0, which Neon reports on this plan whatever the size"
+                )
+        if value <= 0 and self.endpoints:
+            raise NeonError("billed storage reads 0 for a project that has a compute: Neon did not give the figure")
+        return value / BYTES_PER_GB
 
 
 def _number(value: float | None) -> float:
@@ -463,10 +503,11 @@ def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> 
         return _grade_transfer_bound(reading, line, config)
     used = reading.used(axis)
     unit = UNITS[axis]
+    billed = reading.usage is not None and (axis != "storage" or reading.usage.storage_bytes_month() is not None)
     source = (
-        ""
+        (", GB-months billed this period" if billed else ", project size")
         if axis == "storage"
-        else (", billed figure" if reading.usage is not None else ", project counter: consumption history has no row")
+        else (", billed figure" if billed else ", project counter: consumption history has no row")
     )
     detail = f"{used:.2f} of {line:g} {unit}, {100.0 * used / line:.0f}%{source}"
     if level(used, line, config.alert_at_percent) == "OK":
@@ -490,6 +531,15 @@ def _grade_transfer_bound(reading: Reading, line: float, config: NeonConfig) -> 
         f"at most {bound:.2f} of {line:g} GB, {100.0 * bound / line:.0f}%, project counter (public and private "
         "transfer): consumption history has no row"
     )
+
+
+def lines_of(spec: ProjectSpec) -> dict[str, float]:
+    """Each axis's line. Compute is the lower of the line and a hard quota: Neon stops the project at the quota,
+    so a warning measured only against the line would come after the stop."""
+    compute = spec.compute_cu_hours
+    if spec.limits == "hard_quota" and spec.quota_compute_time_seconds is not None:
+        compute = min(compute, spec.quota_compute_time_seconds / SECONDS_PER_HOUR)
+    return {"compute": compute, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
 
 
 def grade_quota(spec: ProjectSpec, reading: Reading) -> tuple[State, str]:
@@ -626,7 +676,7 @@ def _snapshot_entry(
     frozen: str | None,
 ) -> dict[str, object]:
     project = reading.project
-    lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb} if spec else {}
+    lines = lines_of(spec) if spec else {}
     axes: dict[str, object] = {}
     for axis in AXES:
         try:
@@ -729,7 +779,7 @@ def _grade_project(
             state(key, "unknown", f"{name} could not be read: {failures[pid]}")
         return
     reading = readings[pid]
-    lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
+    lines = lines_of(spec)
     for axis in AXES:
         try:
             st, detail = grade_axis(axis, reading, lines[axis], config)
