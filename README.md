@@ -106,7 +106,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `review_wait` †: The open pull requests that wait for a review, and for how long.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
-- `agent_heartbeat`: Heartbeats and structured log lines for agents.
 - `box_units` †: The state, memory and CPU of a host's systemd units.
 - `preflight`: Check environment variables, S3 and ArcticDB before a job starts.
 - `artifact_freshness`: Find S3 files that are missing or late.
@@ -146,7 +145,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 - `github_http`, `github_repos`: GitHub REST calls with retries; organisation-wide lists that are never silently cut.
 - `github_app`, `agent_pr` †: Short-lived App tokens; push an agent's branch, open and merge pull requests as the App (see below).
-- `redline`, `merge_policy`, `review_policy`: Which changes need the owner's approval (`nousergon-redline`), and who reviews; `review_policy` is an old name.
+- `redline`, `merge_policy`: Which changes need the owner's approval (`nousergon-redline`), and who reviews.
 - `merge_queue`: Which workflows are ready for a merge queue.
 - `issue_sync`: Keep one open issue per failing subject.
 - `workflow_health` †, `workflow_health_semantics` †: Find workflows that stopped or keep failing; declare a failure that is a finding.
