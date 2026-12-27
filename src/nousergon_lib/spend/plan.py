@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import math
 import os
 import signal
 import subprocess
@@ -35,6 +34,9 @@ from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend import claude_oauth
 from nousergon_lib.spend.models import ClaudeOAuthSource, ClaudePlanSource, CodexPlanSource, PlanConfig, SpendError
+from nousergon_lib.spend.values import code as _code
+from nousergon_lib.spend.values import iso_time
+from nousergon_lib.spend.values import number as _number
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -75,24 +77,10 @@ class S3Reader(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _S3Object: ...
 
 
-def _code(exc: ClientError) -> str:
-    return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
-
-
 def _object(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("expected an object")
     return cast(dict[str, object], value)
-
-
-def _number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
 
 
 def _first(mapping: dict[str, object], *names: str) -> object:
@@ -107,13 +95,7 @@ def _utc(moment: datetime) -> str:
 
 
 def _aware_iso(raw: object) -> datetime | None:
-    if not isinstance(raw, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
+    return iso_time(raw, assume_utc=False)
 
 
 def _resets_at(bucket: dict[str, object], now: datetime) -> str | None:
