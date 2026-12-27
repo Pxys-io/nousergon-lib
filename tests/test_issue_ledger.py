@@ -206,14 +206,29 @@ def test_an_archived_repository_keeps_its_unfinished_items_open_on_the_books_for
     world.label(left, "started")
     assert ledger.run()["in_progress"].value == 1
     world.archived.add("b")
-    asked = len(world.asked)
     after = ledger.run()
     assert (after["books"].state, after["in_progress"].value, after["dropped"].value) == ("ok", 0, 1)
     assert ledger.items()["b#1"] == ("dropped", None, "https://github.com/example/b")
-    assert not any("/b/issues/1" in path for path in world.asked[asked:])
     world.add("a", 3, body="Fixes example/b#1", pull=True)
+    asked = len(world.asked)
     assert ledger.run()["in_progress"].value == 1  # the new pull request alone, not b#1 again
+    assert not any("/b/issues/1" in path for path in world.asked[asked:])
     assert ledger.items()["b#1"][0] == "dropped"
+
+
+def test_an_issue_moved_out_of_a_repository_just_before_its_archive_starts_again_and_drops(world: World, ledger: Ledger) -> None:
+    moved = world.add("a", 1)
+    world.label(moved, "started")
+    ledger.run()
+    del world.items["a", 1]
+    world.items["b", 9] = {**moved, "node_id": "I_new", "number": 9, "repository_url": "https://api.github.com/repos/example/b",
+                           "html_url": "https://github.com/example/b/issues/9"}
+    world.events["I_new"], world.moved["a", 1] = world.events["I_a1"], ("b", 9)
+    world.archived.add("a")
+    for _ in range(2):
+        assert ledger.run()["books"].state == "ok"
+        assert ledger.items() == {"b#9": ("in progress", None, None)}
+    assert ledger.ask("SELECT count(DISTINCT item), count(*) FILTER (WHERE to_state = 'dropped') FROM nousergon.issue_move") == [(1, 0)]
 
 
 def test_an_issue_whose_only_pull_request_was_abandoned_long_ago_is_lost(world: World, ledger: Ledger) -> None:

@@ -711,12 +711,12 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
              archived: Iterable[str] = ()) -> tuple[Reading, list[Move]]:
     """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read.
 
-    ``archived`` names the repositories (owner/name) that GitHub has made read-only. Nobody can finish an item there, so
-    one that has not ended is dropped, with the repository as its evidence, and is not read again.
+    ``archived`` names the repositories (owner/name) that GitHub has made read-only. Nobody can finish an item that is
+    still there, so one that has not ended is dropped, with the repository as its evidence; one moved out before the
+    archive is followed to its new place as usual. Nothing in an archived repository starts.
     """
     reading = read_lists(github, repos, since, settings, pool)
     shut = {repo.lower() for repo in archived}
-    shelved = {row.item: row for row in rows.values() if row.state not in ENDED and row.key.repo in shut}
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
         by_key.setdefault(claim.key, []).append(claim)
@@ -750,8 +750,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                if untouched(row, reading.ids.get(row.item) or reading.things.get(row.key))}
     # Items on the ledger, found by id, by place, or by asking GitHub, which follows a move to another repository.
     homeless = {row.item: row.key for row in rows.values()
-                if row.state not in ENDED and row.item not in reading.ids and row.item not in settled
-                and row.item not in shelved}
+                if row.state not in ENDED and row.item not in reading.ids and row.item not in settled}
     asked = fetch(homeless.values())
     items: dict[str, Thing | None] = {}
     for row in rows.values():
@@ -786,8 +785,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         # the settings changed.
         news = (since is None or one.updated >= since or one.key in reading.naming or one.key in claimed
                 or one.assignees or one.labels & set(settings.start_labels))
-        if (one.key not in taken and one.key.repo not in shut and one.id not in shelved and recent(one)
-                and (alone(one) if one.is_pull else news)):
+        if one.key not in taken and recent(one) and (alone(one) if one.is_pull else news):
             items[one.id] = one
 
     def look(item_id: str) -> list[Move]:
@@ -796,6 +794,12 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             row = rows[item_id]
             gone = Stand(WAITING, now, f"missing@{now.isoformat()}", MISSING)
             return moves(row, item_id, row.key, row.kind, row.track, row.pulls, Event("", row.at, None), gone)
+        if item.key.repo in shut:  # where it is now: a transfer out of the repository before its archive is followed
+            if row is None or row.state in ENDED:
+                return []
+            shelved = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=row.owner,
+                            evidence=f"https://github.com/{item.key.repo}")
+            return moves(row, item_id, item.key, row.kind, row.track, row.pulls, Event("", row.at, None), shelved)
         item_claims = by_key.get(item.key, [])
         past = history(github.pages(f"/repos/{item.key.repo}/issues/{item.key.number}/timeline?per_page=100"), settings)
         naming = {pull.key: pull for pull in past.pulls if item.key in pull.names}
@@ -831,12 +835,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
-    dropped = [move for row in shelved.values() for move in moves(
-        row, row.item, row.key, row.kind, row.track, row.pulls, Event("", row.started, None),
-        Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=row.owner,
-              evidence=f"https://github.com/{row.key.repo}"))]
-    return reading, dropped + [move for made in pool.map(look, [item for item in items if item not in settled | set(shelved)])
-                               for move in made]
+    return reading, [move for made in pool.map(look, [item for item in items if item not in settled]) for move in made]
 
 
 def read_tracks(github: GitHub, settings: Settings, now: datetime,
@@ -909,11 +908,14 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
     return made
 
 
-def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings) -> list[str]:
-    """The items on which the ledger and GitHub's lists differ, each with how."""
+def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings, archived: Iterable[str] = ()) -> list[str]:
+    """The items on which the ledger and GitHub's lists differ, each with how. One in an ``archived`` repository can't."""
     wrong: list[str] = []
     places = {row.key: row for row in rows.values()}
+    shut = {repo.lower() for repo in archived}
     for key, one in reading.things.items():
+        if key.repo in shut:
+            continue
         row = rows.get(one.id) or places.get(key)
         if row is None:
             held = bool(one.assignees or one.labels & set(settings.start_labels) or any(
@@ -1097,7 +1099,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
     else:
         rows = {move.row.item: move.row for move in made}
-    wrong = (record_problems + broken + disagreements(reading, rows, settings)
+    wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
