@@ -50,16 +50,23 @@ def sns(message: object) -> dict[str, object]:
     return {"Records": [{"Sns": {"MessageId": "m-1", "Message": body}}]}
 
 
+def _console_link(text: str) -> str:
+    """The URL on the alarm text's console line."""
+    (line,) = [line for line in text.splitlines() if line.startswith("AWS Console: ")]
+    return line.removeprefix("AWS Console: ")
+
+
 def test_alarm_text_names_alarm_state_metric_and_console_link() -> None:
     text = bt._format_alarm_message({**ALARM, "AlarmArn": "arn:aws:cloudwatch:us-east-2:acct:alarm:test-alarm"}, {})
     for part in ("BACKSTOP", "test-alarm", "OK → ALARM", "AWS/Lambda / Errors my-function", "cloudwatch"):
         assert part in text
-    assert "https://us-east-2.console.aws.amazon.com/cloudwatch/home?region=us-east-2#" in text
+    assert _console_link(text).startswith("https://us-east-2.console.aws.amazon.com/cloudwatch/home?region=us-east-2#")
 
 
 def test_console_link_falls_back_to_the_function_region_without_an_arn() -> None:
     alarm = {k: v for k, v in ALARM.items() if k != "AlarmArn"}
-    assert "https://eu-west-1.console.aws.amazon.com/" in bt._format_alarm_message(alarm, {"AWS_REGION": "eu-west-1"})
+    link = _console_link(bt._format_alarm_message(alarm, {"AWS_REGION": "eu-west-1"}))
+    assert link.startswith("https://eu-west-1.console.aws.amazon.com/")
 
 
 def test_long_dimension_values_cannot_push_an_alarm_past_telegrams_limit() -> None:
