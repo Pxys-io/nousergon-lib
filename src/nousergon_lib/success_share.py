@@ -72,8 +72,18 @@ from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Protocol, cast
 
 import yaml
 from cronsim import CronSim
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.cron import schedule_crons
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
@@ -151,15 +161,10 @@ class Component(BaseModel):
         return self
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: Name
     bucket: str = Field(min_length=1)
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: The one place the target is written.
     target: Annotated[float, Field(gt=0, le=1)]
     window_days: Annotated[int, Field(ge=1, le=366)] = 28
@@ -168,6 +173,13 @@ class Config(BaseModel):
     releases: list[Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=list)
     #: A timer that a release installs and that is left out on purpose, with the reason.
     not_counted: dict[Timer, Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=dict)
+
+    @field_validator("check_id")
+    @classmethod
+    def _check_id_starts_alphanumeric(cls, value: str) -> str:
+        if not re.match(r"^[A-Za-z0-9]", value):
+            raise ValueError("check_id must start with a letter or digit")
+        return value
 
     @model_validator(mode="after")
     def _excused_need_releases(self) -> Config:

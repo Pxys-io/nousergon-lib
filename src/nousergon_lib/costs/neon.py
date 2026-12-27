@@ -61,6 +61,7 @@ from krepis.http_retry import request_with_retry
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
@@ -123,13 +124,8 @@ class ProjectSpec(_Model):
         return self
 
 
-class NeonConfig(_Model):
-    check_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+$")]
+class NeonConfig(_Model, CheckSettings):
     checks_bucket: Annotated[str, Field(min_length=1)]
-    #: How often the timer runs this, and how much later its record may still count as current. The awake
-    #: share compares two snapshots this far apart, give or take the grace.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: Full name of the SSM SecureString that holds the Neon API key (an organisation key, read-only use).
     secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
     org_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+$")]

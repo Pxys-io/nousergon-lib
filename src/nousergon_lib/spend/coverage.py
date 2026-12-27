@@ -21,9 +21,10 @@ from uuid import uuid4
 import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 from krepis.aws_region import resolve_region
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
@@ -52,13 +53,10 @@ class SSMClient(Protocol):
     def get_paginator(self, operation_name: Literal["describe_parameters"]) -> _Paginator: ...
 
 
-class CoverageConfig(BaseModel):
+class CoverageConfig(CheckSettings):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    check_id: _NONEMPTY
     checks_bucket: _NONEMPTY
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     region: _NONEMPTY | None = None
     spend_sources: dict[_NONEMPTY, Annotated[list[_PARAM], Field(min_length=1)]] = Field(default_factory=dict)
     no_cost: dict[_PARAM, _NONEMPTY] = Field(default_factory=dict)

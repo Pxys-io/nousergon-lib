@@ -111,6 +111,7 @@ from pydantic import (
     field_validator,
 )
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GitHubRateLimitFault, api_json
@@ -155,16 +156,10 @@ class Repository(BaseModel):
         return value
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: str
-    bucket: str
-    #: How often the caller really runs this, and how late a run may be before its record is stale.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
+    bucket: Annotated[str, StringConstraints(min_length=1)]
     repositories: dict[RepositoryName, Repository] = Field(min_length=1)
     unwatched: dict[RepositoryName, str] = Field(default_factory=dict)
 
