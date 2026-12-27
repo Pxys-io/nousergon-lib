@@ -132,13 +132,14 @@ def test_a_rescan_that_fails_for_another_reason_makes_images_unknown() -> None:
     assert images.state == "unknown" and "scan not started" in images.detail
 
 
-def test_each_source_is_routed_apart_through_its_condition() -> None:
+def test_a_finding_pages_and_each_source_is_routed_apart_through_its_condition() -> None:
     patch = Ssm([{**PATCHED[0], "MissingCount": 3, "FailedCount": 1}])
     measured = sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), patch)
     status, _, findings = derive(measured, sf.KEYS, NOW, NOW)
     assert status == "attention"
     assert findings == [{"key": "patch", "detail": "1 with open missing or failed patches: i-0 (1 failed, 3 missing)",
                          "condition": "security_patch"}]
+    assert all(item.pages for item in measured)
 
 
 def test_a_host_without_a_current_clean_patch_scan_is_not_scanned_and_old_findings_still_count() -> None:
