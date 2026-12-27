@@ -896,7 +896,20 @@ def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> li
     return problems
 
 
-def _log_coverage(agent: LogAgent, config: _AgentConfig, brings: Mapping[Path, list[str]]) -> list[str]:
+def _unbuilt_units(folder: Path) -> list[str]:
+    """The unit names that a product brings as far as its files say: its `units/` and `deploy_unit`."""
+    names = {path.name for path in (folder / "units").glob("*")}
+    with suppress(OSError, UnicodeError, Refused):
+        block = load(folder / "config.yaml", other_release=True)
+        if block.deploy_unit:
+            names |= {f"{block.product}-deploy.{suffix}" for suffix in ("service", "timer")}
+    return sorted(names)
+
+
+def _log_coverage(
+    agent: LogAgent, config: _AgentConfig, brings: Mapping[Path, list[str]], *, complete: bool
+) -> list[str]:
+    """Without `complete`, `brings` lacks a product, so no exception is known to be unused."""
     patterns = [pattern for entry in config.collect_list for pattern in entry.units]
     problems: list[str] = []
     used: set[str] = set()
@@ -911,7 +924,7 @@ def _log_coverage(agent: LogAgent, config: _AgentConfig, brings: Mapping[Path, l
                     f"{folder}: {unit} has no log coverage: add it to journald.collect_list[].units in {agent.config}"
                     " or to log_agent.left_out with a reason"
                 )
-    for key in sorted(agent.left_out.keys() - used):
+    for key in sorted(agent.left_out.keys() - used if complete else ()):
         problems.append(f"log_agent.left_out: {key} allowed nothing; remove it")
     return problems
 
@@ -989,8 +1002,10 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             due = reached(changed, folders, repository, since, every)
             if settings.log_agent is not None:
                 for folder in set(folders) - due:
-                    block = load(tree / folder / "config.yaml", other_release=True)
-                    if block.render or block.deploy_unit:
+                    block = None
+                    with suppress(OSError, UnicodeError, Refused):
+                        block = load(tree / folder / "config.yaml", other_release=True)
+                    if block is None or block.render:  # only a build names its units, or says what is wrong
                         due.add(folder)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
@@ -1011,6 +1026,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                 return failure
 
         brings = {folder: [path.name for path in (tree / folder / "units").glob("*")] for folder in skipped}
+        logged = {folder: _unbuilt_units(tree / folder) for folder in skipped}
         with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
             for folder, units in zip(folders, pool.map(product, folders)):
                 if isinstance(units, Exception):
@@ -1018,13 +1034,15 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     continue
                 checked += units is not None
                 brings[folder] = units or []
+                logged[folder] = _unbuilt_units(tree / folder) if units is None else units
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
         deploys: dict[Path, Deploy] = {}
         for folder in brings:  # includes skipped products and excludes failed ones
             with suppress(OSError, UnicodeError, Refused):
                 deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
         if settings.log_agent is not None and agent_config is not None:
-            problems += _log_coverage(settings.log_agent, agent_config, brings)
+            complete = len(logged) == len(skipped) + len(folders)
+            problems += _log_coverage(settings.log_agent, agent_config, logged, complete=complete)
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
