@@ -44,8 +44,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.host_deploy import retired_names_in
@@ -60,16 +61,10 @@ ENDED = {errno.ENOENT, errno.ENODEV, errno.ESRCH}
 Text = Annotated[str, StringConstraints(min_length=1)]
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: str
-    bucket: str
-    #: How often the caller really runs this, and how late a run may be before its record is stale.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
+    bucket: Text
     #: Names of the retired repositories, and of their old checkouts where those differ.
     names: list[Text] = Field(min_length=1)
     #: `fnmatch` patterns of the files that releases install; `*` crosses folders.

@@ -73,6 +73,7 @@ from botocore.exceptions import ClientError  # pyright: ignore[reportMissingType
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.cost_gate.grade import (  # the glob semantics the pre-merge cost gate already uses
     action_matches,
@@ -191,12 +192,9 @@ class CapabilityGate(_Model):
         return self
 
 
-class CapabilityConfig(_Model):
-    #: The fleet check this publishes, and the bucket of the fleet check records.
-    check_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+$")]
+class CapabilityConfig(_Model, CheckSettings):
+    #: Bucket of the fleet check records.
     checks_bucket: Annotated[str, Field(min_length=1)]
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     enforcement: Enforcement
     #: Services declared to carry a breaker (a budget action that denies the service's actions).
     #: Verified live only when the check is given a :class:`BudgetsReader`.

@@ -50,8 +50,9 @@ from pathlib import Path
 from typing import Annotated, Protocol, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.run_check import Measurement, run_check
@@ -65,15 +66,10 @@ NAMED = 40
 QUOTA = {"LimitExceededException", "ScanQuotaExceededException"}
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: str
-    bucket: str
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
+    bucket: Text
     organization: Text
     region: Text
     hosts: Annotated[list[Text], Field(min_length=1)]

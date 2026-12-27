@@ -65,6 +65,7 @@ from typing import Annotated, Literal, Protocol, cast
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from nousergon_lib import rehearsal
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.host_release import CommandFailed, run_command, template
@@ -110,16 +111,10 @@ class _Timer(BaseModel):
 _TIMERS = TypeAdapter(list[_Timer])
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]+$")]
     bucket: Nonempty
-    #: How often the caller really runs this, and how late a run may be before its record is stale.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: Folders whose units are read, each with its last slash.
     unit_paths: Annotated[list[Annotated[str, StringConstraints(pattern=r"^/(?:.*/)?$")]], Field(min_length=1)]
     #: Keys whose value names a credential held elsewhere, never the credential itself.
