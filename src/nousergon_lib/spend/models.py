@@ -51,12 +51,10 @@ class _Balance(_Model):
     floor_usd: Usd
 
 
-class DeepInfraBalanceSource(_Balance):
-    """A prepaid DeepInfra account, read from its billing checklist. The burn is the fall of the balance over
-    the readings the document keeps since the last top-up, so a top-up does not count as negative spend."""
+class _MeasuredBalance(_Balance):
+    """A balance read each run, whose burn is the fall of the stored readings since the last top-up, so a
+    top-up does not count as negative spend."""
 
-    meter: Literal["deepinfra_balance"]
-    secret: ParameterName
     #: The burn is measured over this many days of stored readings.
     burn_days: Annotated[float, Field(gt=0, le=14)]
     #: Until the readings since the last top-up span this many hours the burn is not known, and only the floor
@@ -77,6 +75,29 @@ class DeepInfraBalanceSource(_Balance):
         return self
 
 
+class DeepInfraBalanceSource(_MeasuredBalance):
+    """A prepaid DeepInfra account, read from its billing checklist."""
+
+    meter: Literal["deepinfra_balance"]
+    secret: ParameterName
+
+
+JsonField = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+
+
+class PublishedBalanceSource(_MeasuredBalance):
+    """A prepaid credit whose balance another job publishes as a JSON object in S3, such as the server's own
+    ledger of a provider credit no key we hold can read. A reading is the document's dollars at its own time,
+    so a publisher that stops leaves the last reading to age into unknown after ``max_unread_hours``."""
+
+    meter: Literal["published_balance"]
+    document: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
+    #: Top-level field with the dollars left: a number.
+    usd_field: JsonField = "available_usd"
+    #: Top-level field with when the publisher read it: an ISO 8601 time with its offset.
+    at_field: JsonField = "generated_at"
+
+
 class RecordedBalanceSource(_Balance):
     """A prepaid credit no API key we hold can read, recorded by a person: the balance on the provider's page,
     when it was read, and the burn they expect. What is left now is estimated from those, and the line is
@@ -92,7 +113,9 @@ class RecordedBalanceSource(_Balance):
     expires_on: Annotated[date | None, Field(strict=False)] = None
 
 
-BalanceSource = Annotated[DeepInfraBalanceSource | RecordedBalanceSource, Field(discriminator="meter")]
+BalanceSource = Annotated[
+    DeepInfraBalanceSource | PublishedBalanceSource | RecordedBalanceSource, Field(discriminator="meter")
+]
 
 
 class SpendConfig(_Model):

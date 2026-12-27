@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import math
 from collections.abc import Callable
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, cast
 
 import requests
 from krepis.http_retry import request_with_retry
 from pydantic import BaseModel, ConfigDict, Field
 
-from nousergon_lib.spend.models import DeepInfraBalanceSource, DeepInfraSource, SpendError
+from nousergon_lib.spend.models import DeepInfraBalanceSource, DeepInfraSource, PublishedBalanceSource, SpendError
 
 DEEPINFRA_USAGE_URL = "https://api.deepinfra.com/payment/usage"
 DEEPINFRA_CHECKLIST_URL = "https://api.deepinfra.com/payment/checklist"
@@ -68,3 +70,26 @@ def deepinfra(source: DeepInfraSource, now: datetime, secret: Secret) -> float:
     if len(totals) != 1:
         raise SpendError(f"the answer lists {period} {len(totals)} times")
     return totals[0] / 100
+
+
+def published_balance(source: PublishedBalanceSource, fetch: Callable[[str], bytes]) -> tuple[float, datetime]:
+    """The dollars left and when the publisher read them. Anything else than a number and a time with its
+    offset is an error, never zero, and the message names only the field."""
+    try:
+        found: object = json.loads(fetch(source.document))
+    except json.JSONDecodeError as exc:
+        raise SpendError("the published balance is not JSON") from exc
+    if not isinstance(found, dict):
+        raise SpendError("the published balance is not a JSON object")
+    fields = cast("dict[str, object]", found)
+    usd = fields.get(source.usd_field)
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd):
+        raise SpendError(f"{source.usd_field} is not a number")
+    at = fields.get(source.at_field)
+    try:
+        when = datetime.fromisoformat(at) if isinstance(at, str) else None
+    except ValueError:
+        when = None
+    if when is None or when.tzinfo is None:
+        raise SpendError(f"{source.at_field} is not a time with its offset")
+    return round(float(usd), 4), when
