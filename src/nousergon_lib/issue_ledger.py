@@ -503,6 +503,18 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | N
     return Stand(WAITING, at, event_id, PROOF, item.closed_by)
 
 
+def _holding(item: Thing, pulls: Sequence[Thing], claims: Sequence[Claim],
+             settings: Settings) -> tuple[bool, str | None, Claim | None]:
+    """Whether something holds an issue, by whom, and its active claim: the one place that decides it."""
+    active_claim = max((one for one in claims if one.ended is None),
+                       key=lambda one: (one.since, one.owner), default=None)
+    live = [pull for pull in pulls if pull.is_open and pull.author not in settings.ignored_authors
+            and pull.key.repo.startswith(f"{settings.org.lower()}/")]
+    holder = (active_claim.owner if active_claim else None) or next(iter(item.assignees), None) or (
+        live[-1].author if live else None)
+    return holder is not None or bool(item.labels & set(settings.holding_labels)), holder, active_claim
+
+
 def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Sequence[Claim] | None,
           begun: Sequence[Event], proof: Thing | None, settings: Settings, now: datetime) -> Stand:
     """Where an item is now. ``pulls`` are the pull requests that name it, ``proof`` the merged one that a
@@ -510,11 +522,9 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     if not item.is_open:
         return _closed(item, past, pulls, proof, settings)
     claims = _claims(claim)
-    active_claim = max((one for one in claims if one.ended is None), key=lambda one: (one.since, one.owner), default=None)
+    held, holder, active_claim = _holding(item, pulls, claims, settings)
+    held = held or item.is_pull
     live = [pull for pull in pulls if pull.is_open]
-    holder = (active_claim.owner if active_claim else None) or next(iter(item.assignees), None) or (
-        live[-1].author if live else None)
-    held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
     ended_ids = {f"claim:{one.owner}@{one.since.isoformat()}" for one in claims if one.ended is not None}
     holder = holder or (next((start.who for start in reversed(begun)
                               if start.who and start.id not in ended_ids), None) if held else None)
@@ -806,10 +816,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
             to = stand(item, past, named, claim, begun, proof, settings, now)
-        other_held = bool(item.assignees or item.labels & set(settings.holding_labels)
-                          or any(one.ended is None for one in item_claims)
-                          or any(pull.is_open for pull in naming.values()))
-        if (item.key in frozen_keys and row is not None and row.state == IN_PROGRESS and not other_held
+        other_held = _holding(item, named, item_claims, settings)[0]
+        if (item.key in frozen_keys and row is not None and row.state not in ENDED and not other_held
                 and item.is_open):
             return []
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
@@ -989,13 +997,16 @@ def _record_claims(payload: Json, record: ClaimRecord, now: datetime) -> tuple[l
     return found, now - ran_at > MAX_AGE
 
 
-def read_claim_records(bucket: str, settings: Settings,
-                       now: datetime) -> tuple[list[Claim], list[str], dict[str, set[Key]]]:
+def read_claim_records(bucket: str, settings: Settings, now: datetime,
+                       last_run: datetime | None = None,
+                       closed: Iterable[Key] = ()) -> tuple[list[Claim], list[str], dict[str, set[Key]]]:
     """The claims in the configured records, the failures that make the books look, and the keys each failed
-    record is known to hold."""
+    record is known to hold. An ended row counts only if it ended after ``last_run`` and its issue is not
+    already ``closed``."""
     claims: list[Claim] = []
     failures: list[str] = []
     failed: dict[str, set[Key]] = {}
+    ended_closed = set(closed)
     s3: _RecordS3 | None = None
     for record in settings.claim_records:
         try:
@@ -1011,7 +1022,10 @@ def read_claim_records(bucket: str, settings: Settings,
             failures.append(f"claim record {record.owner} ({record.key}) is more than an hour old")
             failed.setdefault(record.owner, set()).update(one.key for one in found if one.ended is None)
         else:
-            claims.extend(found)
+            claims.extend(
+                one for one in found
+                if one.ended is None or (
+                    (last_run is None or one.ended > last_run) and one.key not in ended_closed))
     return claims, failures, failed
 
 
@@ -1032,7 +1046,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                if not repo.get("archived") and cast("str", repo["name"]) not in settings.left_out]
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
-    since, opened, claims = None, now, []
+    since, opened, claims, last_run = None, now, [], None
     if publish:
         import psycopg2
 
@@ -1043,9 +1057,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             rows = current(cursor)
             cursor.execute("SELECT min(read_to), max(read_to) FROM nousergon.issue_pass")
             first, last = cast("tuple[datetime | None, datetime | None]", cursor.fetchone())
-            since, opened = (last - OVERLAP if last else None), first or now
+            since, opened, last_run = (last - OVERLAP if last else None), first or now, last
             claims = read_claims(cursor, settings)
-    record_claims, record_problems, record_failed = read_claim_records(bucket, settings, now)
+    record_claims, record_problems, record_failed = read_claim_records(
+        bucket, settings, now, last_run, (row.key for row in rows.values() if row.state in ENDED))
     frozen = {key for keys in record_failed.values() for key in keys}
     for owner in record_failed:
         frozen.update(row.key for row in rows.values() if row.owner == owner and row.state == IN_PROGRESS)

@@ -646,3 +646,61 @@ def test_a_failed_claim_record_is_named_even_when_other_problems_fill_the_books_
     assert second["books"].state == "attention"
     assert second["books"].detail is not None and "shipru" in second["books"].detail
     assert second["books"].detail is not None and "claims.json" in second["books"].detail
+
+
+@mock_aws
+def test_an_ended_record_claim_reads_a_finished_issue_or_an_old_row_again(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    done, dropped = world.add("a", 1), world.add("a", 2)
+    world.add("a", 4)
+    pull = world.add("a", 3, body="Closes #1", pull=True)
+    settings = with_records(("shipru", "claims.json"))
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(hours=1, minutes=30)), "rows": []})
+    ledger.run(settings=settings)
+    world.label(done, "started")
+    world.close(pull, merged=True)
+    world.close(done)
+    world.label(dropped, "started")
+    world.say(dropped, "Not needed any more.")
+    world.close(dropped, reason="not_planned")
+    ended = world.now + timedelta(minutes=30)
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(hours=1, minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": iso(ended)},
+        {"table": "issue", "item": "example/a#2", "taken": iso(world.now), "ended": iso(ended)},
+        {"table": "issue", "item": "example/a#4", "taken": iso(world.now - timedelta(hours=1)),
+         "ended": iso(world.now - timedelta(minutes=30))}]})
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "ok"
+    assert {name: row[0] for name, row in ledger.items().items()} == {"a#1": "done", "a#2": "dropped"}
+    # The finished issues are done and dropped, and a new ended row is not a claim; an old ended row is not either.
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(hours=1, minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": iso(world.now + timedelta(minutes=30))},
+        {"table": "issue", "item": "example/a#2", "taken": iso(world.now), "ended": iso(world.now + timedelta(minutes=30))},
+        {"table": "issue", "item": "example/a#4", "taken": iso(world.now - timedelta(hours=1)),
+         "ended": iso(world.now - timedelta(minutes=30))}]})
+    world.asked.clear()
+    third = ledger.run(settings=settings)
+    assert third["books"].state == "ok"
+    assert {name: row[0] for name, row in ledger.items().items()} == {"a#1": "done", "a#2": "dropped"}
+    assert not [path for path in world.asked if "/timeline" in path and ("/1/" in path or "/2/" in path or "/4/" in path)]
+
+
+@mock_aws
+def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    world.add("a", 1)
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": None}]})
+    settings = with_records(("shipru", "claims.json"))
+    ledger.run(settings=settings)
+    pull = world.add("a", 2, body="Closes #1", pull=True)
+    pull["user"] = {"login": "helper"}
+    write_record("claims.json", b"not json")
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "attention"
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
