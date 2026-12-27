@@ -3069,6 +3069,15 @@ def test_a_running_worker_too_busy_to_answer_once_fails_the_deploy_job(tmp_path:
     assert not any(" restart " in call for call in host.calls)
 
 
+def test_a_watched_release_outlasts_its_watch_while_a_run_waits_for_an_answer(tmp_path: Path) -> None:
+    host = _upgraded(tmp_path, watch_seconds=3600)
+    host.installs = replace(host.installs, health_seconds=60)
+    host.unhealthy, began = True, host.now
+    with pytest.raises(deploy.Unproven):
+        _ = host.deployer().tend(host.root / "releases" / host.commit)
+    assert host.now == began
+
+
 def test_a_failed_readiness_probe_never_logs_or_publishes_what_the_probe_printed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

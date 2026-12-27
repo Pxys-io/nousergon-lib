@@ -26,7 +26,7 @@ then the ready workers are soaked for `soak_seconds` (the same `health_seconds` 
 must still be the same process with the same links. Readiness that arrives within its deadline is
 not rolled back for having been slow. Every later run gives a program that runs the same
 `health_seconds` to answer, as Kubernetes' `failureThreshold` lets a probe fail more than once; a stopped
-worker or a changed unit is repaired at once.
+worker or a changed unit is repaired at once, and a watched release (below) is judged at once.
 
 A release that goes bad after it was proven is watched for the time its configuration names
 (`Watch`): when two runs in a row end with its workers or its health
@@ -1586,8 +1586,10 @@ class Deployer:
         boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
         root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
-            # A running program may be too busy to answer once. It gets as long as it gets to start.
-            seen, late = self.ready(release, self.pin(release).health_seconds, Drift, Stopped)
+            # A running program may be too busy to answer once. It gets as long as it gets to start, except while
+            # it is watched: there each run counts, and waiting could outlast the watch.
+            limit = 0 if Watch.read(root, release) else self.pin(release).health_seconds
+            seen, late = self.ready(release, limit, Drift, Stopped)
             if late >= 5:
                 self.log("health", "answered_late", release=release.name, seconds=round(late, 1))
             live = True
