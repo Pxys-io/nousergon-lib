@@ -127,6 +127,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `dispatch_lease`: Let only one run of a job hold its lane, with a lease in S3.
 - `vcpu_responder`: Lambda that stops unexpected EC2 instances when a vCPU alarm fires.
 - `sf_recovery`: Lambda that restarts a failed Step Functions run after a fix.
+- `backstop_telegram`: Lambda that forwards the backstop alarm topic to Telegram, with nothing but the standard library and boto3.
 - `host_deploy` †, `host_release`: Install hash-locked releases on a systemd host, and roll back.
 - `host_files`: Check nginx and cloud-init files before they merge.
 - `release_channel` †, `release_follow` †: Publish a tested wheel as a release; open pull requests that move release pins.
