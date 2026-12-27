@@ -2094,3 +2094,40 @@ def test_a_budget_page_that_reached_no_channel_is_sent_again_next_run(world: tup
     alerts = FakeAlerts()
     assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
     assert len(alerts.budget_pages()) == 1
+
+
+def _aws_days(line_id: str, through: int, mtd: float) -> list[tuple[object, ...]]:
+    return [
+        (
+            line_id,
+            "aws",
+            line_id.removeprefix("aws:"),
+            date(2026, 3, n + 1),
+            None,
+            mtd,
+            mtd,
+            n,
+            "reading",
+            datetime(2026, 3, n + 1, 23, tzinfo=UTC),
+            date(2026, 3, n),
+            0.0,
+            mtd,
+        )
+        for n in range(1, through + 1)
+    ]
+
+
+def test_an_aws_service_that_left_a_fresh_billing_export_is_not_stale() -> None:
+    """The incident: a service renamed in the export kept its old line, stale for weeks at $0."""
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    gone = rows["aws:Example Stream"]
+    assert gone["status"] != "stale" and gone["data_through"] == "2026-03-09"
+    assert rows["aws:Example Compute"]["status"] != "stale"
+
+
+def test_aws_lines_are_stale_when_the_billing_export_itself_is_old() -> None:
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 4, 12.0)
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    assert rows["aws:Example Stream"]["status"] == "stale"
+    assert rows["aws:Example Compute"]["status"] == "stale"

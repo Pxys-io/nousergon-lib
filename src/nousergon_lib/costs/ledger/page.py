@@ -227,6 +227,12 @@ def page_rows(
     by_line: dict[str, list[Values]] = {}
     for r in stored:
         by_line.setdefault(str(r[LINE]), []).append(r)
+    # The AWS billing export is one document for every service: a service that stops appearing in an export
+    # that keeps arriving has had no new charges, so its data runs as far as the export's newest day.
+    aws_through = max(
+        (t if isinstance(t := r[THROUGH], date) else cast(date, r[DAY]) for r in stored if str(r[PROVIDER]) == "aws"),
+        default=None,
+    )
     rows: list[Row] = []
     for line_id, recs in by_line.items():
         recs = sorted(recs, key=lambda r: cast(date, r[DAY]))
@@ -242,6 +248,8 @@ def page_rows(
         trend = _paid_trend(recs, spec)
         stored_through = last[THROUGH]
         through: date = stored_through if isinstance(stored_through, date) else cast(date, last[DAY])
+        if str(last[PROVIDER]) == "aws" and aws_through is not None:
+            through = max(through, aws_through)
         # A month to date that fell below the last good one is a bad read: show the good one, as stale.
         good = None
         if str(last[PROVIDER]) != "aws":
