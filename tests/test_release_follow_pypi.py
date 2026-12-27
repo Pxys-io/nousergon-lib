@@ -92,6 +92,8 @@ echo compiled > "$5"
 
 
 @pytest.mark.parametrize(("path", "header"), [
+    # Header selection skips non-uv commands. Removing the argv[:1] check has no effect because
+    # every selected header starts with "uv " and an empty argv still fails the "compile" check.
     (LOCK, f"other pip compile -o {LOCK} -"),
     (LOCK, f"uv pip install -o {LOCK} -"),
     (LOCK, f"uv pip compile -o {LOCK} requirements.in"),
