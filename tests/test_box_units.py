@@ -553,3 +553,15 @@ def test_a_span_over_an_hour_allows_as_much_more(host: None, monkeypatch: pytest
     _ = box.read(0, "a", 100)
     late = box.read(65, "a", 2000)
     assert (late.state, late.detail) == ("ok", "no service used over 1950 s of CPU since 22:15 UTC")
+
+
+def test_a_running_service_without_a_counter_is_not_reported_as_within_its_limit(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    never_ran = FINISHED.replace("CPUUsageNSec=1000000000", "CPUUsageNSec=[not set]")
+    recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "",
+             RUNNING.replace("CPUUsageNSec=20000000000", "CPUUsageNSec=[not set]") + "\n\n" + never_ran)
+    box = CpuHost(monkeypatch)
+    *_, exempt = box_units.measure(box.config, NOW, publish=True)
+    assert exempt.state == "ok"
+    config = box.config.model_copy(update={"cpu": box_units.CpuLimit(seconds_per_hour=1800)})
+    *_, cpu = box_units.measure(config, NOW + timedelta(minutes=15), publish=True)
+    assert (cpu.state, cpu.detail) == ("unknown", "systemd gives no CPU counter for: example-worker@one.service")

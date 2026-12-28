@@ -562,6 +562,9 @@ def _cpu_measurement(limit: CpuLimit, document: Document, last: Document | None,
     counters = {row.unit: Counter(seconds=row.cpu_seconds, run=row.invocation_id,
                                   started=datetime.fromisoformat(row.started) if row.started else None)
                 for row in document.rows if row.kind == "service" and row.cpu_seconds is not None}
+    judged = [row for row in document.rows if row.kind == "service" and not any(fnmatchcase(row.unit, name) for name in limit.exempt)]
+    # One that never ran has no counter; one with a process must have it, or it could use any amount unseen.
+    unmeasured = [row.unit for row in judged if row.sub_state in ("running", "start") and row.cpu_seconds is None]
     # Half a cadence more than an hour, because a timer runs a little early or late.
     kept = [reading for reading in (last.cpu_readings if last else []) if now - reading.at <= HOUR + max_age / 2]
     document.cpu_readings = [*kept, Reading(at=now, counters=counters)]
@@ -570,13 +573,15 @@ def _cpu_measurement(limit: CpuLimit, document: Document, last: Document | None,
     document.cpu_last_hour = [Used(unit=unit, seconds=round(seconds, 1)) for unit, seconds in used[:TOP] if seconds >= 1]
     allowed = limit.seconds_per_hour * max(1, (now - since) / HOUR)
     over = [f"{unit} used {seconds:.0f} s" for unit, seconds in used
-            if seconds > allowed and not any(fnmatchcase(unit, pattern) for pattern in limit.exempt)]
-    state: Literal["ok", "attention", "unknown"] = "ok" if complete else "unknown"
+            if seconds > allowed and any(row.unit == unit for row in judged)]
+    state: Literal["ok", "attention", "unknown"] = "ok" if complete and not unmeasured else "unknown"
     if over:
         state = "attention"
         detail = f"CPU since {since:%H:%M} UTC: {', '.join(over)}; the limit is {allowed:.0f} s"
     elif not complete:
         detail = "systemd did not answer every unit"
+    elif unmeasured:
+        detail = "systemd gives no CPU counter for: " + ", ".join(unmeasured)
     elif kept:
         detail = f"no service used over {allowed:.0f} s of CPU since {since:%H:%M} UTC"
     else:
