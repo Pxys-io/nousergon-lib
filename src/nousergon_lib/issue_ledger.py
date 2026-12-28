@@ -609,15 +609,15 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     opened = [(pull, review) for pull, review in known if review.state == REVIEW_OPEN]
     chosen = min(opened, key=lambda found: (found[1].at, str(found[0].key))) if opened else (
         max(known, key=lambda found: (found[1].at, found[0].created, str(found[0].key))) if known else None)
-    requested = max(begun[-1].at, chosen[1].at) if chosen else begun[-1].at
+    review = chosen[1] if chosen else None
+    requested = review.at if review else begun[-1].at
     for comment in reversed(past.comments):
         if waits := WAITS.search(comment.body):
             if comment.at > requested:
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
                              as_date(waits["until"]), comment.url)
             break
-    if chosen:
-        pull, review = chosen
+    if review:
         if review.state == REVIEW_OPEN:
             return Stand(WAITING, review.at, f"review@{review.head}", A_REVIEW, holder, evidence=review.url)
         if review.state == REVIEW_PASS:

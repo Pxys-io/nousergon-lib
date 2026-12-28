@@ -9,6 +9,7 @@ import re
 import urllib.error
 import urllib.parse
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -27,6 +28,9 @@ SETTINGS = issue_ledger.Settings.model_validate({
     "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans", "priorities": "order.md",
     "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"},
     "ignored_authors": ["helper"]})
+
+
+REVIEWS = SETTINGS.model_copy(update={"review_label": "review", "reviewer": "sam", "review_hours": 4})
 
 
 def iso(at: datetime) -> str:
@@ -58,6 +62,8 @@ class World:
         self.now = T0
         self.items: dict[tuple[str, int], dict[str, Any]] = {}
         self.events: dict[str, list[dict[str, Any]]] = {}
+        self.pushes: list[dict[str, str]] = []
+        self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.moved: dict[tuple[str, int], tuple[str, int]] = {}
         self.broken = ""
         self.asked: list[str] = []
@@ -84,6 +90,10 @@ class World:
             self.events[self.items[repo, int(name)]["node_id"]].append(
                 {"event": "cross-referenced", "created_at": iso(self.now), "source": {"type": "issue", "issue": item}})
         return item
+
+    def push(self, pull: dict[str, Any], sha: str) -> None:
+        pull["head"] = {"ref": "work", "sha": sha}
+        self.pushes.insert(0, {"after": sha, "timestamp": iso(self.now)})
 
     def event(self, item: dict[str, Any], kind: str, **fields: object) -> None:
         item["updated_at"] = iso(self.now)
@@ -140,8 +150,12 @@ class World:
             if self.priorities is None:
                 raise urllib.error.HTTPError(path, 404, "secret text", Message(), None)
             return {"content": base64.b64encode(self.priorities.encode()).decode()}, ""
-        if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
+        if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/(?:timeline|events)", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
+        if reviews := re.search(r"/repos/example/(\w+)/pulls/(\d+)/reviews", path):
+            return self.reviews.get((reviews[1], int(reviews[2])), []), ""
+        if "/activity?" in path:
+            return self.pushes, ""
         if path.startswith("/search/issues?"):
             params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
             query = params["q"][0]
@@ -153,6 +167,8 @@ class World:
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
                  and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
+        if "/pulls?" in path:
+            found = [item for item in found if "pull_request" in item]
         if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
             found = self.children.get(int(children[1]), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
@@ -827,3 +843,103 @@ def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
     assert second["books"].state == "attention"
     assert ledger.items() == {"a#1": ("in progress", None, None)}
     assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+
+
+def review_moves(world: World, previous: issue_ledger.Row | None = None) -> list[issue_ledger.Row]:
+    rows = {previous.item: previous} if previous else {}
+    since = world.now - issue_ledger.OVERLAP if previous else None
+    world.now += timedelta(hours=1)
+    with ThreadPoolExecutor() as pool:
+        _, made = issue_ledger.work_out(issue_ledger.GitHub("t"), ["example/a"], rows, since, T0, [], REVIEWS, world.now, pool)
+    return [move.row for move in made]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_an_unanswered_request_stays_in_progress_or_goes_quiet(world: World, linked: bool) -> None:
+    if linked:
+        world.add("a", 1)
+    pull = world.add("a", 2, pull=True, body="Closes #1" if linked else "")
+    world.push(pull, "first")
+    world.now += timedelta(hours=1)
+    world.label(pull, "review")
+    asked = world.now
+    row = review_moves(world)[-1]
+    assert row.key.number == (1 if linked else 2)
+    assert (row.state, row.waits_for, row.evidence, row.event_id, row.at) == (
+        "waiting", "a review", pull["html_url"], "review@first", asked)
+    assert review_moves(world, row) == []
+    world.now += timedelta(hours=25)
+    assert review_moves(world, row) == []
+
+
+def test_a_push_after_a_pass_leaves_the_old_commit_ready_to_merge(world: World) -> None:
+    world.add("a", 1)
+    pull = world.add("a", 2, pull=True, body="Closes #1")
+    world.push(pull, "first")
+    world.label(pull, "review")
+    row = review_moves(world)[-1]
+    world.reviews["a", 2] = [{"user": {"login": "sam"}, "state": "APPROVED", "commit_id": "first",
+                              "submitted_at": iso(world.now)}]
+    passed, = review_moves(world, row)
+    assert (passed.state, passed.waits_for) == ("waiting", "its merge")
+    for sha in ("second", "third"):
+        pushed = world.now
+        world.push(pull, sha)
+        passed, = review_moves(world, passed)
+        assert (passed.waits_for, passed.event_id, passed.at) == ("a review", f"review@{sha}", pushed)
+
+
+def test_a_failed_review_leaves_the_assignee_with_the_authors_work(world: World) -> None:
+    issue = world.add("a", 1)
+    issue["assignees"] = [{"login": "bob"}]
+    pull = world.add("a", 2, pull=True, body="Closes #1")
+    world.push(pull, "first")
+    world.label(pull, "review")
+    world.reviews["a", 2] = [{"user": {"login": "sam"}, "state": "CHANGES_REQUESTED", "commit_id": "first",
+                              "submitted_at": iso(world.now)}]
+    row, = review_moves(world)
+    assert (row.state, row.waits_for, row.owner) == ("in progress", None, "ann")
+
+
+def test_a_draft_or_unlabelled_pull_request_waits_for_a_review(world: World) -> None:
+    draft = world.add("a", 1, pull=True)
+    draft["draft"] = True
+    world.label(draft, "review")
+    world.push(draft, "first")
+    world.push(world.add("a", 2, pull=True), "second")
+    assert [row.state for row in review_moves(world)] == ["in progress", "in progress"]
+
+
+def test_a_quiet_review_disappears_from_the_verdict_or_a_fresh_one_is_named(
+        world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    for number, hours in [(3, 0), (1, 24), (2, 29)]:
+        world.now = T0 + timedelta(hours=hours)
+        pull = world.add("a", number, pull=True)
+        world.push(pull, str(number))
+        world.label(pull, "review")
+    result = {one.key: one for one in issue_ledger.measure(
+        REVIEWS, "issue-ledger", "console", "bucket", False, T0 + timedelta(hours=30))}
+    assert result["open_reviews"].value == 3
+    oldest = result["oldest_review_hours"]
+    assert (oldest.state, oldest.value) == ("attention", 30)
+    assert oldest.detail == "2 waited more than 4 hours for a review: a#3, a#1"
+
+
+def test_a_second_pull_request_hides_the_oldest_review_or_a_members_newer_wait(world: World) -> None:
+    issue = world.add("a", 1)
+    first = world.add("a", 2, pull=True, body="Closes #1")
+    world.push(first, "first")
+    world.label(first, "review")
+    world.now += timedelta(hours=1)
+    world.say(issue, "Waiting for: the vendor")
+    world.now += timedelta(hours=1)
+    second = world.add("a", 3, pull=True, body="Closes #1")
+    world.push(second, "second")
+    world.label(second, "review")
+    assert review_moves(world)[-1].waits_for == "the vendor"
+    world.push(second, "third")
+    world.now += timedelta(hours=1)
+    world.push(first, "fourth")
+    row = review_moves(world)[-1]
+    assert (row.waits_for, row.evidence) == ("a review", second["html_url"])
