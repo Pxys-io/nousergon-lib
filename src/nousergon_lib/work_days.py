@@ -137,9 +137,10 @@ MISSING = """SELECT d::date FROM generate_series(
     least((SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
 MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
-#: The router's rows of a caller that another source has a row for on that date, kept rows included: counted there.
-COUNTED_ELSEWHERE = """DELETE FROM {schema}.work_day r WHERE r.source = ANY(%s) AND EXISTS (
-    SELECT 1 FROM {schema}.work_day o WHERE NOT o.source = ANY(%s) AND o.date = r.date AND o.caller = r.caller)"""
+#: The router's rows, on the dates it lists now, of a named caller that another source has a row for on that date,
+#: kept rows included: those calls are counted there. A date the router no longer lists keeps its rows.
+COUNTED_ELSEWHERE = """DELETE FROM {schema}.work_day r WHERE r.source = %s AND r.date = ANY(%s) AND r.caller <> '(none)'
+    AND EXISTS (SELECT 1 FROM {schema}.work_day o WHERE o.source <> %s AND o.date = r.date AND o.caller = r.caller)"""
 #: A row's payment as the settings now give it. One that is paid by API is paid its own cost.
 PAYMENT = """UPDATE {schema}.work_day SET payment = %(payment)s, plan = %(plan)s,
     plan_day_usd = CASE WHEN %(payment)s = 'api' THEN NULL ELSE plan_day_usd END,
@@ -528,8 +529,9 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
                                     row.plan_day_usd, row.paid_usd, row.api_usd, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
-    routers = [source.name for source in settings.sources if source.kind == "router_export"]
-    cursor.execute(COUNTED_ELSEWHERE.format(schema=schema), (routers, routers))
+    for source in settings.sources:
+        if source.kind == "router_export" and source.name in listed:
+            cursor.execute(COUNTED_ELSEWHERE.format(schema=schema), (source.name, listed[source.name], source.name))
     # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
     cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
     for model, day in cursor.fetchall():
@@ -592,8 +594,9 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
         except Exception as exc:  # noqa: BLE001 - say which source, by the error's type only
             return failed("unknown", f"nothing stored: {source.name} not read ({type(exc).__name__})", "not read")
     # A caller that another source's rows name is left out of the router's rows, so its calls count once.
-    elsewhere = {row.caller or source.caller for source in settings.sources if source.kind != "router_export"
-                 for row in read[source.name]} - {None}
+    elsewhere = ({row.caller or source.caller for source in settings.sources if source.kind != "router_export"
+                  for row in read[source.name]}
+                 | {source.caller for source in settings.sources if source.kind != "router_export"}) - {None, NONE}
     loaded: dict[str, list[Row]] = {}
     for source in settings.sources:
         rows = read[source.name]

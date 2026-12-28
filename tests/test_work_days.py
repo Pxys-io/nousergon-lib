@@ -450,3 +450,15 @@ def test_rows_without_a_session_count_add_no_unpriced_sessions(db: Connection) -
     with db, db.cursor() as cursor:
         cursor.execute("SELECT sessions_without_paid_usd, sessions_without_api_usd FROM console.work_period")
         assert cursor.fetchone() == (0, 0)
+
+
+def test_router_rows_of_an_unknown_caller_or_an_unlisted_date_stay(db: Connection) -> None:
+    given = settings(SHIPRU, ROUTER, own_source_callers=[])
+    router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, d), caller=c, model="model-a", sessions=1)
+                                              for d, c in ((23, "kit"), (24, None))], TODAY)
+    store(db, given, {"router": router})
+    store(db, given, {"shipru": rows({"days": [row("2026-12-23", caller="kit"), row("2026-12-24")]}),
+                      "router": [r for r in router if r.key[1] == date(2026, 12, 24)]})
+    assert sorted((s, d) for s, d, *_ in table(db)) == [
+        ("router", date(2026, 12, 23)), ("router", date(2026, 12, 24)), ("shipru", date(2026, 12, 23)),
+        ("shipru", date(2026, 12, 24))]
