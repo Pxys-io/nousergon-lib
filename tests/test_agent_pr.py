@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from nousergon_lib import agent_pr
+from nousergon_lib import agent_pr, github_app
 from nousergon_lib.principles_review import git_command
 
 BODY = "Fixes it.\n"
@@ -27,6 +27,10 @@ github_app:
     open: {permissions: {pull_requests: write}, repositories: [app]}
     merge: {permissions: {contents: write}, repositories: [app]}
     review: {permissions: {pull_requests: write}, repositories: [app]}
+    issue-create: &issues {permissions: {issues: write}, repositories: [app]}
+    issue-edit: *issues
+    issue-comment: *issues
+    issue-blocked-by: *issues
 """
 PULL = "/repos/acme/app/pulls/7"
 
@@ -78,6 +82,10 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
+            "/labels?per_page=100": [{"name": "bug"}, {"name": "task"}],
+            "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
+            "/issues/8": {"id": 80},
+            "/issues/9": {"pull_request": {}},
             "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
             # GitHub's default: only the last run of each name in a suite.
@@ -570,3 +578,74 @@ def test_the_check_shows_another_verdict_than_the_newest_review(case, review, ve
     case.github.held = runs
     assert review(verdict)["run"] == said
     assert (RERUN in case.github.writes) is again
+
+
+@pytest.fixture
+def issue(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "app.yaml"
+    config.write_text(APP)
+    github = GitHub("")
+    github.posted = {"number": 7}
+    monkeypatch.setattr(agent_pr, "api_json", github)
+
+    def mint(**kwargs):
+        assert kwargs["repositories"] == ["app"]
+        assert kwargs["permissions"] == {"issues": "write"}
+        return "secret-token"
+
+    monkeypatch.setattr(github_app, "installation_token", mint)
+    monkeypatch.setenv("GITHUB_ACTOR", "lead")
+
+    def run(command, *options, body=None, repo="app"):
+        args = [command, f"--config={config}", f"--repo={repo}", *options]
+        if body is not None:
+            (tmp_path / "body.md").write_text(body)
+            args.append(f"--body-file={tmp_path}/body.md")
+        code = agent_pr.main(args)
+        result = json.loads(capsys.readouterr().out)
+        assert (code == 0) == (result["outcome"] == "ok")
+        assert (result["command"], result["repo"], result["actor"]) == (command, repo, "lead")
+        return result, github.writes
+
+    return run
+
+
+ISSUES = "/repos/acme/app/issues"
+
+
+@pytest.mark.parametrize(("command", "options", "body", "write"), [
+    ("issue-create", ["--title=Fix", "--label=bug"], BODY,
+     ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": ["bug"]})),
+    ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"], BODY,
+     ("PATCH", f"{ISSUES}/7", {"body": BODY, "labels": ["keep", "bug"]})),
+    ("issue-edit", ["--number=7", "--label-remove=task"], None, ("PATCH", f"{ISSUES}/7", {"labels": ["keep"]})),
+    ("issue-edit", ["--number=7"], "", ("PATCH", f"{ISSUES}/7", {"body": ""})),
+    ("issue-comment", ["--number=7"], BODY, ("POST", f"{ISSUES}/7/comments", {"body": BODY})),
+    ("issue-blocked-by", ["--number=7", "--by=8"], None, ("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 80})),
+])
+def test_one_issue_change_is_one_write_and_one_record(issue, command, options, body, write):
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["number"]) == ("ok", 7)
+    assert writes == [write]
+
+
+@pytest.mark.parametrize(("command", "options", "body", "reason"), [
+    ("issue-create", ["--title=Fix", "--label=missing"], BODY, "unknown_label"),
+    ("issue-edit", ["--number=7", "--label-add=missing"], BODY, "unknown_label"),
+    ("issue-edit", ["--number=7", "--label-remove=missing"], BODY, "unknown_label"),
+    ("issue-create", ["--title=" + "x" * 257], BODY, "input"),
+    ("issue-comment", ["--number=7"], "x" * 60_001, "input"),
+    ("issue-edit", ["--number=7", "--label-add=bug", *(["--label-remove=task"] * 10)], None, "input"),
+    ("issue-comment", ["--number=9"], BODY, "not_an_issue"),
+    ("issue-blocked-by", ["--number=7", "--by=9"], None, "not_an_issue"),
+])
+def test_issue_refusal_precedes_every_write(issue, command, options, body, reason):
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["reason"]) == ("refused", reason)
+    assert not writes
+
+
+def test_an_issue_outside_the_modes_repositories_is_refused(issue):
+    result, writes = issue("issue-comment", "--number=7", body=BODY, repo="other")
+    assert (result["outcome"], result["reason"]) == ("refused", "repo_not_allowed")
+    assert not writes
