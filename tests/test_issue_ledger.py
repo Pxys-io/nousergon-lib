@@ -38,6 +38,11 @@ def with_records(*records: tuple[str, str]) -> issue_ledger.Settings:
         {"owner": owner, "key": key} for owner, key in records]})
 
 
+def with_share(**share: object) -> issue_ledger.Settings:
+    return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "share": {
+        "author": "app/some-bot", "left_out_repos": ["old"], "left_out_titles": ["skip me"], **share}})
+
+
 def write_record(key: str, payload: object) -> None:
     client = boto3.client("s3", region_name="us-east-1")
     if "bucket" not in [bucket["Name"] for bucket in client.list_buckets()["Buckets"]]:
@@ -60,6 +65,9 @@ class World:
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.shares: list[list[dict[str, Any]]] = []
+        self.incomplete = False
+        self.incomplete_counts = False
         self.priorities: str | None = "Not a rank: #1\n"
         self.archived = {"past"}
 
@@ -97,6 +105,34 @@ class World:
             item["pull_request"]["merged_at"] = iso(self.now)
         self.event(item, "closed")
 
+    def _search(self, query: str) -> list[dict[str, Any]]:
+        span = re.search(r"merged:(\S+)", query)
+        assert span
+        window = span[1]
+        if window.startswith(">="):
+            def within(when: str) -> bool:
+                return when >= window[2:]
+        else:
+            start, end = window.split("..")
+            def within(when: str) -> bool:
+                return start <= when <= end
+        repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
+        phrases = [phrase.lower() for phrase in re.findall(r'-\"([^\"]*)\" in:title', query)]
+        author = re.search(r"\bauthor:(\S+)", query)
+        found = []
+        for item in self.items.values():
+            merged_at = (item.get("pull_request") or {}).get("merged_at") or ""
+            if not merged_at or not within(merged_at):
+                continue
+            if item["repository_url"].rsplit("/", 1)[-1] in repos:
+                continue
+            if any(phrase in item["title"].lower() for phrase in phrases):
+                continue
+            if author and item["user"]["login"] != author[1]:
+                continue
+            found.append(item)
+        return found
+
     def api(self, _method: str, path: str, _token: str) -> tuple[object, str]:
         self.asked.append(path)
         if self.broken and self.broken in path:
@@ -107,10 +143,13 @@ class World:
             return {"content": base64.b64encode(self.priorities.encode()).decode()}, ""
         if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
-        if found := re.search(r"/search/issues\?q=org%3Aexample%20is%3Apr%20merged%3A%3E%3D([^&]+)", path):
-            day = urllib.parse.unquote(found[1])
-            merged = [item for item in self.items.values() if ((item.get("pull_request") or {}).get("merged_at") or "") >= day]
-            return {"incomplete_results": False, "items": merged}, ""
+        if path.startswith("/search/issues?"):
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            query = params["q"][0]
+            if params.get("per_page") == ["1"]:
+                return {"incomplete_results": self.incomplete or self.incomplete_counts,
+                        "total_count": len(self._search(query)), "items": []}, ""
+            return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
         repo = path.split("/")[3]
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
@@ -155,8 +194,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
-    monkeypatch.setattr(issue_ledger, "store_rows", lambda _id, rows, *, name="rows", **_: (
-        world.plans if name == "rows" else world.paths if name == "paths" else world.merges).append(rows))
+    def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
+        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths}[name].append(rows)
+    monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
     return world
@@ -447,13 +487,13 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
          "no_finish_line": 1},
         {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
-         "waits_for": "the vendor", "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
+         "waits_for": "the vendor", "blocked_by": [], "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
         {**item, "item": "a#1", "title": "a 1", "url": idle["html_url"], "order": 2, "state": "not started",
-         "waits_for": None, "owner": None, "until": None, "moved_at": "2026-12-01T13:00:00+00:00"},
+         "waits_for": None, "blocked_by": [], "owner": None, "until": None, "moved_at": "2026-12-01T13:00:00+00:00"},
         {**item, "item": "a#2", "title": "a 2", "url": skipped["html_url"], "order": 3, "state": "dropped",
-         "waits_for": None, "owner": None, "until": None, "moved_at": "2026-12-01T14:00:00+00:00"},
+         "waits_for": None, "blocked_by": [], "owner": None, "until": None, "moved_at": "2026-12-01T14:00:00+00:00"},
         {**item, "item": "a#3", "title": "a 3", "url": unproven["html_url"], "order": 4, "state": "waiting",
-         "waits_for": "proof: it was closed without the ledger", "owner": None, "until": None,
+         "waits_for": "proof: it was closed without the ledger", "blocked_by": [], "owner": None, "until": None,
          "moved_at": "2026-12-01T14:00:00+00:00"},
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
          "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
@@ -482,6 +522,52 @@ def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, l
     _ = ledger.run(5)
     assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
     assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
+
+
+def test_the_share_of_a_day_counts_what_was_left_out(world: World, ledger: Ledger) -> None:
+    mine, other = (world.add("a", number, pull=True) for number in (1, 2))
+    third = world.add("b", 1, pull=True)
+    mine["user"] = {"login": "app/some-bot"}
+    old = world.add("old", 1, pull=True)
+    old["user"] = {"login": "app/some-bot"}
+    titled = world.add("a", 4, pull=True)
+    titled.update(title="skip me please", user={"login": "app/some-bot"})
+    for pull in (mine, other, third, old, titled):
+        world.close(pull, merged=True)
+    ledger.run(settings=with_share())
+    queries = [urllib.parse.unquote(path.partition("?q=")[2].partition("&")[0])
+               for path in world.asked if path.startswith("/search/issues?") and path.endswith("&per_page=1")]
+    span = "2026-12-01T00:00:00Z..2026-12-01T23:59:59Z"
+    base = f'org:example is:pr merged:{span} -repo:example/old -"skip me" in:title'
+    assert base in queries
+    assert f"{base} author:app/some-bot" in queries
+    rows = world.shares[-1]
+    assert len(rows) == 14
+    assert (rows[0], rows[-1]["day"]) == ({"day": "2026-12-01", "merged": 3, "author": 1}, "2026-11-18")
+
+
+def test_a_day_when_the_clocks_change_has_its_own_length(world: World, ledger: Ledger) -> None:
+    world.now = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+    ledger.run(settings=with_share(zone="America/Los_Angeles", left_out_repos=[], left_out_titles=[]))
+    queries = [urllib.parse.unquote(path.partition("?q=")[2].partition("&")[0])
+               for path in world.asked if path.startswith("/search/issues?") and path.endswith("&per_page=1")]
+    assert world.shares[-1][0]["day"] == "2026-11-01"
+    assert any("merged:2026-11-01T07:00:00Z..2026-11-02T07:59:59Z" in query for query in queries)
+
+
+def test_an_incomplete_count_is_no_count(world: World, ledger: Ledger) -> None:
+    world.incomplete_counts = True
+    with pytest.raises(TypeError):
+        ledger.run(settings=with_share())
+    assert world.shares == []
+
+
+def test_a_ledger_without_a_share_asks_nothing_more(world: World, ledger: Ledger) -> None:
+    world.asked.clear()
+    ledger.run()
+    assert not any("author" in urllib.parse.unquote(path) for path in world.asked)
+    assert not any("/search/issues?" in path and path.endswith("&per_page=1") for path in world.asked)
+    assert world.shares == []
 
 
 def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, ledger: Ledger) -> None:
