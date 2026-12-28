@@ -34,6 +34,20 @@ def test_every_page_of_alerts_counts_and_one_family_is_one_finding_line() -> Non
     assert measured["images"].state == "ok" and measured["patch"].state == "ok"
 
 
+def test_an_archived_repository_does_not_keep_the_check_red_forever() -> None:
+    dep = lambda repo: {"repository": {"full_name": repo},  # noqa: E731
+                        "dependency": {"package": {"ecosystem": "pip", "name": "pyarrow"}},
+                        "security_advisory": {"severity": "high"}}
+    get = github({"/repos?": [[{"full_name": "org/old", "archived": True}, {"full_name": "org/app", "archived": False}]],
+                  "dependabot": [[dep("org/old")]], "code-scanning": [[]], "secret-scanning": [[]]})
+    measured = by_key(sf.measure(CONFIG, NOW, get, Ecr({"app": complete()}), Ssm(PATCHED)))
+    assert measured["dependabot"].state == "ok" and measured["dependabot"].value == 0
+    get = github({"/repos?": [[{"full_name": "org/old", "archived": True}]],
+                  "dependabot": [[dep("org/old"), dep("org/app")]], "code-scanning": [[]], "secret-scanning": [[]]})
+    measured = by_key(sf.measure(CONFIG, NOW, get, Ecr({"app": complete()}), Ssm(PATCHED)))
+    assert measured["dependabot"].value == 1 and "org/app" in measured["dependabot"].detail
+
+
 def test_an_unreadable_source_is_unknown_never_a_clean_ok() -> None:
     def refused(_: str) -> tuple[object, str]:
         raise named("HTTPError")
