@@ -256,9 +256,13 @@ def test_a_new_component_is_not_blamed_for_the_days_before_its_first_run():
     assert {day: row.counts.due for day, row in again.items()} == {D[1]: 6, D[2]: 24, D[3]: 24}
 
 
-def test_a_record_that_lost_its_first_hours_does_not_replace_the_day_that_was_read_whole():
-    rows = {D[1]: Row("hourly", Counts(24, 23, bad=1)), D[2]: Row("hourly", Counts(24, 22, bad=1))}
-    merged = success_share.merge(rows, "hourly", {D[1]: Counts(due=6, good=6), D[2]: Counts(due=24, good=24, rerun=1)})
+@pytest.mark.parametrize("whole,part", [
+    (Counts(24, 23, bad=1), Counts(6, 6)),
+    (Counts(24, 12), Counts(12, 12)),  # the lost hours held only starts that never came
+])
+def test_a_record_that_lost_its_first_hours_does_not_replace_the_day_that_was_read_whole(whole, part):
+    rows = {D[0]: Row("hourly", Counts(24, 24)), D[1]: Row("hourly", whole), D[2]: Row("hourly", Counts(24, 22, bad=1))}
+    merged = success_share.merge(rows, "hourly", {D[1]: part, D[2]: Counts(due=24, good=24, rerun=1)})
     assert merged == {**rows, D[2]: Row("hourly", Counts(24, 24, rerun=1))}
 
 

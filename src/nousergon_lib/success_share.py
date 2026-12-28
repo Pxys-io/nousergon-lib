@@ -43,7 +43,7 @@ Counting starts with a component's first run. The day a schedule changes, only t
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
 with more. A day the journal does not reach back to is not stored. The day it begins in, such as a new
-disk's first, counts from the unit's first run in it, and never replaces a stored day that counted more.
+disk's first, counts from the unit's first run in it, and never replaces a stored day that knew more runs or due times.
 
 Needs ``DATABASE_URL`` and, with a workflow declared, ``GH_TOKEN`` with read access to Actions and
 contents. A timer needs read access to the system journal. Without ``--publish`` nothing is stored or
@@ -568,8 +568,10 @@ def merge(stored: Mapping[date, Row], schedule: str, read: Days) -> dict[date, R
     rows = dict(stored)
     for day, counts in sorted(read.items()):
         held, finished = rows.get(day), counts.good + counts.bad
-        # Finished runs only ever grow, so a smaller count means that the record has lost some.
-        if held is not None and (held.schedule != schedule or finished < held.counts.good + held.counts.bad):
+        if held is not None and held.schedule != schedule:
+            continue
+        # What was due and what finished only ever grow, so less of either means that the record has lost a part.
+        if held is not None and (counts.due < held.counts.due or finished < held.counts.good + held.counts.bad):
             continue
         earlier = [other for other in rows if other < day]
         if not earlier and not finished:
