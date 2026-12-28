@@ -73,7 +73,7 @@ def test_consumption_on_the_first_asks_only_for_the_hourly_window(world: tuple[F
                 "from": "2031-03-01T00:00:00Z",
                 "to": "2031-03-01T05:00:00Z",
                 "granularity": "hourly",
-                "metrics": "compute_unit_seconds,public_network_transfer_bytes",
+                "metrics": "compute_unit_seconds,public_network_transfer_bytes,root_branch_bytes_month,child_branch_bytes_month,instant_restore_bytes_month,snapshot_storage_bytes_month",
                 "limit": neon.V2_PAGE_LIMIT,
             },
         )
@@ -127,16 +127,15 @@ def test_an_unknown_metric_name_is_left_out(world: tuple[FakeNeon, FakeS3]) -> N
     usage = neon.consumption(neon.Api("example-key"), "org-example-1", now)
     assert usage[A].compute_unit_seconds == 3600.0
     assert usage[A].public_network_transfer_bytes == 1e9
-    assert set(usage[A].model_dump()) == {"period_start", "compute_unit_seconds", "public_network_transfer_bytes", "whole"}
+    assert "unknown_metric" not in usage[A].model_dump()
+    assert usage[A].storage_bytes_month() is None
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_a_non_finite_metric_value_is_refused(world: tuple[FakeNeon, FakeS3], value: float) -> None:
     fake, _ = world
     fake.v2 = {}
-    fake.v2_periods = {
-        A: [_period(PERIOD, [("compute_unit_seconds", value), ("public_network_transfer_bytes", 1e9)])]
-    }
+    fake.v2_periods = {A: [_period(PERIOD, [("compute_unit_seconds", value), ("public_network_transfer_bytes", 1e9)])]}
     now = datetime(2031, 3, 1, 5, 30, tzinfo=timezone.utc)
     with pytest.raises(neon.NeonError, match="not a number"):
         neon.consumption(neon.Api("example-key"), "org-example-1", now)
@@ -188,9 +187,7 @@ def test_awake_from_needs_counters(raw: dict[str, Any] | None) -> None:
 
 
 def test_awake_from_rejects_a_nan_counter() -> None:
-    previous = _previous_for(
-        {"consumption_period_start": PERIOD, "raw": {"active_time_seconds": float("nan")}}
-    )
+    previous = _previous_for({"consumption_period_start": PERIOD, "raw": {"active_time_seconds": float("nan")}})
     assert neon.awake_from(previous, A, NOW.date()) is None
 
 
