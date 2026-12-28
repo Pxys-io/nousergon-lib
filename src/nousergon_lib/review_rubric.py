@@ -83,7 +83,7 @@ LINES = (
     Line(
         "3b",
         "Everything has a caller",
-        "New code has a production caller in this change, or the named next change adds it. Runtime dependencies are declared as runtime.",
+        "New code has a production caller in this change, or the named next change adds it. A new setting has one name, and something reads it. Runtime dependencies are declared as runtime.",
     ),
     Line("4a", "No fact typed twice", "A value, rule or list lives in one place and everything else reads it."),
     Line(

@@ -48,7 +48,7 @@ Keep the block in the shape shown, with one entry per id. It is a fence labelled
 
 ## 3. Deletes what it replaces, and leaves nothing unused
 - **3a Replaced code goes.** The change deletes what it replaces, or names where and when that happens.
-- **3b Everything has a caller.** New code has a production caller in this change, or the named next change adds it. Runtime dependencies are declared as runtime.
+- **3b Everything has a caller.** New code has a production caller in this change, or the named next change adds it. A new setting has one name, and something reads it. Runtime dependencies are declared as runtime.
 
 ## 4. Keeps one home for each fact
 - **4a No fact typed twice.** A value, rule or list lives in one place and everything else reads it.
