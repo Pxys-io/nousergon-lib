@@ -228,7 +228,8 @@ def page_rows(
     for r in stored:
         by_line.setdefault(str(r[LINE]), []).append(r)
     # The AWS billing export is one document for every service: a service that stops appearing in an export
-    # that keeps arriving has had no new charges, so its data runs as far as the newest export's own cutoff.
+    # that keeps arriving has had no new charges, and one still in it is as fresh as the export: every AWS line
+    # runs to the newest export's own cutoff, earlier or later than its own rows.
     # Only the newest read counts, by its read time, so a replacement export that moves the cutoff back moves
     # every line back with it, the same day or later; a read without a cutoff extends nothing.
     aws_rows = [r for r in stored if str(r[PROVIDER]) == "aws"]
@@ -253,7 +254,7 @@ def page_rows(
         stored_through = last[THROUGH]
         through: date = stored_through if isinstance(stored_through, date) else cast(date, last[DAY])
         if str(last[PROVIDER]) == "aws" and aws_through is not None:
-            through = max(through, aws_through)
+            through = aws_through
         # A month to date that fell below the last good one is a bad read: show the good one, as stale.
         good = None
         if str(last[PROVIDER]) != "aws":

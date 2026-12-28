@@ -2164,5 +2164,5 @@ def test_a_replacement_export_read_the_same_day_moves_the_cutoff_back_too() -> N
     replaced[10] = date(2026, 3, 4)
     stored[-1] = tuple(replaced)
     rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
-    assert rows["aws:Example Compute"]["status"] == "stale"
-    assert rows["aws:Example Compute"]["data_through"] == "2026-03-04"
+    for line in ("aws:Example Compute", "aws:Example Stream"):
+        assert rows[line]["status"] == "stale" and rows[line]["data_through"] == "2026-03-04"
