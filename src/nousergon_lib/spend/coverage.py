@@ -21,12 +21,14 @@ from uuid import uuid4
 import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 from krepis.aws_region import resolve_region
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.spend.values import code as _code
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -52,13 +54,10 @@ class SSMClient(Protocol):
     def get_paginator(self, operation_name: Literal["describe_parameters"]) -> _Paginator: ...
 
 
-class CoverageConfig(BaseModel):
+class CoverageConfig(CheckSettings):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    check_id: _NONEMPTY
     checks_bucket: _NONEMPTY
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     region: _NONEMPTY | None = None
     spend_sources: dict[_NONEMPTY, Annotated[list[_PARAM], Field(min_length=1)]] = Field(default_factory=dict)
     no_cost: dict[_PARAM, _NONEMPTY] = Field(default_factory=dict)
@@ -96,10 +95,6 @@ def load_names_file(path: Path) -> list[str]:
     if not all(isinstance(item, str) and item.strip() for item in items):
         raise ValueError("names file must be a JSON list of non-empty strings")
     return [cast(str, item) for item in items]
-
-
-def _code(exc: ClientError) -> str:
-    return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
 
 
 def _m(key: str, state: Literal["ok", "attention", "unknown"], detail: str, now: datetime) -> Measurement:

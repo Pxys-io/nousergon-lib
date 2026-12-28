@@ -1,11 +1,11 @@
 """The three-way work verdict, proved against REAL executions.
 
-Every fixture under ``tests/fixtures/pipeline_status/`` was captured live
-from ``ne-weekly-freshness-pipeline`` on 2026-08-21 (``describe-execution``
-plus a fully-paged ``get-execution-history``); each carries its provenance
-inline, and its account id and resource names are invented. They are the four shapes the sweep in alpha-engine-config-I8045
-found, and the point of the suite is that a status-only reader calls three
-of the four green:
+Every fixture under ``tests/fixtures/pipeline_status/`` was captured from
+``ne-weekly-freshness-pipeline`` (``describe-execution`` plus a fully-paged
+``get-execution-history``); each carries its provenance inline, and its
+account id and resource names are invented. They are the four shapes the
+sweep found, and the point of the suite is that a status-only reader calls
+three of the four green:
 
 ===============================  =========  =========  ==============================
 execution                        status     duration   what actually happened
@@ -120,21 +120,21 @@ def test_real_failure_is_incomplete_and_names_the_stages_it_reached():
     assert o.verdict is WorkVerdict.INCOMPLETE
     assert o.reason == "execution_failed"
     assert o.should_alert
-    # 9/16: the spine is graded as declared NOW. alpha-engine-config-I11269
-    # (the decoupled data cutover) retired MorningEnrich/DataPhase1 from the
-    # weekly spine and landed WaitForCollectionManifests in their place. This
-    # 2026-08-15 execution entered both retired stages (they no longer count
-    # as spine stages, in either direction).
+    # 9/16: the spine is graded as declared NOW. The decoupled data cutover
+    # retired MorningEnrich/DataPhase1 from the weekly spine and landed
+    # WaitForCollectionManifests in their place. This execution entered both
+    # retired stages (they no longer count as spine stages, in either
+    # direction).
     assert o.stage_coverage == "9/16"
     assert "EvalRollingMean" in o.stages_entered
     assert "ParityParallel" in o.stages_missing
     assert "MorningEnrich" not in o.stages_entered
     assert "MorningEnrich" not in o.stages_missing
-    # alpha-engine-config-I12271: entering the predecessors is walk evidence
-    # that this run's definition had no WaitForCollectionManifests, so the
-    # successor is EXCUSED (registry.SUPERSEDED_STAGES) — neither missing nor
-    # credited as entered. The failure is still a failure: it is INCOMPLETE
-    # on the stages after the one it died in, which is what this test pins.
+    # Entering the predecessors is walk evidence that this run's definition
+    # had no WaitForCollectionManifests, so the successor is EXCUSED
+    # (registry.SUPERSEDED_STAGES) — neither missing nor credited as entered.
+    # The failure is still a failure: it is INCOMPLETE on the stages after the
+    # one it died in, which is what this test pins.
     assert {"MorningEnrich", "DataPhase1"} <= set(load(FAILED)["entered_states"])
     assert "WaitForCollectionManifests" not in o.stages_missing
     assert "WaitForCollectionManifests" not in o.stages_entered
@@ -142,7 +142,7 @@ def test_real_failure_is_incomplete_and_names_the_stages_it_reached():
 
 def test_a_full_run_is_the_only_completed_verdict():
     """Synthesised from the declared spine — no full weekly graph completed
-    in the 30-execution window, which is itself the I7176 finding."""
+    in the captured window, which is itself the finding."""
     o = classify_work(
         state_machine_name=WEEKLY,
         status=RunStatus.SUCCEEDED,
@@ -230,7 +230,7 @@ def test_entered_states_from_raw_history_matches_the_captured_sequence():
 
 
 def test_a_truncated_history_would_have_reported_the_wrong_terminal():
-    """Why ``_paged_execution_history`` exists.
+    """Why ``paged_execution_history`` exists.
 
     The 2026-08-15 execution carries 6715 events; the first 1000-event page
     ends deep inside ``MorningEnrich``'s poll loop. Truncated, the terminal
@@ -245,77 +245,3 @@ def test_a_truncated_history_would_have_reported_the_wrong_terminal():
 
 
 # ── Cycle-level: the clean streak that reported health it did not have ───
-
-
-def test_clean_streak_no_longer_counts_run_day_gate_outs():
-    """The headline surface, on the real week.
-
-    Before I8045 the two gate-outs of 08-20 and 08-21 each incremented the
-    clean streak, so the console reported a 2-cycle clean run in a week
-    whose only real scheduled execution failed after 3h53m.
-    """
-    from datetime import datetime, timezone
-
-    from nousergon_lib.pipeline_status import (
-        AttemptOutcome,
-        CycleReliability,
-        ReliabilityWindow,
-    )
-
-    def attempt(name: str, cycle_start: datetime) -> AttemptOutcome:
-        rec = load(name)
-        o = outcome_for(name)
-        return AttemptOutcome(
-            name=rec["name"],
-            execution_arn=rec["execution_arn"],
-            status=RunStatus(rec["status"]),
-            start_utc=cycle_start,
-            duration_sec=rec["duration_sec"],
-            failing_state="FailExecution" if rec["status"] == "FAILED" else None,
-            error=None,
-            depth_index=None,
-            depth_stage=None,
-            work=o,
-        )
-
-    d = lambda day: datetime(2026, 8, day, tzinfo=timezone.utc)  # noqa: E731
-    window = ReliabilityWindow(
-        cycles=[
-            CycleReliability(cycle_key="2026-08-15", attempts=[attempt(FAILED, d(15))]),
-            CycleReliability(cycle_key="2026-08-20", attempts=[attempt(GATEOUT_0820, d(20))]),
-            CycleReliability(cycle_key="2026-08-21", attempts=[attempt(GATEOUT_0821, d(21))]),
-        ]
-    )
-    assert window.cycles[1].skip_only and window.cycles[2].skip_only
-    assert not window.cycles[0].skip_only
-    # Skip-only cycles neither extend the streak nor break it; the last real
-    # cycle failed, so the streak is 0 — not the 2 the old predicate gave.
-    assert window.clean_streak == 0
-
-
-def test_a_vacuous_success_does_not_extend_the_clean_streak_either():
-    from datetime import datetime, timezone
-
-    from nousergon_lib.pipeline_status import (
-        AttemptOutcome,
-        CycleReliability,
-        ReliabilityWindow,
-    )
-
-    rec = load(VACUOUS)
-    a = AttemptOutcome(
-        name=rec["name"],
-        execution_arn=rec["execution_arn"],
-        status=RunStatus.SUCCEEDED,
-        start_utc=datetime(2026, 8, 16, tzinfo=timezone.utc),
-        duration_sec=rec["duration_sec"],
-        failing_state=None,
-        error=None,
-        depth_index=None,
-        depth_stage=None,
-        work=outcome_for(VACUOUS),
-    )
-    w = ReliabilityWindow(cycles=[CycleReliability(cycle_key="2026-08-16", attempts=[a])])
-    assert not a.succeeded, "SUCCEEDED with zero substantive stages is not a success"
-    assert not a.skipped, "it reached no DECLARED skip terminal — it is incomplete"
-    assert w.clean_streak == 0

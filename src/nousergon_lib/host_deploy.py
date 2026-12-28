@@ -7,6 +7,9 @@ this package, because each release is validated and later deployed by its own co
 must be plain or a template, not an explicit instance (`x@i.timer`), and `Alias=` and `Also=` are
 refused: the names a release brings to systemd are its file names and the instances it enables.
 
+A release is proven live in two steps: its workers become ready within `health.seconds`, then they
+stay ready for `health.soak_seconds` (defaulting to `health.seconds`).
+
 The first run on an empty host is the same `deploy`, from any Python with this package and any
 copy of the file: it creates `<root>`, the checkout and the release, and the deploy timer the
 release enables takes over. Rerun it if it stops.
@@ -17,6 +20,10 @@ release's own copy of this file and, in `render`, `{units}` is the directory to 
 runs earlier, as root, to finish the virtualenv (for example to generate code into it): there only
 `{venv}`, its path, is replaced, a command may be repeated, and one that outlasts
 `host_release.PREPARE_SECONDS` exits 124.
+
+`deploy_unit: {}` adds the product's own `<product>-deploy.service` and `.timer`, which run this module every
+30 minutes (`DeployUnit`), so no product describes them; `enable` still lists the timer. A running deployer from
+before this key refuses such a release, so the release that brings this version goes live first.
 
 `qualify_changes` says how many commands at the end of `qualify` change something outside this host,
 such as a database migration.
@@ -43,7 +50,8 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
-A product has its alarm, in `deploy-alarm.json`, exactly when it is not staged.
+A product that is not staged has an alarm: its own `deploy-alarm.json`, or else the settings' `deploy_alarm`,
+one file with `{product}` in it. What creates the alarms must choose the same way.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
 section doesn't say is in `check.yaml` beside it (`ProductCheck`). `prepare` and `qualify` need the
 host and are not run. The host's sites and first-boot file are given to the programs that read them
@@ -52,8 +60,16 @@ output is shown, because the reader has the repository. `retired_repositories` n
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
+Every enabled unit and worker of a product that is not staged must have a component row in an `observability.d`
+folder, with `origin` `systemd:<unit>` or the same name with only its final `.timer` or `.service` suffix swapped.
+A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
+`product_lists` maps each product list to the folder of the product whose release installs it: every product
+the list names is read with that installer's own nousergon-lib, strictly as `deploy-missing` reads it, so a key the
+installer does not know fails the check. With `--since COMMIT` this runs when the settings file, the list,
+the installer's folder or a listed product's `config.yaml` changes, even when the installer is otherwise skipped.
 `--since COMMIT` builds only the products that the change since that commit can reach (`reached`); everything
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
+With `log_agent`, products that render units or use `deploy_unit` are always built so every service can be checked.
 Two products that bring the same unit fail the check, because the host has one folder for all. Of a product that
 `--since` leaves out, only the names in its `units/` folder are known.
 """
@@ -67,6 +83,7 @@ if __name__ == "__main__":  # before the imports below, which cost more than the
 
 import argparse
 import fnmatch
+import io
 import json
 import posixpath
 import re
@@ -77,6 +94,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, suppress
 from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
@@ -86,6 +104,7 @@ from typing import Annotated, TypeVar, cast
 import yaml
 from pydantic import (
     AfterValidator,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
@@ -109,6 +128,7 @@ from nousergon_lib.host_release import (
     Refused,
     ReleasePin,
     ReleaseSpec,
+    Reload,
     Run,
     Units,
     reason,
@@ -182,13 +202,35 @@ class Metric(_Section):
 class Health(_Section):
     """What proves a release live, beyond what `host_release.Deployer.observe` proves of its units."""
 
+    #: How long a release may take to become ready, and later, on each run, a busy one to answer.
     seconds: float = Field(default=120, gt=0, le=900)
+    #: How long the release must stay ready after it becomes ready; without it, `seconds`.
+    soak_seconds: float | None = Field(default=None, gt=0, le=900)
+    #: How long after a release goes live two unhealthy runs in a row bring the release before it back
+    #: (`host_release.Watch`). Not for a product whose release changes its database: the older release may not
+    #: read what the newer one left. Without it an unhealthy release stays and is only reported. It takes at least
+    #: two intervals of the deploy timer to have an effect.
+    watch_seconds: float = Field(default=0, ge=0, le=86400)
     #: Each must exit 0. A run with nothing else to do starts them without the deploy lock (`deploy_idle`).
     commands: tuple[Argv, ...] = ()
     #: Prints JSON with the `pid` that is ready and the configuration path (`release`) it started
     #: from. Required with `workers`: nothing else says which release a process runs. A report that
     #: exits non-zero but prints a JSON object says which release runs in the same `release` field.
     report: Argv | None = None
+
+
+class ReloadSection(_Section):
+    """A release the running workers can take in place (`host_release.Reload`)."""
+
+    #: Exits 0 when the running release may be reloaded to this one; `{origin}` is the running
+    #: release's configuration file.
+    check: Annotated[Argv, Field(min_length=1)]
+    #: How long the health report may take to name this release after `systemctl reload`.
+    #: At least two commands (the reload and one probe a poll later), each with a second inside the
+    #: kill grace: 2 x (10 + 1) + 5 = 27, rounded up to 30.
+    seconds: int = Field(default=300, ge=30, le=3600)
+    #: Prints the release directories the running workers still read, one per line; prune keeps them.
+    in_use: Argv | None = Field(default=None, min_length=1)
 
 
 class LockSource(_Section):
@@ -209,6 +251,77 @@ class LockSource(_Section):
         return self
 
 
+def _in_home_folder(path: Path) -> bool:
+    """Whether systemd's `ProtectHome=yes` hides `path`."""
+    plain = Path(posixpath.normpath(str(path)))
+    return any(plain.is_relative_to(folder) for folder in ("/home", "/root", "/run/user"))
+
+
+Bytes = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*[KMG]$")]
+
+
+class DeployUnit(_Section):
+    """What differs between products in the units that deploy them. Building a product's whole virtualenv has
+    peaked at 197 to 263 MiB of memory that can't be reclaimed; one that also unpacks npm packages needs more."""
+
+    every_minutes: int = Field(default=30, ge=1, le=60)
+    memory_high: Bytes = "384M"
+    memory_max: Bytes = "512M"
+
+    def write(self, block: Deploy, directory: Path) -> None:
+        name, current = f"{block.product}-deploy", block.root / "current"
+        texts = {
+            "service": DEPLOY_SERVICE.format(
+                product=block.product, python=current / "venv/bin/python", root=block.root,
+                config=current / "config" / block.source.config.name,
+                memory_high=self.memory_high, memory_max=self.memory_max,
+                protect_home="no" if _in_home_folder(block.home) or _in_home_folder(block.root) else "yes",
+            ),
+            "timer": DEPLOY_TIMER.format(product=block.product, minutes=self.every_minutes),
+        }
+        for suffix, text in texts.items():
+            file = directory / f"{name}.{suffix}"
+            if file.exists():
+                raise Refused(f"deploy.deploy_unit writes the deploy {suffix}, which the product also brings")
+            _ = file.write_text(text, encoding="utf-8")
+
+
+#: Exit 75: another deploy holds the lock. TMPDIR: /tmp is memory on many hosts and would count as the unit's.
+DEPLOY_SERVICE = """\
+[Unit]
+Description=Bring {product} to the state of its configuration repository
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -I -m nousergon_lib.host_deploy --config {config} deploy
+ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'
+SuccessExitStatus=75
+TimeoutStartSec=2h
+CacheDirectory=%N
+Environment=HOME=%C/%N TMPDIR=/var/tmp
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome={protect_home}
+ProtectSystem=strict
+ReadWritePaths={root} /etc/systemd/system
+MemoryHigh={memory_high}
+MemoryMax={memory_max}
+"""
+DEPLOY_TIMER = """\
+[Unit]
+Description=Bring {product} to the state of its configuration repository
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec={minutes}min
+
+[Install]
+WantedBy=timers.target
+"""
+
+
 class Deploy(LockSource):
     product: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
     user: str
@@ -227,6 +340,8 @@ class Deploy(LockSource):
     prepare: tuple[Argv, ...] = ()
     render: Argv | None = None
     qualify: tuple[Argv, ...] = ()
+    #: This module writes the units that deploy the product; without it the product brings them.
+    deploy_unit: DeployUnit | None = None
     #: How many commands at the end of `qualify` change something outside this host. A rehearsal
     #: leaves them out. A count, not a second list: a running deployer too old to know this key
     #: still runs them all.
@@ -235,11 +350,15 @@ class Deploy(LockSource):
     #: activation (`host_release.Preflight`); its timeout is required with it.
     preflight: Argv | None = Field(default=None, min_length=1)
     preflight_timeout_seconds: int | None = Field(default=None, ge=1, le=host_release.PREFLIGHT_SECONDS_MAX)
+    #: Activate a release the running workers can take in place by `systemctl reload` (`ReloadSection`).
+    reload: ReloadSection | None = None
 
     @model_validator(mode="after")
     def _complete(self) -> Self:
         if self.workers and self.health.report is None:
             raise ValueError("workers require health.report")
+        if self.reload and self.health.report is None:
+            raise ValueError("reload requires health.report: it names the release a worker took")
         if self.qualify_changes > len(self.qualify):
             raise ValueError("qualify_changes counts more commands than qualify has")
         if (self.preflight is None) != (self.preflight_timeout_seconds is None):
@@ -247,17 +366,9 @@ class Deploy(LockSource):
         return self
 
 
-class OwnDeployer(LockSource):
-    """A product whose own package reads its deploy section and installs it. Of that section only `release` is read."""
-
-    #: Writes the units to `{units}`.
-    render: Argv
-
-
 class ProductCheck(_Section):
     """A product's `check.yaml`."""
 
-    own_deployer: OwnDeployer | None = None
     #: Run in the built release. Each must exit 0. `{repository}` is the root of the configuration repository.
     commands: tuple[Argv, ...] = ()
     #: Its pin is 0.0.0 until its first release exists. Refused with any other pin, so it is removed then.
@@ -273,6 +384,23 @@ class ProductList(_Section):
     products: Annotated[tuple[PlainPath, ...], Field(min_length=1)]
 
 
+class LogAgent(_Section):
+    #: The tracked CloudWatch agent configuration, relative to the repository root.
+    config: Path
+    #: Service names the agent need not collect, by `fnmatch` pattern, each with a reason.
+    left_out: dict[str, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = {}
+
+
+class _JournalEntry(BaseModel):
+    units: tuple[str, ...] = ()
+
+
+class _AgentConfig(BaseModel):
+    collect_list: tuple[_JournalEntry, ...] = Field(
+        default=(), validation_alias=AliasPath("logs", "logs_collected", "journald", "collect_list")
+    )
+
+
 class RepositorySettings(_Section):
     """What `check-repository` is given, in a file at the repository's root."""
 
@@ -285,6 +413,10 @@ class RepositorySettings(_Section):
     artifact_registry: Path | None = None
     #: Operator-owned keys such as recovery or remediation.
     artifact_registry_extra_keys: tuple[str, ...] = ()
+    #: Require the agent to collect every service a product brings, except those explicitly left out.
+    log_agent: LogAgent | None = None
+    #: The alarm of every product without one of its own.
+    deploy_alarm: Path | None = None
     #: The host's nginx sites, loaded together in this order, and its cloud-config files (`host_files`). A pattern may
     #: match nothing yet.
     nginx_sites: tuple[str, ...] = ()
@@ -294,15 +426,34 @@ class RepositorySettings(_Section):
     #: Tracked files or folders, relative to the root, allowed to name retired repositories, with reasons.
     retired_uses: dict[str, Annotated[str, StringConstraints(min_length=1)]] = {}
     #: `fnmatch` patterns of the files below the root whose change reaches every product, such as the one that pins
-    #: the checker itself. A file at the root always does.
+    #: the checker itself. A file at the root always does. Of a product's configuration only its `deploy.release` does.
     reaches_every_product: tuple[str, ...] = ()
+    product_lists: dict[str, Path] = {}
 
 
-def reached(changed: Sequence[str], folders: Sequence[Path], repository: Path, every: Sequence[str]) -> set[Path]:
+def _release_moved(name: str, repository: Path, since: str) -> bool:
+    """Whether the change since then moves the release that this product configuration pins, or it is no such file."""
+    try:
+        before = run_command(["git", "-C", str(repository), "show", f"{since}:{name}"])
+        pins = [
+            cast(Mapping[str, Mapping[str, object]], safe_load_unique(text))["deploy"]["release"]
+            for text in (before, (repository / name).read_text(encoding="utf-8"))
+        ]
+    except (CommandFailed, OSError, KeyError, TypeError, yaml.YAMLError):
+        return True
+    return pins[0] != pins[1]
+
+
+def reached(
+    changed: Sequence[str], folders: Sequence[Path], repository: Path, since: str, every: Sequence[str]
+) -> set[Path]:
     """The product folders whose check can read a changed file: their own, one that their `check.yaml` names
-    after `{repository}/`, and all of them for a file at the root or one that `every` matches."""
-    if any("/" not in name or any(fnmatch.fnmatchcase(name, kind) for kind in every) for name in changed):
-        return set(folders)
+    after `{repository}/`, and all of them for a file at the root or one that `every` matches. A configuration
+    that `every` matches is there for the release it pins; the rest of it is its own product's."""
+    for name in changed:
+        shared = any(fnmatch.fnmatchcase(name, kind) for kind in every)
+        if "/" not in name or (shared and _release_moved(name, repository, since)):
+            return set(folders)
     found: set[Path] = set()
     for folder in folders:
         beside = repository / folder / "check.yaml"
@@ -344,7 +495,7 @@ def _is_lock(name: str) -> bool:
     return any(fnmatch.fnmatchcase(Path(name).name, kind) for kind in ("*.lock", "*.lock.*", "*-lock.*"))
 
 
-S = TypeVar("S", bound=_Section)
+S = TypeVar("S", bound=BaseModel)
 
 
 def _document(config: Path) -> object:
@@ -405,6 +556,8 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             group=stated.group,
             home=stated.home,
             health_seconds=stated.health.seconds,
+            soak_seconds=stated.health.soak_seconds,
+            watch_seconds=stated.health.watch_seconds,
             package=stated.package,
             lock_asset=stated.lock_asset,
             release_url_template=stated.release_url_template,
@@ -412,17 +565,27 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
             prepare=stated.prepare,
             staged=stated.release.staged,
             preflight=Preflight(tuple(_filled(argv, values)), timeout) if argv and timeout else None,
+            reload=Reload(
+                tuple(_filled(stated.reload.check, values)),
+                stated.reload.seconds,
+                tuple(_filled(stated.reload.in_use, values)) if stated.reload.in_use else None,
+            )
+            if stated.reload
+            else None,
         )
 
     def filled(argv: Sequence[str], release: Path) -> list[str]:
         return _filled(argv, {"release": release, "config": release / "config" / name})
 
     def render_units(release: Path, directory: Path, run: Run) -> None:
-        render = release_block(release).render
-        if static := static_units(release / "config", render):
-            _ = shutil.copytree(static, directory)
+        stated = release_block(release)
+        if stated.render is not None:
+            refuse_two_sources(release / "config", stated)
+            _ = run(_filled(filled(stated.render, release), {"units": directory}))
+            if stated.deploy_unit:
+                stated.deploy_unit.write(stated, directory)
         else:
-            _ = run(_filled(filled(render or (), release), {"units": directory}))
+            static_units(release / "config", stated, directory)
 
     def qualify_argv(release: Path, rehearsal: bool) -> Sequence[Sequence[str]]:
         own = [
@@ -503,12 +666,21 @@ def reported_release(stdout: str) -> str | None:
     return release if isinstance(release, str) else None
 
 
-def static_units(folder: Path, render: Argv | None) -> Path | None:
-    """The folder's `units/`, or None when `render` writes the units; having both or neither is refused."""
-    units = folder / "units"
-    if (render is None) != units.is_dir():
+def refuse_two_sources(folder: Path, block: Deploy) -> None:
+    static = (folder / "units").is_dir()
+    rendered = block.render is not None
+    if static and rendered or not (static or rendered or block.deploy_unit):
         raise Refused("a deploy section takes exactly one unit source: units/ or render")
-    return units if render is None else None
+
+
+def static_units(folder: Path, block: Deploy, directory: Path) -> None:
+    """Write the units of a product without a `render` command to `directory`: its `units/` and `deploy_unit`."""
+    refuse_two_sources(folder, block)
+    if (folder / "units").is_dir():
+        _ = shutil.copytree(folder / "units", directory)
+    if block.deploy_unit:
+        directory.mkdir(exist_ok=True)
+        block.deploy_unit.write(block, directory)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -684,7 +856,10 @@ class _UvDeployer(Deployer):
 
 
 def check(config: Path, block: Deploy) -> None:
-    if units := static_units(config.parent, block.render):
+    if block.render is not None:
+        return refuse_two_sources(config.parent, block)
+    with tempfile.TemporaryDirectory() as directory:
+        static_units(config.parent, block, units := Path(directory) / "units")
         Units(block.workers, block.enable).check(units, staged=block.release.staged)
 
 
@@ -709,6 +884,57 @@ def app_signing_works() -> None:
         ) from None
 
 
+def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> list[str]:
+    """The enabled units and workers of each live product that no component row covers."""
+    problems: list[str] = []
+    for folder in sorted(deploys):
+        block = deploys[folder]
+        if block.release.staged:
+            continue
+        for unit in sorted(set(block.enable) | set(block.workers)):
+            wanted = {f"systemd:{unit}"}
+            if unit.endswith(".timer"):
+                wanted.add(f"systemd:{unit[: -len('.timer')]}.service")
+            elif unit.endswith(".service"):
+                wanted.add(f"systemd:{unit[: -len('.service')]}.timer")
+            if wanted.isdisjoint(origins):
+                problems.append(f"{folder}: {unit} has no component row: add one with origin systemd:{unit}")
+    return problems
+
+
+def _unbuilt_units(folder: Path) -> list[str]:
+    """The unit names that a product brings as far as its files say: its `units/` and `deploy_unit`."""
+    names = {path.name for path in (folder / "units").glob("*")}
+    with suppress(OSError, UnicodeError, Refused):
+        block = load(folder / "config.yaml", other_release=True)
+        if block.deploy_unit:
+            names |= {f"{block.product}-deploy.{suffix}" for suffix in ("service", "timer")}
+    return sorted(names)
+
+
+def _log_coverage(
+    agent: LogAgent, config: _AgentConfig, brings: Mapping[Path, list[str]], *, complete: bool
+) -> list[str]:
+    """Without `complete`, `brings` lacks a product, so no exception is known to be unused."""
+    patterns = [pattern for entry in config.collect_list for pattern in entry.units]
+    problems: list[str] = []
+    used: set[str] = set()
+    for folder, units in sorted(brings.items()):
+        for unit in units:
+            if not unit.endswith(".service"):
+                continue
+            allowed = {key for key in agent.left_out if fnmatch.fnmatchcase(unit, key)}
+            used.update(allowed)
+            if not allowed and not any(fnmatch.fnmatchcase(unit, pattern) for pattern in patterns):
+                problems.append(
+                    f"{folder}: {unit} has no log coverage: add it to journald.collect_list[].units in {agent.config}"
+                    " or to log_agent.left_out with a reason"
+                )
+    for key in sorted(agent.left_out.keys() - used if complete else ()):
+        problems.append(f"log_agent.left_out: {key} allowed nothing; remove it")
+    return problems
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -722,6 +948,16 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
         if most is not None and (words := len((repository / name).read_text(encoding="utf-8").split())) > most:
             problems.append(f"{name}: {words} words, at most {most} here")
+    agent_config = None
+    if settings.log_agent is not None:
+        path = settings.log_agent.config
+        if str(path) not in tracked or not (repository / path).is_file():
+            raise Refused(f"log_agent.config: {path} is missing or not tracked")
+        try:
+            document = json.loads((repository / path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as failure:
+            raise Refused(f"log_agent.config: {path} is not valid JSON at line {failure.lineno}") from None
+        agent_config = _validated(_AgentConfig, document, str(path))
     if settings.artifact_registry is not None:
         try:
             document = safe_load_unique((repository / settings.artifact_registry).read_text(encoding="utf-8"))
@@ -752,7 +988,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     problems.append(f"{name}:{line}: uses {repo}, which is retired")
                 else:
                     used.add(key)
-    checked = 0
+    interpreters: dict[Path, Path] = {}
     with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
         # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
         root = Path(temporary).resolve()
@@ -765,14 +1001,63 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
         installing: dict[str, Lock] = {}
         skipped: list[Path] = []
+        run = partial(run_command, show_failure=True)
+        lists: dict[str, tuple[Path, list[Path]]] = {}
+        for listed, installer in settings.product_lists.items():
+            try:
+                document = _document(tree / listed)
+            except FileNotFoundError:
+                problems.append(f"product_lists: {listed}: the product list is missing")
+                continue
+            except Exception as failure:
+                problems.append(f"product_lists: {listed}: {reason(failure)}")
+                continue
+            try:
+                listed_products = _validated(ProductList, document)
+            except Exception as failure:
+                problems.append(f"product_lists: {listed}: {reason(failure)}")
+                continue
+            lists[listed] = (installer, [Path(product) for product in listed_products.products])
+        selected: dict[str, tuple[Path, list[Path]]] = {}
         if since is not None:
             diff = run_command(["git", "-C", str(repository), "diff", "--name-only", "--no-renames", "-z", since, "--"])
             changed = [name for name in diff.split("\0") if name]
-            due = reached(changed, folders, repository, settings.reaches_every_product)
+            changed_set = set(changed)
+            settings_changed = settings_file.resolve().name in changed_set
+            every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
+            due = reached(changed, folders, repository, since, every)
+            for listed, (installer, products) in lists.items():
+                folder = installer.as_posix()
+                list_changed = Path(listed).as_posix() in changed_set
+                installer_changed = any(name == folder or name.startswith(folder + "/") for name in changed)
+                if settings_changed or list_changed or installer_changed:
+                    chosen = products
+                else:
+                    chosen = [product for product in products if product.as_posix() in changed_set]
+                if chosen:
+                    selected[listed] = (installer, chosen)
+                    due.add(installer)
+            for installer in {installer for installer, _ in selected.values()}:
+                if installer not in folders:
+                    folders.append(installer)
+            folders.sort()
+            if settings.log_agent is not None:
+                for folder in set(folders) - due:
+                    block = None
+                    with suppress(OSError, UnicodeError, Refused):
+                        block = load(tree / folder / "config.yaml", other_release=True)
+                    if block is None or block.render:  # only a build names its units, or says what is wrong
+                        due.add(folder)
             skipped = [folder for folder in folders if folder not in due]
             folders = [folder for folder in folders if folder in due]
+        else:
+            selected = lists
+            for installer in {installer for installer, _ in selected.values()}:
+                if installer not in folders:
+                    folders.append(installer)
+            folders.sort()
 
-        def product(folder: Path) -> list[str] | None | Exception:
+        def product(folder: Path) -> tuple[list[str], Path] | None | Exception:
             try:
                 return _check_product(
                     root,
@@ -782,19 +1067,53 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     retired=settings.retired_repositories,
                     allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
+                    shared_alarm=settings.deploy_alarm,
                 )
             except Exception as failure:  # the other products are still checked
                 return failure
 
         brings = {folder: [path.name for path in (tree / folder / "units").glob("*")] for folder in skipped}
+        logged = {folder: _unbuilt_units(tree / folder) for folder in skipped}
+        failed: set[Path] = set()
         with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
-            for folder, units in zip(folders, pool.map(product, folders)):
-                if isinstance(units, Exception):
-                    problems.append(f"{folder}: {reason(units)}")
+            for folder, result in zip(folders, pool.map(product, folders)):
+                if isinstance(result, Exception):
+                    failed.add(folder)
+                    problems.append(f"{folder}: {reason(result)}")
                     continue
-                checked += units is not None
-                brings[folder] = units or []
+                if result is None:
+                    units = []
+                    logged[folder] = _unbuilt_units(tree / folder)
+                else:
+                    units, interpreters[folder] = result
+                    logged[folder] = units
+                brings[folder] = units
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
+        for listed, (installer, products) in selected.items():
+            if installer in failed:
+                continue
+            python = interpreters.get(installer)
+            if python is None:
+                problems.append(f"{listed}: installer {installer}: no release was built for it")
+                continue
+            for product_file in products:
+                config = tree / product_file
+                if not config.is_file():
+                    problems.append(f"{listed}: {product_file}: installer {installer}: the file is missing")
+                    continue
+                try:
+                    detail = _installer_check(python, config, run)
+                except Exception as failure:
+                    detail = reason(failure)
+                if detail is not None:
+                    problems.append(f"{listed}: {product_file}: installer {installer}: {detail}")
+        deploys: dict[Path, Deploy] = {}
+        for folder in brings:  # includes skipped products and excludes failed ones
+            with suppress(OSError, UnicodeError, Refused):
+                deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
+        if settings.log_agent is not None and agent_config is not None:
+            complete = len(logged) == len(skipped) + len(folders)
+            problems += _log_coverage(settings.log_agent, agent_config, logged, complete=complete)
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
@@ -808,7 +1127,6 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             for key in sorted(settings.retired_uses):
                 if key not in used:
                     problems.append(f"retired_uses: {key} allowed nothing; remove it")
-        run = partial(run_command, show_failure=True)
         for name, patterns, check_files in (
             ("nginx_sites", settings.nginx_sites, host_files.check_sites),
             ("first_boot", settings.first_boot, host_files.check_first_boot),
@@ -820,14 +1138,42 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             except Exception as failure:
                 problems.append(f"{name}: {reason(failure)}")
         registries = sorted({tree / p.parent for p in paths if p.parent.name == "observability.d"})
-        problems += [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
-    if not checked and not skipped and not problems:
+        component_problems = [problem.replace(f"{tree}/", "") for problem in component_registry.check(registries)]
+        problems += component_problems
+        if registries and not component_problems:
+            try:
+                rows = component_registry.load(*registries)
+            except component_registry.RegistryError as error:
+                problems += [problem.replace(f"{tree}/", "") for problem in error.problems]
+            else:
+                origins = {cast(str, row["origin"]) for row, _ in rows.values()}
+                problems += _component_coverage(deploys, origins)
+    if not interpreters and not skipped and not problems:
         problems.append("no product was checked")
     for problem in problems:
         print(problem, file=sys.stderr)
     unreached = {"unreached": [str(folder) for folder in skipped]} if since is not None else {}
-    print(json.dumps({"ok": not problems, "products": checked, "registries": len(registries), **unreached}))
+    print(json.dumps({"ok": not problems, "products": len(interpreters), "registries": len(registries), **unreached}))
     return 1 if problems else 0
+
+
+def _installer_check(python: Path, config: Path, run: Run) -> str | None:
+    """Why the installer's own `host_deploy check` refuses `config`, or None when it passes."""
+    argv = [str(python), "-I", "-m", "nousergon_lib.host_deploy", "--config", str(config), "check"]
+    printed = io.StringIO()
+    try:
+        with redirect_stderr(printed):
+            _ = run(argv)
+    except CommandFailed as failure:
+        for line in reversed((printed.getvalue() + failure.stdout).splitlines()):
+            try:
+                record = cast(object, json.loads(line))
+            except ValueError:
+                continue
+            if isinstance(record, dict) and isinstance(cast(dict[str, object], record).get("reason"), str):
+                return cast(str, cast(dict[str, object], record)["reason"])
+        return f"check exited {failure.returncode}"
+    return None
 
 
 def _check_product(
@@ -839,20 +1185,17 @@ def _check_product(
     retired: Sequence[str] = (),
     allowed: bool = False,
     found: set[str] | None = None,
-) -> list[str] | None:
-    """The names of the units that the product at `<root>/source/<file>` renders; None when it is staged
+    shared_alarm: Path | None = None,
+) -> tuple[list[str], Path] | None:
+    """The rendered unit names and release Python for `<root>/source/<file>`. None when the product is staged
     and waits for its first release. Raises when anything is wrong."""
     source = root / "source"
     config, beside = source / file, source / file.with_name("check.yaml")
     extra = _validated(ProductCheck, _document(beside), "check.yaml") if beside.exists() else ProductCheck()
-    own, block = extra.own_deployer, None
-    if own:
-        release, wanted = _own_release(config), _own_spec(own, file)
-    else:
-        block = load(config, other_release=True)
-        if block.source.config != file:
-            raise Refused("deploy.source.config names another file than this one")
-        release, wanted = block.release, spec(block)
+    block = load(config, other_release=True)
+    if block.source.config != file:
+        raise Refused("deploy.source.config names another file than this one")
+    release, wanted = block.release, spec(block)
     if (release.version == "0.0.0") != extra.first_release:
         raise Refused("deploy.release is 0.0.0 exactly while check.yaml says `first_release: true`")
     if (source / file.with_name("expected-units")).is_dir() != extra.expected_units:
@@ -860,7 +1203,7 @@ def _check_product(
     if release.staged and (source / file.with_name("deploy-alarm.json")).exists():
         raise Refused("a staged product has no deploy-alarm.json: delete it, or set staged to false")
     if extra.first_release:
-        if own or not release.staged:
+        if not release.staged:
             raise Refused("only a staged product may wait for its first release")
         check(config, load(config))
         return None
@@ -869,7 +1212,7 @@ def _check_product(
         pin = wanted.load_pin(path)
         python = Path(pin.python).name  # the host's path; here, this interpreter or one on PATH
         same = python == f"python{sys.version_info.major}.{sys.version_info.minor}"
-        return replace(pin, python=sys.executable if same or own else python, prepare=())
+        return replace(pin, python=sys.executable if same else python, prepare=())
 
     run = partial(run_command, show_failure=True)
     deployer = _UvDeployer(replace(wanted, root=root, load_pin=load_pin), run=run, fetch_url=fetch)
@@ -882,7 +1225,7 @@ def _check_product(
     deployer.build(built)
 
     python = str(built / "venv/bin/python")
-    package = own.package if own else block.package if block else ""
+    package = block.package
     if not package:
         raise Refused("deploy.package is missing: it names what deploy.release.version is the version of")
     installed = run([python, "-I", "-c", "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))", package])
@@ -890,18 +1233,20 @@ def _check_product(
         raise Refused("the lock installs another version of deploy.package than deploy.release.version")
     values = {"release": built, "config": built / "config" / file.name, "repository": source}
     checks = {f"check.yaml: commands[{number}]": _filled(argv, values) for number, argv in enumerate(extra.commands)}
-    if block:
-        host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
-        checks["host_deploy check"] = [*host_deploy, "check"]
-        if not release.staged:
-            checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(built / "config/deploy-alarm.json")]
+    host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
+    checks["host_deploy check"] = [*host_deploy, "check"]
+    if not release.staged:
+        alarm = built / "config/deploy-alarm.json"
+        if shared_alarm and not alarm.exists():
+            _ = alarm.write_text((source / shared_alarm).read_text().replace("{product}", block.product))
+        checks["deploy-alarm.json"] = [*host_deploy, "contract", "--alarm", str(alarm)]
     for place, argv in checks.items():
         try:
             _ = run(argv)
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
-    if block and not release.staged:
+    if not release.staged:
         _check_deploy_home(block, rendered)
     for unit in sorted(rendered):
         for _, name in retired_names_in("\n".join(rendered[unit]), retired):
@@ -911,12 +1256,11 @@ def _check_product(
                 found.add(str(file.parent))
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
-    return sorted(rendered)
+    return sorted(rendered), Path(python)
 
 
 def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
-    home = Path(posixpath.normpath(str(block.home)))
-    if not any(home.is_relative_to(parent) for parent in ("/home", "/root", "/run/user")):
+    if not _in_home_folder(block.home):
         return
     config = str(block.root / "current/config" / block.source.config.name)
     for unit, lines in units.items():
@@ -941,14 +1285,13 @@ def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
         if protect not in {"yes", "true", "on", "1", "tmpfs"}:
             continue
         for command in starts:
-            if "nousergon_lib.host_deploy" not in command:
-                continue
+            # Any program that deploys this configuration: `python -m nousergon_lib.host_deploy` or a
+            # product's own entry that runs it (Praxis: `praxis --config <file> deploy`).
             argv = shlex.split(command)
-            if "-m" not in argv:
-                continue
-            args = argv[argv.index("-m") + 1:]
-            if (args[:4] == ["nousergon_lib.host_deploy", "--config", config, "deploy"]
-                    or args[:3] == ["nousergon_lib.host_deploy", f"--config={config}", "deploy"]):
+            if any(
+                argv[at : at + 3] == ["--config", config, "deploy"] or argv[at : at + 2] == [f"--config={config}", "deploy"]
+                for at in range(len(argv))
+            ):
                 raise Refused(f"{block.product}: {block.home}: the deploy unit hides this home from its own commands")
 
 
@@ -958,53 +1301,6 @@ def _unit_lines(folder: Path) -> dict[str, list[str]]:
         path.name: [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
         for path in folder.iterdir()
     }
-
-
-def _own_release(config: Path) -> Release:
-    section = _deploy_section(config)
-    release = cast(dict[str, object], section).get("release") if isinstance(section, dict) else None
-    return _validated(Release, release, "deploy", "release")
-
-
-def _own_spec(own: OwnDeployer, file: Path) -> ReleaseSpec:
-    """Enough of a `ReleaseSpec` to build the product here. It is staged, because another deployer owns its units."""
-
-    def load_pin(config: Path) -> ReleasePin:
-        release = _own_release(config)
-        return ReleasePin(
-            version=release.version,
-            lock_sha256=release.lock_sha256,
-            units=Units(),
-            python=sys.executable,
-            user="",
-            group="",
-            home=Path("/"),
-            health_seconds=0,
-            package=own.package,
-            lock_asset=own.lock_asset,
-            release_url_template=own.release_url_template,
-            lock_path=own.lock_path,
-            staged=True,
-        )
-
-    def render_units(release: Path, directory: Path, run: Run) -> None:
-        _ = run(_filled(own.render, {"release": release, "config": release / "config" / file.name, "units": directory}))
-
-    def health_probe(_current: Path, _run: Run) -> HealthObservation:
-        raise Refused("a product with its own deployer has no health probe here")
-
-    return ReleaseSpec(
-        product=own.package,
-        root=Path("/"),
-        source_repo="",
-        config_path=file,
-        load_pin=load_pin,
-        render_units=render_units,
-        qualify_argv=lambda _release, _rehearsal: (),
-        health_probe=health_probe,
-        metric_namespace="",
-        metric_region="",
-    )
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ The funnel was never a funnel. This module makes it one, by construction:
 
     attractiveness rank over the full board
       → top ``ATTRACTIVENESS_FEED_TOP_N`` (60)   the feed / evidence set
-        → top ``PREDICTOR_CUT_TOP_N`` (20)       the scored set
+        → top 20 (the predictor's cut)           the scored set
 
 ``assert_cut_nests`` is the invariant that catches that. It reads the
 membership artifact alone — no ranking re-derivation, no producer knowledge.
@@ -36,8 +36,7 @@ WHAT THIS MODULE IS NOT
 -----------------------
 Not an IO layer. It holds no bucket, key, or client: consumers resolve the
 membership artifact however their context sources it (S3 pointer, dated key,
-fixture) and pass the parsed dict in. Mirrors ``nousergon_lib.universe``'s
-posture for exactly the same reason — the predicate is shared, the plumbing
+fixture) and pass the parsed dict in: the predicate is shared, the plumbing
 is not.
 
 Not the owner of *which* cut the predictor consumes. That is published by the
@@ -53,10 +52,8 @@ from typing import cast
 
 __all__ = [
     "ATTRACTIVENESS_FEED_TOP_N",
-    "PREDICTOR_CUT_TOP_N",
     "FEED_CUT_NAME",
     "DecisionSetContractError",
-    "attractiveness_cut_name",
     "predictor_cut_name",
     "cut_tickers",
     "assert_cut_nests",
@@ -73,7 +70,6 @@ win must not be confounded between selection rule and breadth), and to Think
 Tank's ``thinktank/run.py::GAP_FILL_TOP_N``.
 """
 
-PREDICTOR_CUT_TOP_N = 20
 """Width of the cut actually scored by the predictor — the head of the feed
 set. Count-matched to Think Tank's ``CHALLENGER_TOP_N`` so champion and
 challenger submit at equal breadth."""
@@ -90,16 +86,6 @@ class DecisionSetContractError(RuntimeError):
     covers is silent at the point it happens and surfaces only as degraded
     predictions or a vendor bill weeks later.
     """
-
-
-def attractiveness_cut_name(n: int) -> str:
-    """Cut name for the top-``n`` attractiveness rank cut.
-
-    The producer emits these for ``_RANK_CUTS`` (20, 25, 60). Consumers that
-    need a width this module does not name should slice the artifact's
-    ``ranks`` table rather than inventing a cut name the producer never wrote.
-    """
-    return f"attractiveness_top_{int(n)}"
 
 
 def predictor_cut_name(membership: Mapping[str, object]) -> str:

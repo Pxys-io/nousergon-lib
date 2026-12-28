@@ -35,6 +35,12 @@ neither downloaded nor logged again; the ``runs`` detail counts it. A failure's 
 SQLSTATE, a connection class or the AWS error code, never the driver's text, which can hold the address, the role
 or a rejected row.
 
+Once its record is stored, a run replaces ``ops/checks/<check id>/rows.json`` with every open fault, the columns of
+``fault_open``, oldest first, for a reader of S3 records that cannot reach Postgres. Its ``generated_utc`` and this
+check's record say how current it is: a run that could not read the faults leaves the old file, and ``freshness``
+unknown beside it. ``recent.json`` beside it has every fault that opened or closed in the last 24 hours, also one that
+is over again, the last opened first, with ``closed_at`` and ``close_reason``: what happened overnight.
+
 ``python -m nousergon_lib.alerts_catalog --help`` lists the arguments. With ``--publish`` it reads ``DATABASE_URL``
 and writes; without it nothing is read from or written to the database, and the runs it would load are printed.
 Needs the ``[postgres]`` extra.
@@ -49,7 +55,8 @@ import json
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
@@ -59,8 +66,9 @@ from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]  # 
 )
 
 from nousergon_lib.argument_pattern import argument_pattern
+from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
 
 if TYPE_CHECKING:
@@ -76,7 +84,7 @@ COMPLETE = "complete"
 FILES = {"faults.ndjson": "staged_fault", "events.ndjson": "staged_event", "run.json": "staged_run"}
 _SEGMENT = r"^[A-Za-z0-9._-]+$"
 
-DDL = """CREATE SCHEMA IF NOT EXISTS alerts;
+DDL = create_schema("alerts") + """;
 CREATE TABLE IF NOT EXISTS alerts.fault (
   fault_id     bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   component    text        NOT NULL,
@@ -262,6 +270,12 @@ SELECT %s, (SELECT count(*) FROM staged_event), (SELECT count(*) FROM new_event)
 RETURNING events_read, events_new, faults_read, closed"""
 RETAIN = "DELETE FROM alerts.event WHERE seen_at < now() - interval '90 days'"
 #: Minutes since the newest run loaded, by its folder name, which is the run's time. Empty when no run was loaded.
+#: The rows of ``ops/checks/<check id>/rows.json``: the open faults, for a reader of S3 records that cannot reach
+#: Postgres. The columns are the view's, oldest first.
+OPEN_ROWS = """SELECT component, condition, treatment, opened_at, last_seen_at, age_hours, event_count, wait_until, work_link
+FROM {schema}.fault_open ORDER BY opened_at, component, condition"""
+RECENT_ROWS = """SELECT component, condition, treatment, opened_at, last_seen_at, event_count, work_link, closed_at, close_reason
+FROM alerts.fault WHERE greatest(opened_at, closed_at) >= now() - interval '24 hours' ORDER BY opened_at DESC, component, condition"""
 NEWEST = "SELECT floor(extract(epoch FROM now() - max(run::timestamptz)) / 60)::bigint FROM alerts.load"
 
 
@@ -296,7 +310,7 @@ def load_run(conn: Connection, run: str, files: Mapping[str, bytes], console_sch
         cursor.execute("SET LOCAL statement_timeout = '300s'")
         cursor.execute(DDL)
         schema = sql.Identifier(console_schema)
-        cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+        cursor.execute(create_schema(console_schema))
         cursor.execute(sql.SQL(VIEWS).format(schema=schema))
         cursor.execute(LOADED, (run,))
         if cast("tuple[bool]", cursor.fetchone())[0]:
@@ -340,6 +354,23 @@ def newest_age_minutes(conn: Connection) -> int | None:
             return None
         cursor.execute(NEWEST)
         return cast("tuple[int | None]", cursor.fetchone())[0]
+
+
+def fault_rows(conn: Connection, query: str) -> list[dict[str, object]]:
+    """The rows of :data:`OPEN_ROWS` or :data:`RECENT_ROWS`, with times as ISO 8601 text."""
+    with conn, conn.cursor() as cursor:
+        cursor.execute(query)
+        names = [column[0] for column in cast("Sequence[Sequence[str]]", cursor.description)]
+        rows = cast("list[tuple[object, ...]]", cursor.fetchall())
+    return [{name: _plain(value) for name, value in zip(names, row, strict=True)} for row in rows]
+
+
+def _plain(value: object) -> object:
+    if isinstance(value, datetime | date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    return value
 
 
 def _connection_class(text: str) -> str:
@@ -407,15 +438,20 @@ class Options:
     publish: bool
 
 
-def measure(options: Options, now: datetime) -> list[Measurement]:
-    """Load each whole run of yesterday and today, then state the two expected keys."""
+def measure(options: Options, now: datetime, faults: dict[str, list[dict[str, object]]] | None = None) -> list[Measurement]:
+    """Load each whole run of yesterday and today, then state the two expected keys.
+
+    With ``faults``, the open and the recent faults are read once the runs are loaded and put in it by file name. A read
+    that fails leaves it empty and makes ``freshness`` unknown, so no empty table stands in for one not read.
+    """
     run_id = uuid4().hex
     database_url = required_env("DATABASE_URL") if options.publish else ""
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
 
     def stated(key: str, state: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
         step_log(options.check_id, key, run_id, state=state, detail=detail)
-        return Measurement(key=key, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)
+        return Measurement(key=key, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now,
+                           pages=True)  # the alert sorter has stopped, so no reader of the records can tell anyone
 
     folders, unlisted = run_folders(s3, options.bucket, options.prefix, now)
     failed = [f"day {day} ({why})" for day, why in unlisted.items()]
@@ -473,6 +509,9 @@ def measure(options: Options, now: datetime) -> list[Measurement]:
             measured = stated("runs", "ok", detail)
         try:
             age = newest_age_minutes(conn)
+            if faults is not None and age is not None:
+                faults["rows"] = fault_rows(conn, OPEN_ROWS.format(schema=options.console_schema))
+                faults["recent"] = fault_rows(conn, RECENT_ROWS)
         except psycopg2.Error as exc:
             return [measured, stated("freshness", "unknown", f"not read: {reason(exc)}")]
     step_log(options.check_id, "freshness", run_id, newest_run_age_minutes=age)
@@ -504,10 +543,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                       stale_after_minutes=cast(int, args.stale_after_minutes),
                       console_schema=cast(str, args.console_schema), publish=cast(bool, args.publish))
     now = datetime.now(timezone.utc)
+    faults: dict[str, list[dict[str, object]]] = {}
+
+    def publish_faults() -> None:
+        for name, rows in faults.items():  # none when not read: the record says why; an old file ages out beside it
+            store_rows(options.check_id, rows, bucket=options.bucket, now=now, publish=True, name=name)
+
     return run_check(
-        options.check_id, lambda: measure(options, now), label="Alert catalog load", expected=EXPECTED,
+        options.check_id, lambda: measure(options, now, faults), label="Alert catalog load", expected=EXPECTED,
         bucket=options.bucket, cadence_minutes=cast(int, args.cadence_minutes),
         grace_minutes=cast(int, args.grace_minutes), publish=options.publish,
+        on_published=publish_faults if options.publish else None,
     )
 
 

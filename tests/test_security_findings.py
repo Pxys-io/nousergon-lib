@@ -2,93 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from datetime import timedelta
 
 from nousergon_lib import security_findings as sf
 from nousergon_lib.run_check import derive
-
-NOW = datetime(2027, 1, 4, 12, tzinfo=timezone.utc)
-CONFIG = sf.Config(check_id="security-findings", bucket="example-bucket", cadence_minutes=10080,
-                   grace_minutes=360, organization="example-org", region="us-east-1", hosts=["i-0"])
-
-
-def github(pages: dict[str, list[list[dict[str, Any]]]]) -> sf.Get:
-    """Answers each listed path page by page, with a Link to the next page."""
-
-    def get(path: str) -> tuple[object, str]:
-        base, _, rest = path.partition("#")
-        lists = next(v for k, v in pages.items() if k in base)
-        index = int(rest or 0)
-        link = f'<https://api.github.com{base}#{index + 1}>; rel="next"' if index + 1 < len(lists) else ""
-        return lists[index], link
-
-    return get
-
-
-class Error(Exception):
-    pass
-
-
-def named(name: str) -> Exception:
-    return type(name, (Error,), {})("refused")
-
-
-class Paginator:
-    def __init__(self, pages: list[dict[str, Any]]) -> None:
-        self.pages = pages
-
-    def paginate(self, **_: object) -> list[dict[str, Any]]:
-        return self.pages
-
-
-class Ecr:
-    def __init__(self, scans: dict[str, Any], start: Exception | None = None) -> None:
-        self.scans = scans
-        self.start = start
-        self.started: list[str] = []
-
-    def get_paginator(self, name: str) -> Paginator:
-        if name == "describe_repositories":
-            return Paginator([{"repositories": [{"repositoryName": n} for n in self.scans]}])
-        return Paginator([{"imageDetails": [
-            {"imageDigest": "sha256:old", "imagePushedAt": NOW - timedelta(days=9)},
-            {"imageDigest": "sha256:new", "imagePushedAt": NOW - timedelta(days=1)}]}])
-
-    def describe_image_scan_findings(self, repositoryName: str, imageId: dict[str, str]) -> dict[str, Any]:  # noqa: N803
-        assert imageId == {"imageDigest": "sha256:new"}
-        scan = self.scans[repositoryName]
-        if isinstance(scan, Exception):
-            raise scan
-        return scan
-
-    def start_image_scan(self, repositoryName: str, imageId: dict[str, str]) -> None:  # noqa: N803, ARG002
-        self.started.append(repositoryName)
-        if self.start:
-            raise self.start
-
-
-class Ssm:
-    def __init__(self, items: list[dict[str, Any]] | Exception) -> None:
-        self.items = items
-
-    def get_paginator(self, _: str) -> Paginator:
-        if isinstance(self.items, Exception):
-            raise self.items
-        return Paginator([{"InstancePatchStates": self.items}])
-
-
-PATCHED = [{"InstanceId": "i-0", "MissingCount": 0, "FailedCount": 0, "OperationEndTime": NOW - timedelta(days=1)}]
-CLEAN_GITHUB = github({"dependabot": [[]], "code-scanning": [[]], "secret-scanning": [[]]})
-
-
-def complete(**counts: int) -> dict[str, Any]:
-    return {"imageScanStatus": {"status": "COMPLETE"},
-            "imageScanFindings": {"findingSeverityCounts": counts, "imageScanCompletedAt": NOW - timedelta(days=1)}}
-
-
-def by_key(measured: list[Any]) -> dict[str, Any]:
-    return {m.key: m for m in measured}
+from tests.test_security_findings_sources import (
+    CLEAN_GITHUB,
+    CONFIG,
+    NOW,
+    PATCHED,
+    Ecr,
+    Ssm,
+    by_key,
+    complete,
+    github,
+    named,
+)
 
 
 def test_every_page_of_alerts_counts_and_one_family_is_one_finding_line() -> None:
@@ -132,13 +61,14 @@ def test_a_rescan_that_fails_for_another_reason_makes_images_unknown() -> None:
     assert images.state == "unknown" and "scan not started" in images.detail
 
 
-def test_each_source_is_routed_apart_through_its_condition() -> None:
+def test_a_finding_pages_and_each_source_is_routed_apart_through_its_condition() -> None:
     patch = Ssm([{**PATCHED[0], "MissingCount": 3, "FailedCount": 1}])
     measured = sf.measure(CONFIG, NOW, CLEAN_GITHUB, Ecr({"app": complete()}), patch)
     status, _, findings = derive(measured, sf.KEYS, NOW, NOW)
     assert status == "attention"
     assert findings == [{"key": "patch", "detail": "1 with open missing or failed patches: i-0 (1 failed, 3 missing)",
                          "condition": "security_patch"}]
+    assert all(item.pages for item in measured)
 
 
 def test_a_host_without_a_current_clean_patch_scan_is_not_scanned_and_old_findings_still_count() -> None:

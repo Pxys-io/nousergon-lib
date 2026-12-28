@@ -9,6 +9,7 @@ import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 
 from nousergon_lib.spend.models import Document, SpendConfig, SpendError
+from nousergon_lib.spend.values import code as _code
 
 
 class _Body(Protocol):
@@ -27,10 +28,6 @@ class _Stored(TypedDict):
 class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _Object: ...
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> _Stored: ...
-
-
-def _code(exc: ClientError) -> str:
-    return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
 
 
 class DocumentStore:
@@ -66,6 +63,14 @@ class DocumentStore:
         self._condition = {"IfMatch": current[1]} if current else {"IfNoneMatch": "*"}
         found = current or previous
         return found[0] if found else None
+
+    def fetch(self, uri: str) -> bytes:
+        """The bytes of another job's object, such as a published balance, with this store's client."""
+        bucket, _, key = uri.removeprefix("s3://").partition("/")
+        try:
+            return self._client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        except ClientError as exc:
+            raise SpendError(f"S3 answered {_code(exc)}") from exc
 
     def save(self, document: Document) -> None:
         """Replace the version last read or written here. After a failed ``save`` that version is not known."""

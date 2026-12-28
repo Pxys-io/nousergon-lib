@@ -59,6 +59,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -92,16 +93,10 @@ class Credential(BaseModel):
         return self
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: Text
     bucket: Text
-    #: How often the caller really runs this, and how late a run may be before its record is stale.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     warn_days: Annotated[int, Field(gt=0)] = 14
     credentials: list[Credential] = Field(min_length=1)
 
@@ -179,7 +174,7 @@ def measure(config: Config, now: datetime, read: Callable[[str], str]) -> list[M
         print(json.dumps({"component": config.check_id, "step": "ask", "name": item.name, "state": state,
                           "detail": detail}), flush=True)
         measured.append(Measurement(key=item.name, state=state, detail=detail, observed_at=now,
-                                    max_age=timedelta(hours=1), final_at=now))
+                                    max_age=timedelta(hours=1), final_at=now, pages=True))
     return measured
 
 

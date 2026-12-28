@@ -30,7 +30,7 @@ a workflow (with GitHub's own attempts). It is good if any of those attempts fin
 repaired failure is a rerun and not a failure, and a success stays one whatever a later attempt does.
 
 Correct is systemd's "unit succeeded", or GitHub's conclusion ``success``. With ``run_check: true`` it is
-also ``run_check.ATTENTION_EXIT``: that check worked, and what it found is not its own failure. A skipped
+also ``run_check``'s ``ATTENTION_EXIT`` or ``PAGING_EXIT``: that check worked, and what it found is not its own failure. A skipped
 run, or a start that an unmet ``Condition...=`` declined, is not counted. An occasion with no result is
 missing and lowers the share: no start came, or a dependency, the start limit or a hung run prevented it.
 A run that the end of its boot cut off failed.
@@ -42,7 +42,10 @@ A run that the end of its boot cut off failed.
 Counting starts with a component's first run. The day a schedule changes, only the runs found are
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
-with more. A day the journal does not reach back to is not stored.
+with more. A day the journal does not reach back to is not stored. The day it begins in, such as a new
+disk's first, counts from the unit's first run that day, or from the journal's beginning if it has
+none. That never replaces a stored day, which may have been read whole before the journal lost
+its first hours.
 
 Needs ``DATABASE_URL`` and, with a workflow declared, ``GH_TOKEN`` with read access to Actions and
 contents. A timer needs read access to the system journal. Without ``--publish`` nothing is stored or
@@ -60,10 +63,9 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
@@ -73,14 +75,25 @@ from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Protocol, cast
 
 import yaml
 from cronsim import CronSim
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.cron import schedule_crons
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.github_http import api_json
+from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
-from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, run_check
+from nousergon_lib.run_check import ATTENTION_EXIT, PAGING_EXIT, Measurement, run_check
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -136,7 +149,7 @@ class Component(BaseModel):
     #: Who takes the fix as their next item.
     owner: str = Field(min_length=1)
     timer: Timer | None = None
-    #: The timer's service runs ``run_check``, so ``ATTENTION_EXIT`` is a correct finish.
+    #: The timer's service runs ``run_check``, so ``ATTENTION_EXIT`` and ``PAGING_EXIT`` are correct finishes.
     run_check: bool = False
     repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")] | None = None
     workflow: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]+\.ya?ml$")] | None = None
@@ -151,15 +164,10 @@ class Component(BaseModel):
         return self
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: Name
     bucket: str = Field(min_length=1)
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: The one place the target is written.
     target: Annotated[float, Field(gt=0, le=1)]
     window_days: Annotated[int, Field(ge=1, le=366)] = 28
@@ -168,6 +176,13 @@ class Config(BaseModel):
     releases: list[Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=list)
     #: A timer that a release installs and that is left out on purpose, with the reason.
     not_counted: dict[Timer, Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=dict)
+
+    @field_validator("check_id")
+    @classmethod
+    def _check_id_starts_alphanumeric(cls, value: str) -> str:
+        if not re.match(r"^[A-Za-z0-9]", value):
+            raise ValueError("check_id must start with a letter or digit")
+        return value
 
     @model_validator(mode="after")
     def _excused_need_releases(self) -> Config:
@@ -194,6 +209,8 @@ class Counts:
     good: int = 0
     rerun: int = 0
     bad: int = 0
+    #: Whether the record that was read covers the whole day. Not stored.
+    whole: bool = True
 
 
 Days = dict[date, Counts]
@@ -321,7 +338,7 @@ def _boot_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run
         elif kind == SKIPPED:
             run.outcome = "skipped"
         elif kind == FAILED:
-            found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status == str(ATTENTION_EXIT)
+            found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status in (str(ATTENTION_EXIT), str(PAGING_EXIT))
             run.outcome = "good" if found else "bad"
     return runs
 
@@ -376,9 +393,9 @@ def interval_occasions(timer: Interval, runs: Sequence[Run], since: datetime, no
     expected = since
     for start, group in [*((group[0].start, group) for group in groups), (now, None)]:
         late = start - expected
-        if late > timer.delay + timer.every / 10:  # a tenth more, for a host that is slow to start it
-            missed = max(1, round(late / timer.every))
-            found += [Occasion(expected + step * timer.every, None) for step in range(missed)]
+        # Under half an interval late, on a host that is slow to start it, no start was lost.
+        missed = round(late / timer.every) if late > timer.delay else 0
+        found += [Occasion(expected + step * timer.every, None) for step in range(missed)]
         if group is not None:
             occasion = _occasion(start, [run.outcome for run in group])
             end = group[-1].end
@@ -427,8 +444,8 @@ def timer_days(
 ) -> tuple[str, Days]:
     """The schedule of a timer, and its service's counts for the days in ``[start, end)``."""
     begins = _journal_begins()
-    if begins is None or begins > start:
-        raise ValueError("the journal does not reach back that far, or may not be read")
+    if begins is None or begins >= end:
+        raise ValueError("the journal holds none of these days, or may not be read")
     shown = _command("systemctl", "show", timer, "--property=LoadState,Unit,TimersCalendar,TimersMonotonic,AccuracyUSec,RandomizedDelayUSec")
     unit = re.search(r"^Unit=(\S+)$", shown, re.M)
     if "LoadState=loaded\n" not in shown or unit is None:
@@ -440,8 +457,13 @@ def timer_days(
         raise ValueError("the timer has no repeating schedule, or both kinds")
     since = start - DAY  # a run from the day before may still have been going
     runs = unit_runs(_journal(f"UNIT={unit[1]}", f"--since={_stamp(since)}", f"--until={_stamp(now)}"), check, _boot())
+    first, cut = begins, None
+    if begins > start:  # a new host starts its timers some time after its journal; without a run that day all are missing
+        start, cut = begins, begins.date()
+        first = runs[0].start if runs and runs[0].start.date() == cut else begins
     if calendar:
         due = sorted({at for expression in calendar for at in _due_times(expression, start, now)})
+        due = due[max(0, bisect_right(due, first) - 1):]
         schedule, occasions = "; ".join(sorted(calendar)), calendar_occasions(due, runs)
     else:
         delays = re.findall(r"^(?:Accuracy|RandomizedDelay)USec=(.+)$", shown, re.M)
@@ -451,8 +473,8 @@ def timer_days(
         interval = Interval(_span(text), kind == "OnUnitInactive", _span(delays[0]) + _span(delays[1]))
         if not timedelta(0) < interval.every <= MAX_INTERVAL:
             raise ValueError("an interval of zero or over 12 hours")
-        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, max(since, begins), now)
-    days: Days = {day: Counts() for day in _days(start, end)}
+        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, max(since, first), now)
+    days: Days = {day: Counts(whole=day != cut) for day in _days(start, end)}
     for occasion in occasions:
         if start <= occasion.at < end:
             counts = days[occasion.at.date()]
@@ -546,12 +568,14 @@ def merge(stored: Mapping[date, Row], schedule: str, read: Days) -> dict[date, R
 
     Counting starts with the first run. On the first day of a schedule only the runs found are due: the
     schedule may have begun at any hour. A day stored under another schedule is left alone, because what
-    was due then can't be read any more.
+    was due then can't be read any more. So is a stored day that the journal now holds only a part of.
     """
     rows = dict(stored)
     for day, counts in sorted(read.items()):
         held, finished = rows.get(day), counts.good + counts.bad
         if held is not None and held.schedule != schedule:
+            continue
+        if held is not None and not counts.whole:
             continue
         earlier = [other for other in rows if other < day]
         if not earlier and not finished:
@@ -614,10 +638,7 @@ class _S3(Protocol):
 
 def store(database_url: str, read: Mapping[str, tuple[str, Days]], components: Sequence[str]) -> dict[str, dict[date, Row]]:
     """Put what was read into the table in one transaction, and return every stored day of ``components``."""
-    import psycopg2
-
-    with closing(psycopg2.connect(database_url, connect_timeout=10)) as conn, conn, conn.cursor() as cursor:
-        cursor.execute("SET LOCAL statement_timeout = '30s'")
+    with transaction(database_url, COMPONENT) as cursor:
         rows = load(cursor, components)
         for component, (schedule, days) in read.items():
             rows[component] = merge(rows[component], schedule, days)

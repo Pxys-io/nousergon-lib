@@ -73,6 +73,7 @@ from botocore.exceptions import ClientError  # pyright: ignore[reportMissingType
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.cost_gate.grade import (  # the glob semantics the pre-merge cost gate already uses
     action_matches,
@@ -191,12 +192,9 @@ class CapabilityGate(_Model):
         return self
 
 
-class CapabilityConfig(_Model):
-    #: The fleet check this publishes, and the bucket of the fleet check records.
-    check_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+$")]
+class CapabilityConfig(_Model, CheckSettings):
+    #: Bucket of the fleet check records.
     checks_bucket: Annotated[str, Field(min_length=1)]
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     enforcement: Enforcement
     #: Services declared to carry a breaker (a budget action that denies the service's actions).
     #: Verified live only when the check is given a :class:`BudgetsReader`.
@@ -227,12 +225,21 @@ def load_config(path: Path) -> CapabilityConfig:
     return CapabilityConfig.model_validate(safe_load_unique(path.read_text(encoding="utf-8")))
 
 
-def effective_budget(line: ServiceLine, on: date) -> float:
+class Budgeted(Protocol):
+    """A line with a standing amount and, for a while, another one."""
+
+    @property
+    def monthly_budget_usd(self) -> float | None: ...
+    @property
+    def temporary_allocation(self) -> TemporaryAllocation | None: ...
+
+
+def effective_budget(line: Budgeted, on: date) -> float:
     """The amount a line carries on ``on``: its temporary allocation through its expiry, else standing."""
     alloc = line.temporary_allocation
     if alloc is not None and on <= alloc.expires:
         return float(alloc.monthly_budget_usd)
-    return float(line.monthly_budget_usd)
+    return float(line.monthly_budget_usd or 0.0)
 
 
 def worst_case_per_alert_cycle(unit_price_usd: float, enforcement: Enforcement) -> float:
@@ -701,22 +708,6 @@ class StaticIam:
         return [self._page]
 
 
-def user_actions_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, list[str]]:
-    """Every user's granted patterns (own and group-inherited); an unresolvable one is ``UNRESOLVED:<source>``."""
-    return {p.name: [c.display() for c in p.capabilities()] + [f"UNRESOLVED:{u}" for u in p.unresolved]
-            for p in build_inventory(auth_details).values() if p.kind == "user"}
-
-
-def user_principals_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, Principal]:
-    """Every user as a resolved Principal, grants keeping their provenance."""
-    return {p.name: p for p in build_inventory(auth_details).values() if p.kind == "user"}
-
-
-def role_statements_from_auth_details(auth_details: Mapping[str, object]) -> dict[str, list[Statement]]:
-    """Every non-service-linked role's ``Allow`` statements, inline and attached."""
-    return {p.name: p.statements() for p in build_inventory(auth_details).values() if p.kind == "role"}
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # GRADING
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1065,24 +1056,6 @@ def evaluate(config: CapabilityConfig, role_actions: Mapping[str, Sequence[Capab
         findings += f
         graded += g
     return findings, graded
-
-
-def evaluate_declared_principals(config: CapabilityConfig,
-                                 principal_actions: Mapping[str, Principal | Sequence[Capability | str]], *,
-                                 today: date | None = None, kind: str = "user",
-                                 breakers: Breakers | None = None) -> list[str]:
-    """Grade users or groups. A spend-bearing, wildcard, unknown or unresolvable capability needs a
-    current declaration covering it, and each per-request biller must be controlled. Pass is ``[]``."""
-    ctx = _ctx(config, today, breakers)
-    findings: list[str] = []
-    for name, actions in sorted(principal_actions.items()):
-        if isinstance(actions, Principal):
-            findings += grade_principal(ctx, actions.kind, name, actions.capabilities(), principal=actions)[0]
-            continue
-        caps, unresolved = _caps_from(actions)
-        p = Principal(kind, name, unresolved=unresolved) if unresolved else None
-        findings += grade_principal(ctx, kind, name, caps, principal=p)[0]
-    return findings
 
 
 #: Operators under which an ``ec2:InstanceType`` value list is an allow-list. ``...IfExists`` (a

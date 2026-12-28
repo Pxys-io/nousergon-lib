@@ -10,12 +10,11 @@ import io
 import json
 import subprocess
 import urllib.error
-import zipfile
 from pathlib import Path
 
 import pytest
 
-from nousergon_lib import agent_pr
+from nousergon_lib import agent_pr, github_app
 from nousergon_lib.principles_review import git_command
 
 BODY = "Fixes it.\n"
@@ -24,8 +23,14 @@ github_app:
   owner: acme
   ssm_prefix: /example/
   modes:
+    push: {permissions: {contents: write}, repositories: [app]}
     open: {permissions: {pull_requests: write}, repositories: [app]}
     merge: {permissions: {contents: write}, repositories: [app]}
+    review: {permissions: {pull_requests: write}, repositories: [app]}
+    issue-create: &issues {permissions: {issues: write}, repositories: [app]}
+    issue-edit: *issues
+    issue-comment: *issues
+    issue-blocked-by: *issues
 """
 PULL = "/repos/acme/app/pulls/7"
 
@@ -55,6 +60,8 @@ class GitHub:
         self.posted: object = None
         self.open_pulls: list[object] = []
         self.comments: list[object] = []
+        self.reviews: list[object] = []
+        self.held: list[list[dict[str, object]]] = [[]]
 
     def __call__(self, method: str, path: str, token: str, body: object = None) -> tuple[object, str]:
         if method != "GET":
@@ -70,8 +77,15 @@ class GitHub:
                   "parameters": {"required_status_checks": [{"context": name} for name in self.required]}}]
         if self.queue:
             rules.append({"type": "merge_queue", "parameters": {}})
+        if path.endswith("event=pull_request&per_page=100"):
+            return {"workflow_runs": self.held.pop(0) if len(self.held) > 1 else self.held[0]}, ""
         for suffix, answer in {
+            "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": self.pull,
+            "/labels?per_page=100": [{"name": "bug"}, {"name": "task"}],
+            "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
+            "/issues/8": {"id": 80},
+            "/issues/9": {"pull_request": {}},
             "/merge-async/u": {"status": "merged", "details": {"sha": "m"}},
             "/check-runs?filter=all&per_page=100": {"check_runs": self.runs},
             # GitHub's default: only the last run of each name in a suite.
@@ -201,6 +215,13 @@ def test_red_line_change_waits_for_a_person(case):
     assert case.github.writes == [ASK]
 
 
+def test_a_body_that_leaves_the_merge_to_a_person_is_merged(case):
+    case.github.pull["body"] = "Adds a key.\n\nMerge: owner, red line 1 (a new key) · Operator: none"
+    result = case.run("merge")
+    assert (result["reason"], result["red_lines"]) == ("red_line_needs_a_person", [1])
+    assert case.github.writes == [ASK]
+
+
 ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
 
 
@@ -244,16 +265,56 @@ def test_change_is_not_judged_by_the_rules_it_brings_along(case):
     (["complexity:mid"], [("outsider", "PASS at head {head}")]),
     (["complexity:mid"], [("robot[bot]", "PASS at head {head}")]),
     (["complexity:mid"], [("owner", "Waits for PASS at head {head}")]),
+    (["complexity:mid"], [("owner edited", "PASS at head {head}")]),
+    (["complexity:mid"], [("owner by-app", "PASS at head {head}")]),
 ])
 def test_a_change_merges_without_the_review_it_needs(case, labels, said):
     case.github.pull["labels"] = [{"name": label} for label in labels]
-    case.github.comments = [{"user": _user(who), "body": text.format(head=case.head, old="0" * 40)} for who, text in said]
+    case.github.comments = [{"user": _user(who.split()[0]), "body": text.format(head=case.head, old="0" * 40),
+                             "created_at": "T1", "updated_at": "T2" if "edited" in who else "T1",
+                             "performed_via_github_app": {"slug": "agent"} if "by-app" in who else None} for who, text in said]
     assert case.run("merge")["reason"] == "review_missing"
     assert case.github.writes == []
 
 
 def _user(login: str) -> dict[str, str]:
     return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}
+
+
+def test_the_verdict_of_the_operators_reviewer_does_not_count(case, monkeypatch):
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot] other[bot]")
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    case.github.comments = [{"user": _user("robot[bot]"), "body": f"PASS at head {case.head}"}]
+    assert case.run("merge")["reason"] == "review_missing"
+    review = {"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": "0" * 40}
+    case.github.reviews = [review, {**review, "user": _user("robot[bot]"), "commit_id": case.head}]
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.reviews = [{**review, "commit_id": case.head}]
+    assert case.run("merge")["outcome"] == "ok"
+    case.github.reviews = []
+    case.github.comments.append({"user": _user("judge[bot]"), "body": f"PASS at head {case.head}"})
+    assert case.run("merge")["outcome"] == "ok"
+
+
+@pytest.mark.parametrize(("first", "then"), [
+    ("review APPROVED judge[bot]", "comment FAIL owner"),
+    ("review APPROVED judge[bot]", "comment FAIL judge[bot]"),
+    ("review APPROVED judge[bot]", "review DISMISSED judge[bot]"),
+    ("comment PASS judge[bot]", "review CHANGES_REQUESTED judge[bot]"),
+    ("comment PASS owner", "review CHANGES_REQUESTED judge[bot]"),
+])
+def test_an_older_pass_outlives_a_newer_fail_of_the_other_kind(case, monkeypatch, first, then):
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot]")
+    case.github.pull["labels"] = [{"name": "complexity:mid"}]
+    for minute, (kind, said, who) in enumerate(map(str.split, (first, then))):
+        at = f"2027-01-01T00:0{minute}:00Z"
+        if kind == "review":
+            case.github.reviews.append({"user": _user(who), "state": said, "commit_id": case.head, "submitted_at": at})
+        else:
+            case.github.comments.append({"user": _user(who), "body": f"{said} at head {case.head}", "created_at": at, "updated_at": at})
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.comments.append({"user": _user("owner"), "body": f"PASS at head {case.head}", "created_at": "2027-01-02", "updated_at": "2027-01-02"})
+    assert case.run("merge")["outcome"] == "ok"
 
 
 def test_a_reviewed_change_is_refused(case):
@@ -294,30 +355,297 @@ def test_bad_input_opens_nothing(case, extra):
     assert case.github.writes == []
 
 
-@pytest.mark.parametrize(("last", "conclusion", "reason"), [
-    ('"step": "stopped", "outcome": "refused", "reason": "head_moved"', "failure", "head_moved"),
-    ('"step": "token", "outcome": "ok"', "cancelled", "run_stopped_early"),
+@pytest.fixture
+def push(case, tmp_path, capsys, monkeypatch):
+    """An agent's own clone. ``push(branch)`` sends its commits; ``push.commit(file)`` adds one."""
+    work = tmp_path / "work"
+    origin = tmp_path / "acme" / "app.git"
+    work.mkdir()
+    monkeypatch.chdir(tmp_path)
+    _git(work, "clone", "-q", "-b", "main", str(origin), ".")
+
+    class Push:
+        root = work
+
+        def commit(self, file: str, text: str = "x\n") -> str:
+            (work / file).parent.mkdir(parents=True, exist_ok=True)
+            (work / file).write_text(text)
+            _git(work, "add", ".")
+            _git(work, "commit", "-qm", "work")
+            return _git(work, "rev-parse", "HEAD")
+
+        def __call__(self, branch: str, what: str = "origin/main..main") -> dict[str, object]:
+            _git(work, "bundle", "create", "-q", str(tmp_path / "sent"), *what.split())
+            return case.run("push", head=branch, bundle="sent")
+
+        def there(self, branch: str) -> str:
+            return _git(origin, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
+
+    # ``run`` gives open's arguments by default.
+    plain = case.run
+
+    def run(command: str, **extra: str) -> dict[str, object]:
+        if command != "push":
+            return plain(command, **extra)
+        code = agent_pr.main(["push", f"--config={tmp_path}/app.yaml", "--repo=app", *(f"--{k}={v}" for k, v in extra.items())])
+        last = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert (code == 0) == (last["outcome"] == "ok")
+        return last
+
+    case.run = run
+    return Push()
+
+
+def test_an_agents_commits_do_not_reach_its_branch(push):
+    first = push.commit("one")
+    result = push("claude/fix")
+    assert (result["step"], result["sha"], result["new_branch"]) == ("push", first, True)
+    second = push.commit("two")
+    assert push("claude/fix")["new_branch"] is False
+    assert push.there("claude/fix") == second
+
+
+@pytest.mark.parametrize("branch", ["main", "fix", "refs/heads/claude/x", "claude/../main", "claude/", "claude/x:refs/heads/main"])
+def test_an_agent_writes_main_or_a_branch_that_is_not_an_agents(push, branch):
+    push.commit("one")
+    before = push.there("")
+    assert push(branch)["reason"] == "not_an_agent_branch"
+    assert push.there("") == before
+
+
+def test_a_push_throws_away_commits_that_the_branch_has(push):
+    first = push.commit("one")
+    push("claude/fix")
+    _git(push.root, "reset", "-q", "--hard", "origin/main")
+    push.commit("other")
+    assert push("claude/fix")["reason"] == "branch_has_other_commits"
+    assert push.there("claude/fix") == first
+
+
+def test_a_change_to_a_workflow_goes_through_the_push(push):
+    push.commit(".github/workflows/ci.yml")
+    push.commit("one")
+    assert push("claude/fix")["reason"] == "changes_a_workflow"
+    assert push.there("claude/fix") == ""
+
+
+def _merge_that_takes_back(origin: Path, file: str, monkeypatch) -> str:
+    """The branch ``fix``: a merge with the older text of a file that main has changed since. Main and this merge have
+    two merge bases, and the newest one still has the older text."""
+
+    def commit(name: str, text: str) -> str:
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).write_text(text)
+        _git(origin, "add", ".")
+        _git(origin, "commit", "-qm", "work")
+        return _git(origin, "rev-parse", "HEAD")
+
+    _git(origin, "checkout", "-q", "main")
+    old, new = commit(file, "old: 1\n"), commit(file, "new: 1\n")
+    _git(origin, "checkout", "-q", "-b", "side", old)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2099-01-01T00:00:00Z")  # Git names the newest merge base first
+    side = commit("side", "x\n")
+    _git(origin, "checkout", "-q", "main")
+    _git(origin, "merge", "-q", "--no-edit", "side")
+    _git(origin, "checkout", "-q", "-B", "fix", new)
+    _git(origin, "merge", "-q", "--no-commit", side)
+    _git(origin, "checkout", old, "--", file)
+    _git(origin, "commit", "-qm", "merge")
+    return _git(origin, "rev-parse", "HEAD")
+
+
+def test_a_merge_takes_an_older_workflow_through_the_push(push, tmp_path, monkeypatch):
+    _merge_that_takes_back(tmp_path / "acme" / "app.git", ".github/workflows/ci.yml", monkeypatch)
+    _git(push.root, "fetch", "-q", "origin")
+    assert push("claude/fix", "origin/main..origin/fix").get("reason") == "changes_a_workflow"
+
+
+def test_a_deleted_workflow_hides_behind_a_conflict_with_main(push, tmp_path):
+    origin, file = tmp_path / "acme" / "app.git", ".github/workflows/ci.yml"
+    _git(origin, "checkout", "-q", "main")
+    (origin / file).parent.mkdir(parents=True)
+    for text in ("one\n", "two\n"):
+        (origin / file).write_text(text)
+        _git(origin, "add", ".")
+        _git(origin, "commit", "-qm", "work")
+    _git(push.root, "fetch", "-q", "origin")
+    _git(push.root, "reset", "-q", "--hard", "origin/main~1")
+    _git(push.root, "rm", "-q", file)
+    _git(push.root, "commit", "-qm", "delete")
+    assert push("claude/fix")["reason"] == "conflicts_with_main"
+    assert push.there("claude/fix") == ""
+
+
+def test_a_merge_takes_an_older_limit_past_the_red_lines(case, tmp_path, monkeypatch):
+    case.head = _merge_that_takes_back(tmp_path / "acme" / "app.git", "limits.yaml", monkeypatch)
+    case.github = GitHub(case.head)
+    monkeypatch.setattr(agent_pr, "api_json", case.github)
+    assert case.run("merge").get("red_lines") == [2]
+
+
+@pytest.mark.parametrize(("what", "reason"), [("--all", "bundle_needs_one_branch"), ("lone", "no_history_with_main")])
+def test_a_bundle_brings_more_than_the_agents_work(push, what, reason):
+    push.commit("one")
+    _git(push.root, "checkout", "-q", "--orphan", "lone")
+    _git(push.root, "commit", "-qm", "lone")
+    assert push("claude/fix", what)["reason"] == reason
+    assert push.there("claude/fix") == ""
+
+
+def test_a_file_that_is_no_bundle_raises_the_functions_alarm(case, push, tmp_path):
+    (tmp_path / "sent").write_text("no bundle")
+    assert case.run("push", head="claude/fix", bundle=str(tmp_path / "sent"))["reason"] == "bundle_unreadable"
+
+
+def test_the_name_of_a_branch_in_a_bundle_runs_as_a_command(case, push, tmp_path):
+    tip = push.commit("one")
+    _git(push.root, "bundle", "create", "-q", str(tmp_path / "made"), "origin/main..main")
+    named = (tmp_path / "made").read_bytes().replace(b"refs/heads/main", f"--upload-pack=touch {tmp_path}/ran".encode(), 1)
+    (tmp_path / "sent").write_bytes(named)
+    result = case.run("push", head="claude/fix", bundle=str(tmp_path / "sent"))
+    assert not (tmp_path / "ran").exists()
+    assert (result.get("sha"), push.there("claude/fix")) in ((tip, tip), (None, ""))
+
+
+def test_a_rule_of_github_raises_the_functions_alarm(case, push, tmp_path):
+    hook = tmp_path / "acme" / "app.git" / ".git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    push.commit("one")
+    assert push("claude/fix")["reason"] == "push_refused_by_github"
+
+
+# ── review ───────────────────────────────────────────────────────────────────
+
+RERUN = ("POST", "/repos/acme/app/actions/runs/9/rerun", {})
+
+
+def _held(number: int, status: str, conclusion: str | None, path: str = agent_pr.HOLDS) -> dict[str, object]:
+    return {"id": number, "path": path, "status": status, "conclusion": conclusion}
+
+
+@pytest.fixture
+def review(case, tmp_path, capsys):
+    """``review(verdict, ...)`` writes a review of the pull request's commit and returns the last step's record."""
+    (tmp_path / "review.md").write_text("Reads well.\n")
+    case.github.pull["head"] = {**case.github.pull["head"], "ref": "claude/fix"}
+    case.github.pull["user"] = _user("robot[bot]")
+
+    def run(verdict: str = "PASS", *, head: str = case.head, reviewer: str = "openai", writer: str = "anthropic") -> dict[str, object]:
+        agent_pr.main(["review", f"--config={tmp_path}/app.yaml", "--repo=app", "--pull=7", f"--head={head}", f"--verdict={verdict}",
+                       f"--reviewer={reviewer}", *(f"--writer={one}" for one in writer.split()), f"--body-file={tmp_path}/review.md"])
+        return json.loads(capsys.readouterr().out.splitlines()[-1])
+
+    return run
+
+
+@pytest.mark.parametrize(("verdict", "event"), [("PASS", "APPROVE"), ("FAIL", "REQUEST_CHANGES")])
+def test_a_review_counts_for_another_commit(case, review, verdict, event):
+    assert review(verdict)["outcome"] == "ok"
+    assert case.github.writes == [("POST", "/repos/acme/app/pulls/7/reviews", {
+        "commit_id": case.head, "event": event, "body": f"{verdict} at head {case.head}\n\nReads well.\n"})]
+    assert review(head="0" * 40)["reason"] == "head_moved"
+
+
+@pytest.mark.parametrize(("who", "reason"), [
+    ({"reviewer": "anthropic"}, "reviewer_is_of_the_writers_family"),
+    ({"writer": "anthropic openai"}, "reviewer_is_of_the_writers_family"),
+    ({"reviewer": "anthropic", "writer": "deepseek"}, "branch_names_another_writer"),
 ])
-def test_session_is_told_why_nothing_was_merged(monkeypatch, capsys, last, conclusion, reason):
-    """A run cut off between two steps ends its log with an ok step: that is not a merge."""
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as logs:  # as GitHub sends them: a folder, an unrelated log, color codes
-        logs.writestr("run/system.txt", "2026-01-01T00:00:00Z ready\n")
-        logs.writestr("0_run.txt", f'2026-01-01T00:00:00Z {{"component": "agent-pr", "step": "token", "outcome": "ok"}}\n'
-                                   f'2026-01-01T00:00:00Z {{"component": "agent-pr", {last}}}\n'
-                                   "2026-01-01T00:00:01Z \x1b[36;1mcleanup\x1b[0m\n")
-    sent = {}
+def test_a_family_passes_its_own_change(case, review, who, reason):
+    assert review(**who)["reason"] == reason
+    assert case.github.writes == []
 
-    def gh(path, body=None):
+
+def test_a_session_gives_its_change_the_branch_name_of_another_family(case, review):
+    case.github.pull["user"] = _user("owner")
+    assert review()["reason"] == "agent_branch_opened_by_no_app"
+    case.github.pull["head"]["ref"] = "fix/by-hand"
+    assert review()["outcome"] == "ok"
+
+
+@pytest.mark.parametrize(("verdict", "runs", "said", "again"), [
+    ("PASS", [[_held(9, "completed", "failure"), _held(8, "completed", "success")]], "started", True),
+    # It still runs and may have read the reviews before this one came.
+    ("PASS", [[_held(9, "in_progress", None)], [_held(9, "completed", "failure")]], "started", True),
+    ("PASS", [[_held(9, "in_progress", None)], [_held(9, "completed", "success")]], "agrees", False),
+    # The review before this one had passed.
+    ("FAIL", [[_held(9, "completed", "success")]], "started", True),
+    ("FAIL", [[_held(9, "completed", "failure")]], "agrees", False),
+    ("PASS", [[_held(9, "completed", "failure", "ci.yml")]], "no_check", False),
+])
+def test_the_check_shows_another_verdict_than_the_newest_review(case, review, verdict, runs, said, again):
+    case.github.held = runs
+    assert review(verdict)["run"] == said
+    assert (RERUN in case.github.writes) is again
+
+
+@pytest.fixture
+def issue(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "app.yaml"
+    config.write_text(APP)
+    github = GitHub("")
+    github.posted = {"number": 7}
+    monkeypatch.setattr(agent_pr, "api_json", github)
+
+    def mint(**kwargs):
+        assert kwargs["repositories"] == ["app"]
+        assert kwargs["permissions"] == {"issues": "write"}
+        return "secret-token"
+
+    monkeypatch.setattr(github_app, "installation_token", mint)
+    monkeypatch.setenv("GITHUB_ACTOR", "lead")
+
+    def run(command, *options, body=None, repo="app"):
+        args = [command, f"--config={config}", f"--repo={repo}", *options]
         if body is not None:
-            sent.update(body)
-            return '{"workflow_run_id": 5, "html_url": "run-url"}'
-        return {"repos/acme/ops/actions/runs/5": json.dumps({"status": "completed", "conclusion": conclusion}),
-                "repos/acme/ops/actions/runs/5/logs": archive.getvalue()}[path]
+            (tmp_path / "body.md").write_text(body)
+            args.append(f"--body-file={tmp_path}/body.md")
+        code = agent_pr.main(args)
+        result = json.loads(capsys.readouterr().out)
+        assert (code == 0) == (result["outcome"] == "ok")
+        assert (result["command"], result["repo"], result["actor"]) == (command, repo, "lead")
+        return result, github.writes
 
-    monkeypatch.setattr(agent_pr, "_gh", gh)
-    monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
-    assert agent_pr.main(["request", "--workflow=acme/ops/agent-pr.yml", "merge", "--repo=app", "--pull=7", "--head=abc"]) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert (result["reason"], result["run"]) == (reason, "run-url")
-    assert sent["inputs"] == {"action": "merge", "repo": "app", "head": "abc", "pull": "7"}
+    return run
+
+
+ISSUES = "/repos/acme/app/issues"
+
+
+@pytest.mark.parametrize(("command", "options", "body", "write"), [
+    ("issue-create", ["--title=Fix", "--label=bug"], BODY,
+     ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": ["bug"]})),
+    ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"], BODY,
+     ("PATCH", f"{ISSUES}/7", {"body": BODY, "labels": ["keep", "bug"]})),
+    ("issue-edit", ["--number=7", "--label-remove=task"], None, ("PATCH", f"{ISSUES}/7", {"labels": ["keep"]})),
+    ("issue-edit", ["--number=7"], "", ("PATCH", f"{ISSUES}/7", {"body": ""})),
+    ("issue-comment", ["--number=7"], BODY, ("POST", f"{ISSUES}/7/comments", {"body": BODY})),
+    ("issue-blocked-by", ["--number=7", "--by=8"], None, ("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 80})),
+])
+def test_one_issue_change_is_one_write_and_one_record(issue, command, options, body, write):
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["number"]) == ("ok", 7)
+    assert writes == [write]
+
+
+@pytest.mark.parametrize(("command", "options", "body", "reason"), [
+    ("issue-create", ["--title=Fix", "--label=missing"], BODY, "unknown_label"),
+    ("issue-edit", ["--number=7", "--label-add=missing"], BODY, "unknown_label"),
+    ("issue-edit", ["--number=7", "--label-remove=missing"], BODY, "unknown_label"),
+    ("issue-create", ["--title=" + "x" * 257], BODY, "input"),
+    ("issue-comment", ["--number=7"], "x" * 60_001, "input"),
+    ("issue-edit", ["--number=7", "--label-add=bug", *(["--label-remove=task"] * 10)], None, "input"),
+    ("issue-comment", ["--number=9"], BODY, "not_an_issue"),
+    ("issue-blocked-by", ["--number=7", "--by=9"], None, "not_an_issue"),
+])
+def test_issue_refusal_precedes_every_write(issue, command, options, body, reason):
+    result, writes = issue(command, *options, body=body)
+    assert (result["outcome"], result["reason"]) == ("refused", reason)
+    assert not writes
+
+
+def test_an_issue_outside_the_modes_repositories_is_refused(issue):
+    result, writes = issue("issue-comment", "--number=7", body=BODY, repo="other")
+    assert (result["outcome"], result["reason"]) == ("refused", "repo_not_allowed")
+    assert not writes

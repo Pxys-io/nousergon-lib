@@ -1,6 +1,6 @@
 """
 Unit tests for ``nousergon_lib.health`` — the consolidated module-health
-enrichment writer/reader (config#1727, Phase C of config#1724).
+enrichment writer/reader: one copy in place of the per-module versions.
 
 Two contracts are pinned:
 
@@ -108,8 +108,8 @@ def _opt(produced: bool) -> Deliverable:
 _TRUTH_TABLE = [
     # id,                          deliverables,               error,   warnings,      expected
     ("all-good-ok",                [_req(True), _opt(True)],   None,    [],            "ok"),
-    # alpha-engine-config-I9708: an empty population asserted no work, so it
-    # is never "ok" (it used to be, and every "all produced" clause was vacuous).
+    # An empty population asserts no work, so it is never "ok" — otherwise
+    # every "all produced" clause over it is vacuous.
     ("empty-deliverables-degraded", [],                        None,    [],            "degraded"),
     ("warnings-only-degraded",     [_req(True)],               None,    ["w"],         "degraded"),
     ("opt-missing-degraded",       [_req(True), _opt(False)],  None,    [],            "degraded"),
@@ -210,23 +210,10 @@ def test_health_keys_cover_the_five_modules():
         "backtester",
         "executor",
     }
-    # Registry-aligned primary keys (config#1728 — live producers, not stale shorthands)
+    # Registry-aligned primary keys (live producers, not stale shorthands)
     assert HEALTH_KEYS["data"] == "health/daily_data.json"
     assert HEALTH_KEYS["predictor"] == "health/predictor_inference.json"
     assert HEALTH_KEYS["research"] == "health/research.json"
-
-
-def test_registry_health_artifacts_match_health_keys_values():
-    from nousergon_lib.health import REGISTRY_HEALTH_ARTIFACTS
-
-    registry_values = set(REGISTRY_HEALTH_ARTIFACTS.values())
-    health_key_values = {
-        HEALTH_KEYS["data"],
-        HEALTH_KEYS["research"],
-        HEALTH_KEYS["predictor"],
-        HEALTH_KEYS["backtester"],
-    }
-    assert registry_values == health_key_values
 
 
 def test_health_key_falls_back_for_unknown_module():
@@ -367,7 +354,7 @@ def test_check_upstream_health_flags_old_stamp_as_stale():
     assert result["data"]["age_hours"] > 48
 
 
-# ── verify_fresh_s3 (config#3153) ────────────────────────────────────────────
+# ── verify_fresh_s3 ─────────────────────────────────────────────────────────
 
 
 def test_verify_fresh_s3_noop_when_no_artifact_key():
@@ -427,7 +414,7 @@ def test_verify_fresh_s3_leaves_claim_on_transient_error():
     assert result is d  # unchanged: don't guess on incomplete information
 
 
-# ── write_health artifact verification integration (config#3153) ───────────
+# ── write_health artifact verification integration ──────────────────────────
 
 
 def test_write_health_downgrades_false_produced_claim():

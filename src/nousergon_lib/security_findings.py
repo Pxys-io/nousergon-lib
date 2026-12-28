@@ -4,8 +4,8 @@
 
 Each run reads five sources and publishes one measurement per source. A source with an open finding is
 ``attention`` with a ``condition`` of its own, so that the alert sorter routes each source apart; one that
-cannot be read is ``unknown``, never ``ok``. Only current evidence can make a source ``ok``: the GitHub lists
-are read live, and an image scan or a host's patch scan counts as clean only if it ended within ``cadence_minutes``.
+cannot be read is ``unknown``, never ``ok``. An open finding always pages. Only current evidence can make a source
+``ok``: the GitHub lists are read live, and an image scan or a host's patch scan counts as clean only if it ended within ``cadence_minutes``.
 
 ``dependabot``       open Dependabot alerts of the organization, one family per repository and package
 ``code_scanning``    open code scanning alerts, one family per repository and rule
@@ -50,8 +50,9 @@ from pathlib import Path
 from typing import Annotated, Protocol, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.run_check import Measurement, run_check
@@ -65,15 +66,10 @@ NAMED = 40
 QUOTA = {"LimitExceededException", "ScanQuotaExceededException"}
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: str
-    bucket: str
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
+    bucket: Text
     organization: Text
     region: Text
     hosts: Annotated[list[Text], Field(min_length=1)]
@@ -238,7 +234,7 @@ def measure(config: Config, now: datetime, get: Get, ecr: Ecr, ssm: Ssm) -> list
         return Measurement(key=key, state="unknown" if unknown else "attention" if families else "ok",
                            detail=detail, observed_at=now, max_age=max_age, final_at=now,
                            value=float(sum(sum(c.values()) for c in (families or {}).values())),
-                           condition=f"security_{key}")
+                           condition=f"security_{key}", pages=True)
 
     out: list[Measurement] = []
     try:

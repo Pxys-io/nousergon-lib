@@ -2,30 +2,53 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
 import urllib.error
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from typing import Any
 
+import boto3
 import psycopg2
 import pytest
+from moto import mock_aws
 
 from nousergon_lib import issue_ledger
 from nousergon_lib.run_check import Measurement
 
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SETTINGS = issue_ledger.Settings.model_validate({
-    "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans",
-    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"}})
+    "org": "example", "start_labels": ["started", "asked"], "holding_labels": ["started"], "track_repository": "plans", "priorities": "order.md",
+    "claims": ["SELECT repo, number, 'queue', since FROM public.claimed"], "run_records": [r"https://runs\.example/\d+"], "quiet_hours": 24, "left_out": {"old": "archived soon"},
+    "ignored_authors": ["helper"]})
 
 
 def iso(at: datetime) -> str:
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def with_records(*records: tuple[str, str]) -> issue_ledger.Settings:
+    return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "claim_records": [
+        {"owner": owner, "key": key} for owner, key in records]})
+
+
+def with_share(**share: object) -> issue_ledger.Settings:
+    return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "share": {
+        "author": "app/some-bot", "left_out_repos": ["old"], "left_out_titles": ["skip me"], **share}})
+
+
+def write_record(key: str, payload: object) -> None:
+    client = boto3.client("s3", region_name="us-east-1")
+    if "bucket" not in [bucket["Name"] for bucket in client.list_buckets()["Buckets"]]:
+        client.create_bucket(Bucket="bucket")
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    client.put_object(Bucket="bucket", Key=key, Body=body)
 
 
 class World:
@@ -38,12 +61,21 @@ class World:
         self.moved: dict[tuple[str, int], tuple[str, int]] = {}
         self.broken = ""
         self.asked: list[str] = []
+        self.children: dict[int, list[dict[str, Any]]] = {}
+        self.plans: list[list[dict[str, Any]]] = []
+        self.paths: list[list[dict[str, Any]]] = []
+        self.merges: list[Any] = []
+        self.shares: list[list[dict[str, Any]]] = []
+        self.incomplete = False
+        self.incomplete_counts = False
+        self.priorities: str | None = "Not a rank: #1\n"
+        self.archived = {"past"}
 
     def add(self, repo: str, number: int, *, body: str = "", pull: bool = False) -> dict[str, Any]:
         item = {
-            "node_id": f"{'PR' if pull else 'I'}_{repo}{number}", "number": number, "state": "open", "state_reason": None,
+            "node_id": f"{'PR' if pull else 'I'}_{repo}{number}", "number": number, "title": f"{repo} {number}", "milestone": None, "state": "open", "state_reason": None,
             "repository_url": f"https://api.github.com/repos/example/{repo}", "body": body, "user": {"login": "ann"},
-            "html_url": f"https://github.com/example/{repo}/{'pull' if pull else 'issues'}/{number}", "labels": [],
+            "author_association": "MEMBER", "html_url": f"https://github.com/example/{repo}/{'pull' if pull else 'issues'}/{number}", "labels": [],
             "created_at": iso(self.now), "updated_at": iso(self.now), "closed_at": None, "closed_by": None, "assignees": [],
             "sub_issues_summary": {"total": 0, "completed": 0}, "parent_issue_url": None,
             **({"pull_request": {"merged_at": None}} if pull else {})}
@@ -73,21 +105,63 @@ class World:
             item["pull_request"]["merged_at"] = iso(self.now)
         self.event(item, "closed")
 
+    def _search(self, query: str) -> list[dict[str, Any]]:
+        span = re.search(r"merged:(\S+)", query)
+        assert span
+        window = span[1]
+        if window.startswith(">="):
+            def within(when: str) -> bool:
+                return when >= window[2:]
+        else:
+            start, end = window.split("..")
+            def within(when: str) -> bool:
+                return start <= when <= end
+        repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
+        phrases = [phrase.lower() for phrase in re.findall(r'NOT "([^"]*)"', query)]
+        author = re.search(r"\bauthor:(\S+)", query)
+        found = []
+        for item in self.items.values():
+            merged_at = (item.get("pull_request") or {}).get("merged_at") or ""
+            if not merged_at or not within(merged_at):
+                continue
+            if item["repository_url"].rsplit("/", 1)[-1] in repos:
+                continue
+            if any(phrase in item["title"].lower() for phrase in phrases):
+                continue
+            if author and item["user"]["login"] != author[1]:
+                continue
+            found.append(item)
+        return found
+
     def api(self, _method: str, path: str, _token: str) -> tuple[object, str]:
         self.asked.append(path)
         if self.broken and self.broken in path:
             raise urllib.error.HTTPError(path, 502, "secret text", Message(), None)
+        if path == "/repos/example/plans/contents/order.md":
+            if self.priorities is None:
+                raise urllib.error.HTTPError(path, 404, "secret text", Message(), None)
+            return {"content": base64.b64encode(self.priorities.encode()).decode()}, ""
         if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
+        if path.startswith("/search/issues?"):
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            query = params["q"][0]
+            if params.get("per_page") == ["1"]:
+                return {"incomplete_results": self.incomplete or self.incomplete_counts,
+                        "total_count": len(self._search(query)), "items": []}, ""
+            return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
         repo = path.split("/")[3]
-        since = re.search(r"since=(\S+)", path)
+        since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
-                 and ("state=all" in path or item["state"] == "open") and (not since or item["updated_at"] >= since[1])]
+                 and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
+        if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
+            found = self.children.get(int(children[1]), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
         return page, "" if first or len(found) < 2 else f'<{path}&page=2>; rel="next"'
 
     def urlopen(self, request: Any, *, absent_ok: bool) -> io.BytesIO:
         assert absent_ok
+        self.asked.append(request.full_url)
         place = re.search(r"/repos/example/(\w+)/issues/(\d+)$", request.full_url)
         assert place
         key = (place[1], int(place[2]))
@@ -100,10 +174,10 @@ class Ledger:
     def __init__(self, world: World, url: str) -> None:
         self.world, self.url = world, url
 
-    def run(self, hours: float = 1) -> dict[str, Measurement]:
+    def run(self, hours: float = 1, settings: issue_ledger.Settings = SETTINGS) -> dict[str, Measurement]:
         """A pass, ``hours`` after whatever happened last."""
         self.world.now += timedelta(hours=hours)
-        return {one.key: one for one in issue_ledger.measure(SETTINGS, "issue-ledger", "console", True, self.world.now)}
+        return {one.key: one for one in issue_ledger.measure(settings, "issue-ledger", "console", "bucket", True, self.world.now)}
 
     def ask(self, query: str) -> list[tuple[Any, ...]]:
         with closing(psycopg2.connect(self.url)) as conn, conn, conn.cursor() as cursor:
@@ -120,8 +194,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
+    def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
+        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths}[name].append(rows)
+    monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
-        {"full_name": f"example/{name}", "name": name, "archived": name == "past"} for name in ("a", "b", "plans", "old", "past")])
+        {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
     return world
 
 
@@ -155,7 +232,7 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     world.close(unproven)
     world.close(untouched)
     second = ledger.run()
-    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories")
+    assert (second["books"].state, second["books"].detail) == ("ok", "5 items agree with GitHub in 3 repositories, 16 requests")
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("done", None, "https://runs.example/42"),
         "a#3": ("done", None, praxis["html_url"]), "a#4": ("dropped", None, f"{dropped['html_url']}#said"),
@@ -163,6 +240,43 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     assert second["proven_percent"].value == 75
     with pytest.raises(psycopg2.errors.RaiseException):
         ledger.ask("DELETE FROM nousergon.issue_move RETURNING 1")
+
+
+def test_an_archived_repository_keeps_its_unfinished_items_open_on_the_books_forever(world: World, ledger: Ledger) -> None:
+    left, finished = world.add("b", 1), world.add("b", 2)
+    for item in (left, finished):
+        world.label(item, "started")
+    assert ledger.run()["in_progress"].value == 2
+    world.say(finished, "Seen working: https://runs.example/42")
+    world.close(finished)
+    world.archived.add("b")
+    after = ledger.run()
+    assert (after["books"].state, after["in_progress"].value, after["dropped"].value, after["done"].value) == ("ok", 0, 1, 1)
+    assert ledger.items()["b#1"] == ("dropped", None, "https://github.com/example/b")
+    assert ledger.items()["b#2"] == ("done", None, "https://runs.example/42")
+    world.add("a", 3, body="Fixes example/b#1", pull=True)
+    asked = len(world.asked)
+    assert ledger.run()["in_progress"].value == 1  # the new pull request alone, not b#1 again
+    assert not any("/b/issues/1" in path for path in world.asked[asked:])
+    assert ledger.items()["b#1"][0] == "dropped"
+
+
+def test_an_issue_moved_out_of_a_repository_just_before_its_archive_starts_again_and_drops(world: World, ledger: Ledger) -> None:
+    moved = world.add("a", 1)
+    world.label(moved, "started")
+    ledger.run()
+    del world.items["a", 1]
+    world.items["b", 9] = {**moved, "node_id": "I_new", "number": 9, "repository_url": "https://api.github.com/repos/example/b",
+                           "html_url": "https://github.com/example/b/issues/9"}
+    world.events["I_new"], world.moved["a", 1] = world.events["I_a1"], ("b", 9)
+    world.archived.add("a")
+    for _ in range(2):
+        assert ledger.run()["books"].state == "ok"
+        assert ledger.items() == {"b#9": ("in progress", None, None)}
+    assert ledger.ask("SELECT count(DISTINCT item), count(*) FILTER (WHERE to_state = 'dropped') FROM nousergon.issue_move") == [(1, 0)]
+    # Its path keeps the moves made before the transfer, under the key it has now.
+    assert {row["item"] for row in world.paths[-1]} == {"b#9"}
+    assert [row["seq"] for row in world.paths[-1]] == list(range(1, len(world.paths[-1]) + 1))
 
 
 def test_an_issue_whose_only_pull_request_was_abandoned_long_ago_is_lost(world: World, ledger: Ledger) -> None:
@@ -222,6 +336,42 @@ def test_an_item_freezes_when_github_no_longer_shows_its_start(world: World, led
                                   "b#1": ("waiting", "the vendor", f"{other['html_url']}#said")}
     assert ledger.ask("SELECT until::text FROM console.issue_item WHERE waits_for = 'the vendor' ORDER BY repo") == [(None,), ("2027-02-28",)]
     assert ledger.ask("SELECT max(seq) FROM nousergon.issue_move") == [(3,)]
+
+
+def test_waiting_items_that_nobody_touches_use_up_githubs_hourly_limit(world: World, ledger: Ledger) -> None:
+    owned, unowned, unproven = world.add("a", 1), world.add("a", 2), world.add("a", 3)
+    child = world.add("plans", 2)
+    for item in (owned, unowned, unproven, child):
+        world.label(item, "started")
+    world.label(unowned, "started", on=False)
+    ledger.run()
+    world.close(unproven)
+    ledger.run()
+
+    def read() -> set[str]:
+        """The items whose history a pass reads."""
+        world.asked.clear()
+        assert ledger.run()["books"].state == "ok"
+        return {"/".join(path.split("/")[3:6:2]) for path in world.asked if "/timeline" in path}
+
+    assert read() == {"a/1", "plans/2"}
+    # What GitHub's own time of the last change doesn't show: a pull request that names it, a claim, a new parent.
+    pull = world.add("b", 1, body=f"Closes {unowned['html_url']}", pull=True)
+    assert read() == {"a/1", "a/2", "plans/2"}
+    assert ledger.items()["a#2"] == ("in progress", None, pull["html_url"])
+    world.close(pull, merged=True)
+    assert "a/2" in read()
+    assert ledger.items()["a#2"] == ("waiting", "a new owner", None)
+    unowned["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/2"
+    assert "a/2" in read()
+    assert "a/2" not in read()
+    ledger.ask("INSERT INTO public.claimed VALUES ('example/a', 2, now()) RETURNING 1")
+    assert "a/2" in read()
+    ledger.ask("DELETE FROM public.claimed RETURNING 1")
+    # The first pass of a day repairs what the others can't see.
+    world.now = world.now.replace(hour=23, minute=5)
+    assert {"a/1", "a/2", "a/3", "plans/2"} <= read()
+    assert "a/3" not in read()
 
 
 def test_a_moved_or_deleted_issue_vanishes(world: World, ledger: Ledger) -> None:
@@ -298,3 +448,495 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
     assert ledger.items() == {
         "a#1": ("done", None, pull["html_url"]), "a#2": ("waiting", "a new owner", None),
         "a#3": ("waiting", "a new owner", None), "a#6": ("done", None, alone["html_url"])}
+
+
+def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(world: World, ledger: Ledger) -> None:
+    ledger.run()
+    assert world.plans == [[]]
+    track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
+    track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
+    track["user"] = {"login": "helper"}
+    for item in (track, old):
+        world.label(item, "track:console")
+    world.close(old)
+    world.label(held, "started")
+    world.now += timedelta(hours=1)
+    world.say(held, "Waiting for: the vendor until 2027-02-28")
+    held["body"] = "Why.\n\n**Done when:** it runs."
+    skipped, unproven = world.add("a", 2), world.add("a", 3)
+    for item in (skipped, unproven):
+        world.close(item)
+    skipped["state_reason"] = "not_planned"
+    world.children[1] = [held, idle, skipped, unproven]
+    track["sub_issues_summary"] = {"total": 5, "completed": 2}
+    with pytest.raises(ValueError, match="5 sub-issues and 4"):
+        ledger.run()
+    track["sub_issues_summary"]["total"] = 4
+    world.broken = "sub_issues?per_page=100&page=2"
+    with pytest.raises(urllib.error.HTTPError):
+        ledger.run()
+    assert (len(world.plans), ledger.items()) == (1, {})
+    world.broken = ""
+    world.priorities = "# Order\n1. #2 track:old | first\n2. #1 track:console | second\n3. #2 listed again\n"
+    ledger.run(hours=24)
+    # By now the closed track is no longer among the changes since the last run.
+    ledger.run()
+    item = {"table": "item", "track": "plans#1"}
+    assert world.plans[-1] == [
+        {"table": "track", "track": "plans#1", "title": "plans 1", "url": track["html_url"], "state": "open",
+         "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
+         "no_finish_line": 1},
+        {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
+         "waits_for": "the vendor", "blocked_by": [], "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
+        {**item, "item": "a#1", "title": "a 1", "url": idle["html_url"], "order": 2, "state": "not started",
+         "waits_for": None, "blocked_by": [], "owner": None, "until": None, "moved_at": "2026-12-01T13:00:00+00:00"},
+        {**item, "item": "a#2", "title": "a 2", "url": skipped["html_url"], "order": 3, "state": "dropped",
+         "waits_for": None, "blocked_by": [], "owner": None, "until": None, "moved_at": "2026-12-01T14:00:00+00:00"},
+        {**item, "item": "a#3", "title": "a 3", "url": unproven["html_url"], "order": 4, "state": "waiting",
+         "waits_for": "proof: it was closed without the ledger", "blocked_by": [], "owner": None, "until": None,
+         "moved_at": "2026-12-01T14:00:00+00:00"},
+        {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
+         "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
+         "no_finish_line": 0}]
+    # Each plan item's whole path, for the console's one-click view of it.
+    assert [(row["seq"], row["from"], row["to"], row["waits_for"]) for row in world.paths[-1] if row["item"] == "b#1"] == [
+        (1, "pool", "in progress", None), (2, "in progress", "waiting", "the vendor")]
+    ledger.run(hours=24 * 7)
+    assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
+
+
+def test_ranks_the_token_cannot_read_show_as_unknown_not_as_unlisted(world: World, ledger: Ledger) -> None:
+    world.label(world.add("plans", 1), "track:console")
+    world.priorities = None
+    books = ledger.run()["books"]
+    assert books.detail is not None and "the tracks' ranks can't be read" in books.detail
+    assert [row["rank"] for row in world.plans[-1] if row["table"] == "track"] == [None]
+
+
+def test_a_merged_pull_request_is_missing_from_the_last_24_hours(world: World, ledger: Ledger) -> None:
+    pulls = [world.add(repo, 1, pull=True) for repo in ("a", "b")]
+    world.close(pulls[0], merged=True)
+    _ = ledger.run(20)
+    world.close(pulls[1], merged=True)
+    _ = ledger.run(1)
+    _ = ledger.run(5)
+    assert [[row["repo"] for row in rows] for rows in world.merges] == [["example/a"], ["example/b", "example/a"], ["example/b"]]
+    assert world.merges[-1][0]["merged_at"] == pulls[1]["pull_request"]["merged_at"]
+
+
+def test_the_share_of_a_day_counts_what_was_left_out(world: World, ledger: Ledger) -> None:
+    mine, other = (world.add("a", number, pull=True) for number in (1, 2))
+    third = world.add("b", 1, pull=True)
+    mine["user"] = {"login": "app/some-bot"}
+    old = world.add("old", 1, pull=True)
+    old["user"] = {"login": "app/some-bot"}
+    titled = world.add("a", 4, pull=True)
+    titled.update(title="skip me please", user={"login": "app/some-bot"})
+    for pull in (mine, other, third, old, titled):
+        world.close(pull, merged=True)
+    ledger.run(settings=with_share())
+    queries = [urllib.parse.unquote(path.partition("?q=")[2].partition("&")[0])
+               for path in world.asked if path.startswith("/search/issues?") and path.endswith("&per_page=1")]
+    span = "2026-12-01T00:00:00Z..2026-12-01T23:59:59Z"
+    base = f'org:example is:pr merged:{span} -repo:example/old NOT "skip me" in:title'
+    assert base in queries
+    assert f"{base} author:app/some-bot" in queries
+    rows = world.shares[-1]
+    assert len(rows) == 14
+    assert (rows[0], rows[-1]["day"]) == ({"day": "2026-12-01", "merged": 3, "author": 1}, "2026-11-18")
+
+
+def test_a_day_when_the_clocks_change_has_its_own_length(world: World, ledger: Ledger) -> None:
+    world.now = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+    ledger.run(settings=with_share(zone="America/Los_Angeles", left_out_repos=[], left_out_titles=[]))
+    queries = [urllib.parse.unquote(path.partition("?q=")[2].partition("&")[0])
+               for path in world.asked if path.startswith("/search/issues?") and path.endswith("&per_page=1")]
+    assert world.shares[-1][0]["day"] == "2026-11-01"
+    assert any("merged:2026-11-01T07:00:00Z..2026-11-02T07:59:59Z" in query for query in queries)
+
+
+def test_an_incomplete_count_is_no_count(world: World, ledger: Ledger) -> None:
+    world.incomplete_counts = True
+    with pytest.raises(TypeError):
+        ledger.run(settings=with_share())
+    assert world.shares == []
+
+
+def test_a_ledger_without_a_share_asks_nothing_more(world: World, ledger: Ledger) -> None:
+    world.asked.clear()
+    ledger.run()
+    assert not any("author" in urllib.parse.unquote(path) for path in world.asked)
+    assert not any("/search/issues?" in path and path.endswith("&per_page=1") for path in world.asked)
+    assert world.shares == []
+
+
+def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, ledger: Ledger) -> None:
+    ledger.run()
+    world.now += timedelta(hours=1)
+    older, merged = (world.add("a", number, body="Tracker: none", pull=True) for number in (1, 3))
+    unmerged = world.add("a", 2, body="Tracker: none", pull=True)
+    for pull in (older, merged):
+        world.close(pull, merged=True)
+    track = world.add("plans", 9)
+    world.label(track, "track:console")
+    world.add("plans", 10)
+    world.now += timedelta(minutes=10)
+    items = {name: world.add("plans", number) for number, name in enumerate(
+        ("proven", "landed", "open", "mentioned", "asked", "dropped", "unwanted", "other"), 11)}
+    for name, item in items.items():
+        item["parent_issue_url"] = f"https://api.github.com/repos/example/plans/issues/{10 if name == 'other' else 9}"
+    items["asked"]["labels"] = [{"name": "asked"}]
+    world.label(items["dropped"], "started")
+    world.now += timedelta(minutes=10)
+    for item in items.values():
+        world.close(item)
+    for name in ("dropped", "unwanted"):
+        items[name]["state_reason"] = "not_planned"
+    evidence, wrong = merged["html_url"], older["html_url"]
+    world.say(items["proven"], f"It took a while.\n\n- **Proof:** {evidence}, which replaces {wrong}")
+    world.say(items["landed"], f"Landed by Praxis: {evidence} merged into main.")
+    world.say(items["open"], f"**Proof:** {unmerged['html_url']}")
+    world.say(items["mentioned"], f"Proof: none yet, {evidence} covers only half.")
+    world.say(items["dropped"], f"Dropped: replaced.\nProof: {evidence}")
+    world.say(items["other"], f"Proof: {evidence}")
+    ledger.run()
+    found = {
+        "a#1": ("done", None, wrong), "a#2": ("in progress", None, unmerged["html_url"]), "a#3": ("done", None, evidence),
+        "plans#11": ("done", None, evidence), "plans#12": ("done", None, evidence), "plans#13": ("waiting", "proof", None),
+        "plans#14": ("waiting", "proof", None), "plans#15": ("waiting", "proof", None),
+        "plans#16": ("dropped", None, f"{items['dropped']['html_url']}#said")}
+    # Not there: what nobody started and then dropped, and what belongs to no track.
+    assert ledger.items() == found
+    # The close starts an item only when nothing else did, whatever the age of its proof.
+    closed, made = datetime(2026, 12, 1, 14, 20, tzinfo=timezone.utc), datetime(2026, 12, 1, 14, 10, tzinfo=timezone.utc)
+    assert dict(ledger.ask("SELECT number, at FROM nousergon.issue_move WHERE number IN (11, 15) AND seq = 1")) == {
+        11: closed, 15: made}
+    # Later talk, or a track without its label, changes nothing; a proof may come later; a reopened item needs a new one.
+    track["labels"] = []
+    world.say(items["proven"], f"{wrong} broke this for an hour, see https://runs.example/9.")
+    world.say(items["mentioned"], f"Proof: {evidence}")
+    items["landed"].update(state="open", closed_at=None, closed_by=None)
+    world.event(items["landed"], "reopened")
+    assert ledger.run()["books"].state == "ok"
+    assert [ledger.items()[f"plans#{number}"] for number in (11, 12, 14)] == [
+        ("done", None, evidence), ("waiting", "a new owner", None), ("done", None, evidence)]
+    # Its start and its end, and nothing since.
+    assert ledger.ask("SELECT count(*) FROM nousergon.issue_move WHERE number = 11") == [(2,)]
+
+
+@mock_aws
+def test_a_record_claim_holds_an_issue_without_a_label_or_pull_request(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    issue = world.add("a", 1)
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1:example/target", "stage": "drafting", "taken": iso(world.now),
+         "ended": None}]})
+    first = ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert (first["books"].state, first["in_progress"].value) == ("ok", 1)
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+    assert ledger.ask("SELECT started_at FROM console.issue_item WHERE number = 1") == [(world.now - timedelta(hours=1),)]
+    assert issue["labels"] == []
+
+
+@mock_aws
+def test_a_record_claim_taken_and_ended_between_runs_still_enters_the_ledger(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    world.add("a", 1)
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": []})
+    ledger.run(settings=with_records(("shipru", "claims.json")))
+    taken, ended = world.now + timedelta(minutes=20), world.now + timedelta(minutes=40)
+    write_record("claims.json", {"ran_at": iso(ended), "rows": [
+        {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(taken), "ended": iso(ended)}]})
+    second = ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert second["books"].state == "ok"
+    assert ledger.items() == {"a#1": ("waiting", "a new owner", None)}
+    assert ledger.ask("SELECT started_at FROM console.issue_item WHERE number = 1") == [(taken,)]
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [(None,)]
+
+
+@mock_aws
+def test_an_ended_record_claim_never_makes_an_issue_done(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    issue = world.add("a", 1)
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": [
+        {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(world.now),
+         "ended": iso(world.now + timedelta(minutes=10))}]})
+    ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert ledger.items()["a#1"] == ("waiting", "a new owner", None)
+    pull = world.add("a", 2, body="Closes #1", pull=True)
+    world.close(pull, merged=True)
+    world.close(issue)
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": [
+        {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(world.now),
+         "ended": iso(world.now + timedelta(minutes=10))}]})
+    ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert ledger.items() == {"a#1": ("done", None, pull["html_url"])}
+
+
+@mock_aws
+def test_an_unreadable_claim_record_keeps_its_issue_and_still_records_other_work(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    world.add("a", 1)
+    other = world.add("b", 1)
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": [
+        {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(world.now), "ended": None}]})
+    settings = with_records(("shipru", "claims.json"))
+    ledger.run(settings=settings)
+    write_record("claims.json", b"not json")
+    world.label(other, "started")
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "attention"
+    assert second["books"].detail is not None and "shipru" in second["books"].detail
+    assert second["books"].detail is not None and "claims.json" in second["books"].detail
+    assert ledger.items() == {"a#1": ("in progress", None, None), "b#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1 ORDER BY repo") == [("shipru",), ("bob",)]
+
+
+@mock_aws
+def test_a_stale_claim_record_keeps_its_issue_and_still_records_other_work(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    world.add("a", 1)
+    other = world.add("b", 1)
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": [
+        {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(world.now), "ended": None}]})
+    settings = with_records(("shipru", "claims.json"))
+    ledger.run(settings=settings)
+    write_record("claims.json", {"ran_at": iso(world.now - timedelta(hours=2)), "rows": [
+        {"table": "issue", "item": "example/a#1", "stage": "drafting", "taken": iso(world.now), "ended": None}]})
+    world.label(other, "started")
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "attention"
+    assert second["books"].detail is not None and "shipru" in second["books"].detail
+    assert second["books"].detail is not None and "claims.json" in second["books"].detail
+    assert ledger.items() == {"a#1": ("in progress", None, None), "b#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1 ORDER BY repo") == [("shipru",), ("bob",)]
+
+
+@mock_aws
+def test_a_stale_record_does_not_move_its_issue_to_an_older_waiting_comment(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    world.label(issue, "started", on=False)
+    world.now += timedelta(minutes=10)
+    world.say(issue, "Waiting for: the vendor")
+    world.now += timedelta(minutes=10)
+    taken = world.now
+    write_record("claims.json", {"ran_at": iso(taken + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(taken), "ended": None}]})
+    settings = with_records(("shipru", "claims.json"))
+    ledger.run(settings=settings)
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    write_record("claims.json", {"ran_at": iso(world.now - timedelta(hours=2)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(taken), "ended": None}]})
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "attention"
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+
+
+@mock_aws
+def test_an_ended_record_claim_is_not_the_holder_of_a_labeled_issue(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    taken, ended = world.now + timedelta(minutes=10), world.now + timedelta(minutes=20)
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(taken), "ended": iso(ended)}]})
+    first = ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert first["books"].state == "ok"
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("bob",)]
+
+
+@mock_aws
+def test_a_failed_claim_record_is_named_even_when_other_problems_fill_the_books_detail(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    write_record("claims.json", b"not json")
+    monkeypatch.setattr(issue_ledger, "disagreements", lambda *_: [f"disagreement {n}" for n in range(12)])
+    second = ledger.run(settings=with_records(("shipru", "claims.json")))
+    assert second["books"].state == "attention"
+    assert second["books"].detail is not None and "shipru" in second["books"].detail
+    assert second["books"].detail is not None and "claims.json" in second["books"].detail
+
+
+@mock_aws
+def test_an_ended_record_claim_reads_a_finished_issue_or_an_old_row_again(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    done, dropped = world.add("a", 1), world.add("a", 2)
+    world.add("a", 4)
+    pull = world.add("a", 3, body="Closes #1", pull=True)
+    settings = with_records(("shipru", "claims.json"))
+    write_record("claims.json", {"ran_at": iso(world.now), "rows": []})
+    ledger.run(settings=settings)
+    world.now += timedelta(minutes=10)
+    world.label(done, "started")
+    world.close(pull, merged=True)
+    world.close(done)
+    world.label(dropped, "started")
+    world.say(dropped, "Not needed any more.")
+    world.close(dropped, reason="not_planned")
+    ended = world.now + timedelta(minutes=30)
+    write_record("claims.json", {"ran_at": iso(ended), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": iso(ended)},
+        {"table": "issue", "item": "example/a#2", "taken": iso(world.now), "ended": iso(ended)},
+        {"table": "issue", "item": "example/a#4", "taken": iso(world.now - timedelta(hours=1)),
+         "ended": iso(world.now - timedelta(minutes=30))}]})
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "ok"
+    assert {name: row[0] for name, row in ledger.items().items()} == {"a#1": "done", "a#2": "dropped"}
+    # The finished issues are done and dropped, and a new ended row is not a claim; an old ended row is not either.
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": iso(world.now + timedelta(minutes=30))},
+        {"table": "issue", "item": "example/a#2", "taken": iso(world.now), "ended": iso(world.now + timedelta(minutes=30))},
+        {"table": "issue", "item": "example/a#4", "taken": iso(world.now - timedelta(hours=1)),
+         "ended": iso(world.now - timedelta(minutes=30))}]})
+    world.asked.clear()
+    third = ledger.run(settings=settings)
+    assert third["books"].state == "ok"
+    assert {name: row[0] for name, row in ledger.items().items()} == {"a#1": "done", "a#2": "dropped"}
+    assert not [path for path in world.asked if re.search(r"/a/issues/[124](?:/|$)", path)]
+
+
+@mock_aws
+def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    world.add("a", 1)
+    write_record("claims.json", {"ran_at": iso(world.now + timedelta(minutes=30)), "rows": [
+        {"table": "issue", "item": "example/a#1", "taken": iso(world.now), "ended": None}]})
+    settings = with_records(("shipru", "claims.json"))
+    ledger.run(settings=settings)
+    pull = world.add("a", 2, body="Closes #1", pull=True)
+    pull["user"] = {"login": "helper"}
+    write_record("claims.json", b"not json")
+    second = ledger.run(settings=settings)
+    assert second["books"].state == "attention"
+    assert ledger.items() == {"a#1": ("in progress", None, None)}
+    assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+
+
+def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned_stays_expected_and_one_under_a_sub_goal_counts_for_its_track() -> None:
+    week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\r\nstarts: 2026-12-01T13:00:00Z\r\n"}
+    # A start without its zone is not a time to compare with: the plan starts when it was made.
+    old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)),
+           "description": "starts: 2026-12-21T09:00:00+01:99\nstarts:\n2026-12-01T00:00:00Z"}
+    other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
+
+    def issue(repo: str, number: int, milestone: dict[str, Any], *, state: str = "open", reason: str | None = None,
+              parent: str | None = "plans/issues/9") -> dict[str, Any]:
+        return {"node_id": f"I_{repo}{number}", "number": number, "title": f"{repo} {number}", "milestone": milestone,
+                "state": state, "state_reason": reason, "repository_url": f"https://api.github.com/repos/example/{repo}",
+                "body": "", "user": {"login": "ann"}, "author_association": "MEMBER",
+                "html_url": f"https://github.com/example/{repo}/issues/{number}", "labels": [], "created_at": iso(T0),
+                "updated_at": iso(T0), "closed_at": iso(T0) if state == "closed" else None, "closed_by": None,
+                "assignees": [], "sub_issues_summary": {"total": 0, "completed": 0},
+                "parent_issue_url": f"https://api.github.com/repos/example/{parent}" if parent else None}
+
+    put = lambda title, hours: {"event": "milestoned", "created_at": iso(T0 + timedelta(hours=hours)), "milestone": {"title": title}}  # noqa: E731
+    members = {
+        "Week 2026-12-28": [issue("a", 1, week, state="closed", reason="completed"),
+                            issue("b", 2, week, state="closed", reason="not_planned"),
+                            issue("a", 3, week, parent="a/issues/7"),
+                            issue("a", 4, {"title": "Week 2026-12-28x"}),
+                            issue("a", 6, week, parent="plans/issues/8"),
+                            issue("a", 7, week, state="closed", parent="a/issues/70"),
+                            # The search gives a#1 again on a later page: still one row.
+                            issue("a", 1, week, state="closed", reason="completed")],
+        "Week 2026-12-21": [issue("a", 5, old)]}
+    timelines = {"a#1": [put("Week 2026-12-28", 0)], "b#2": [put("Week 2026-12-28", 0)],
+                 # Put on before the start, taken off and put on again after it: added.
+                 "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": [],
+                 "a#6": [put("Week 2026-12-28", 0)], "a#7": [put("Week 2026-12-28", 0)]}
+    # plans#8 is a sub-goal under the track plans#9.
+    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}]},
+                 8: issue("plans", 8, {}, parent="plans/issues/9"),
+                 # A sub-goal in another repository, under the track.
+                 70: issue("a", 70, {}, parent="plans/issues/9")}
+
+    class Stub:
+        def pages(self, path: str) -> Iterator[dict[str, Any]]:
+            if path.startswith("/repos/example/plans/milestones"):
+                yield from (week, old, other)
+            elif found := re.search(r"milestone%3A%22([^%]+(?:%20[^%]+)*)%22", path):
+                yield from members[urllib.parse.unquote(found[1])]
+            elif found := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
+                yield from timelines[f"{found[1]}#{found[2]}"]
+
+        def one(self, key: issue_ledger.Key) -> issue_ledger.Thing | None:
+            found = ancestors.get(key.number)  # a#7 is not shown: the walk ends there
+            return issue_ledger.thing(found) if found else None
+
+    settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        rows = issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+    seen = {row["item"]: (row["milestone"], row["track"], row["state"], row["added"]) for row in rows}
+    assert len(rows) == len(seen)
+    assert seen == {"a#1": ("Week 2026-12-28", "plans#9", "finished", False),
+                    "b#2": ("Week 2026-12-28", "plans#9", "not planned", False),
+                    "a#3": ("Week 2026-12-28", None, "open", True),
+                    "a#6": ("Week 2026-12-28", "plans#9", "open", False),
+                    # Closed with no reason given: not completed, so it stays expected and unfinished.
+                    "a#7": ("Week 2026-12-28", "plans#9", "not planned", False),
+                    "a#5": ("Week 2026-12-21", "plans#9", "open", False)}
+    assert rows[0]["starts"] == "2026-12-01T13:00:00+00:00"
+    assert rows[-1]["starts"] == old["created_at"].replace("Z", "+00:00")
+
+
+def test_a_plan_whose_title_github_search_cannot_quote_fails_the_run_rather_than_showing_it_empty() -> None:
+    class Stub:
+        def pages(self, path: str) -> Iterator[dict[str, Any]]:
+            yield {"title": 'Week "Launch"', "created_at": iso(T0), "description": ""}
+
+    settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
+    with issue_ledger.ThreadPoolExecutor(1) as pool, pytest.raises(ValueError, match="double quote"):
+        issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+
+
+def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:
+    # The first page counts 1,001; a match vanishes before the last page, which counts 1,000.
+    first = {"total_count": 1001, "incomplete_results": False, "items": [{"number": 1}] * 100}
+    rest = {"total_count": 1000, "incomplete_results": False, "items": [{"number": 1}] * 100}
+    pages = iter([(first, '<https://x/2>; rel="next"')] + [(rest, f'<https://x/{n}>; rel="next"') for n in range(3, 11)]
+                 + [(rest, "")])
+    github = issue_ledger.GitHub("t", read=lambda path: next(pages))
+    with pytest.raises(ValueError, match="1000 of its 1001"):
+        list(github.pages("/search/issues?q=x"))
+
+
+@pytest.mark.parametrize("description", [
+    "starts: 2026-12-21T09:00:00", "starts: 2026-12-21T09:00:00+01:99", "starts:\n2026-12-01T00:00:00Z",
+    "starts: 2026-02-30T09:00:00Z", "starts: soon",
+    # A digit that is not ASCII, past the six fraction digits fromisoformat reads.
+    "starts: 2026-12-28T17:00:00.123456\uff17Z"])
+def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
+    assert issue_ledger._starts(description) is None  # noqa: SLF001
+
+
+def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
+    assert issue_ledger._starts("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)  # noqa: SLF001
+
+
+def test_a_plan_start_is_read_in_any_line_ending() -> None:
+    assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
+        2026, 12, 28, 17, tzinfo=timezone.utc)

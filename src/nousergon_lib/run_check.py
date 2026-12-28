@@ -30,17 +30,21 @@ from nousergon_lib.fleet_check_result import (
     STATUS_ATTENTION,
     STATUS_ERROR,
     STATUS_OK,
-    build,  # pyright: ignore[reportUnknownVariableType]  # its findings are bare dicts
-    emit,  # pyright: ignore[reportUnknownVariableType]  # takes a bare dict
+    build,
+    emit,
     failure_location,
 )
 
 #: Clock difference allowed before an ``observed_at`` in the future is refused.
 CLOCK_SKEW = timedelta(minutes=5)
 
-#: Exit status of a published ``attention``: the check worked and found something. It is not 0, so the
-#: unit still fails and its failure hook still runs; the journal keeps it apart from a broken check.
+#: Exit status of a published ``attention`` of which nothing ``pages``: the check worked and found something, and
+#: whoever reads the records tells people. A unit lists it in ``SuccessExitStatus=``, so that it fails only when
+#: the check broke or a finding ``pages``.
 ATTENTION_EXIT = 3
+
+#: Exit status of a published ``attention`` with a finding that ``pages``. Never list it in ``SuccessExitStatus=``.
+PAGING_EXIT = 4
 
 #: Longest summary :func:`run_check` publishes. Problems come first, and findings are never cut.
 SUMMARY_LIMIT = 1000
@@ -93,6 +97,9 @@ class Measurement(BaseModel):
     #: For an ``attention``: the short name of what was found, such as ``security_dependabot``. It is published on
     #: the finding, so that whatever routes alerts can route this one apart from the check's other findings.
     condition: str | None = Field(default=None, min_length=1)
+    #: For an ``attention``: a person must act on it now, or no reader of the records can tell anyone. The run then
+    #: exits with :data:`PAGING_EXIT`, so its unit fails and the alarm on failed units goes out.
+    pages: bool = False
 
     @field_validator("value")
     @classmethod
@@ -257,8 +264,9 @@ class _Boto3(Protocol):
     def client(self, name: str) -> object: ...
 
 
-def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool) -> None:
-    """Replace ``ops/checks/<check id>/rows.json``, the table behind a check's verdict, for readers that look up one row.
+def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: str, now: datetime, publish: bool,
+               name: str = "rows") -> None:
+    """Replace ``ops/checks/<check id>/<name>.json``, a table behind a check's verdict, for readers that look up one row.
 
     The document is ``{"generated_utc": "...", "rows": [...]}``. A failed write raises: the caller's run must fail, so
     that nobody takes the old rows for new ones. Without ``publish`` the document is printed.
@@ -268,9 +276,9 @@ def store_rows(check_id: str, rows: Sequence[Mapping[str, object]], *, bucket: s
         print(body, flush=True)
         return
     s3 = cast("_S3", cast("_Boto3", importlib.import_module("boto3")).client("s3"))
-    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/rows.json", rehearsal.rehearsal_token())
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{check_id}/{name}.json", rehearsal.rehearsal_token())
     _ = s3.put_object(Bucket=bucket, Key=key, Body=body.encode(), ContentType="application/json")
-    print(json.dumps({"component": check_id, "step": "rows", "rows": len(rows)}), flush=True)
+    print(json.dumps({"component": check_id, "step": name, "rows": len(rows)}), flush=True)
 
 
 def _exit_status(exc: BaseException) -> int:
@@ -292,12 +300,11 @@ def run_check(
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
     The exit status is 0 only for an ``ok`` that was published, and :data:`ATTENTION_EXIT` only for an
-    ``attention`` that was. ``error``, a failed publish and a dry run exit 1. Anything but 0 fails the
-    unit that runs the check, and its failure hook tells someone. The record is a display for the
-    console, not the alarm: this function does not page.
+    ``attention`` that was, or :data:`PAGING_EXIT` if one of its findings ``pages``. ``error``, a failed
+    publish and a dry run exit 1. This function does not page: the alarm on a failed unit does.
 
-    A unit may list :data:`ATTENTION_EXIT` in ``SuccessExitStatus=``, so that it fails only when the check
-    broke. Then a reader of the records, such as the alert sorter, has to send what the check found.
+    A unit lists :data:`ATTENTION_EXIT` in ``SuccessExitStatus=`` only where a reader of the records, such as
+    the alert sorter, tells people what the check found. Without that line every finding fails the unit.
 
     ``expected`` comes from the caller's declared configuration and is fixed before measuring. The
     record is stale after ``valid_until``: the start plus ``cadence_minutes`` plus ``grace_minutes``.
@@ -341,12 +348,15 @@ def run_check(
                 status, summary, findings = derive(measured, expected, started, ended)
                 row = day_row(measured, expected, started, ended)
                 code = {STATUS_OK: 0, STATUS_ATTENTION: ATTENTION_EXIT}.get(status, 1)
+                standing = _judge(measured, expected, started, ended)[4]
+                if code == ATTENTION_EXIT and any(item.pages and item.state == "attention" for item in standing):
+                    code = PAGING_EXIT
             except BaseException as exc:  # noqa: BLE001 - a check that breaks must say so
                 code = _exit_status(exc)
                 status, summary = STATUS_ERROR, f"The check failed before it could measure: {failure_location(exc)}"
                 findings = [{"key": "check-failed", "detail": summary}]
             count = len(findings)
-            envelope: dict[str, object] = build(  # pyright: ignore[reportUnknownVariableType]  # returns a bare dict
+            envelope: dict[str, object] = build(
                 check_id=check_id, label=label, status=status, summary=summary, cadence_minutes=cadence_minutes,
                 grace_minutes=grace_minutes, findings=findings, now=started,
             )
@@ -362,7 +372,7 @@ def run_check(
             else:
                 outcome = "dry-run"
                 print(json.dumps(envelope, indent=2), flush=True)
-            if outcome != "published" and code in (0, ATTENTION_EXIT):
+            if outcome != "published" and code in (0, ATTENTION_EXIT, PAGING_EXIT):
                 code = 1
         except BaseException as exc:  # noqa: BLE001 - its text must not reach the journal
             code, outcome = _exit_status(exc), f"failed: {failure_location(exc)}"

@@ -81,8 +81,3 @@ def embed_texts(
         all_embeddings.extend(result.embeddings)
 
     return all_embeddings
-
-
-def embed_query(query: str, model: str = "voyage-3-lite") -> list[float]:
-    """Embed a single query for retrieval."""
-    return embed_texts([query], input_type="query", model=model)[0]

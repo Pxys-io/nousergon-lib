@@ -154,7 +154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - reported as unknown
             state, detail = "unknown", f"the probe could not be sent or looked for: {failure_location(exc)}"
         print(json.dumps({"component": check_id, "step": "probe", "identity": identity, "state": state, "detail": detail}), flush=True)
-        return [Measurement(key=identity, state=state, detail=detail, observed_at=_now(), max_age=MAX_AGE, final_at=started)]
+        return [Measurement(key=identity, state=state, detail=detail, observed_at=_now(), max_age=MAX_AGE, final_at=started,
+                            pages=True)]  # alerts from here are lost, so no reader of the records can tell anyone
 
     return run_check(check_id, measure, label="Alert delivery", expected=(identity,), bucket=cast(str, args.bucket),
                      cadence_minutes=cast(int, args.cadence_minutes), grace_minutes=cast(int, args.grace_minutes), publish=publish)

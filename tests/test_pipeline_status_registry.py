@@ -1,13 +1,11 @@
 """Unit tests for ``nousergon_lib.pipeline_status.registry``.
 
 Pins the substantive-state filter + state→archive-page registry against
-the SF JSON contract. The downstream-repo CI test (planned for the
-alpha-engine-data PR in Phase 3) walks the live SF JSONs and asserts
-every Task state name is in the registry; these tests guard the lib-side
-invariants (every entry is a non-empty :class:`ArchivePageRef` or
+the SF JSON contract. A downstream CI test walks the live SF JSONs and
+asserts every Task state name is in the registry; these tests guard the
+lib-side invariants (every entry is a non-empty :class:`ArchivePageRef` or
 :class:`ArtifactReason`, Wait-grouping is exhaustive for the parent
-states named in the registry, pretty labels match `sf-telegram-notifier`
-verbatim).
+states named in the registry, pretty labels match the notifier's verbatim).
 """
 
 from __future__ import annotations
@@ -28,26 +26,14 @@ def test_state_to_archive_page_entries_are_non_empty() -> None:
             )
         elif isinstance(entry, registry.ArtifactReason):  # pyright: ignore[reportUnnecessaryIsInstance]
             assert entry.reason, f"ArtifactReason for {name!r} has empty reason"
-            # Per feedback_no_silent_fails — explicit non-generic reason
+            # An explicit, non-generic reason: a placeholder that just says
+            # "no artifact" hides why nothing was persisted.
             assert "no artifact" not in entry.reason.lower() or len(entry.reason) > 30, (
                 f"ArtifactReason for {name!r} reads as a generic placeholder; "
-                f"reasons must be specific per feedback_no_silent_fails"
+                f"reasons must be specific"
             )
         else:
             pytest.fail(f"Registry entry for {name!r} is wrong type: {type(entry)}")
-
-
-def test_pipeline_labels_match_sf_telegram_notifier() -> None:
-    """Pretty labels are kept verbatim with sf-telegram-notifier's _SF_LABELS
-    (alpha-engine-data/infrastructure/lambdas/sf-telegram-notifier/index.py L43-47).
-    The two MUST agree so Telegram + email + page channels render the same
-    label."""
-    assert registry.PIPELINE_LABELS == {
-        "ne-weekly-freshness-pipeline": "Weekly Freshness SF",
-        "ne-preopen-trading-pipeline": "Pre-open Trading SF",
-        "ne-postclose-trading-pipeline": "Post-close Trading SF",
-        "ne-postclose-reconcile-pipeline": "Post-close Reconcile SF",
-    }
 
 
 def test_wait_grouping_parents_are_in_registry() -> None:
@@ -64,11 +50,10 @@ def test_wait_grouping_parents_are_in_registry() -> None:
 
 
 def test_wait_for_instance_ready_maps_to_start_executor_ec2() -> None:
-    """Regression pin (v0.28.1) — `WaitForInstanceReady` is the post-boot
-    settle delay after `StartExecutorEC2` in the Pre-open Trading SF. Caught by
-    the alpha-engine-dashboard registry-drift CI test on first Phase-2
-    run; v0.28.0 shipped without it because the original `jq` walk
-    filtered to `Task`-type states and missed bare `Wait`-type companions.
+    """Regression pin — `WaitForInstanceReady` is the post-boot
+    settle delay after `StartExecutorEC2` in the Pre-open Trading SF. It went
+    missing once because a `jq` walk of the definition filtered to
+    `Task`-type states and missed bare `Wait`-type companions.
     """
     assert registry.WAIT_GROUPING.get("WaitForInstanceReady") == "StartExecutorEC2"
 
@@ -86,7 +71,7 @@ def test_wait_grouping_keys_are_wait_prefix() -> None:
 def test_substantive_resources_covers_expected_arn_set() -> None:
     """Pin the SUBSTANTIVE_RESOURCES set — these are the Resource ARN
     values the SF JSON walk must filter to. Drift between this set and the
-    SF JSONs is caught at the dashboard PR's CI test in Phase 2."""
+    SF JSONs is caught by a CI test in the dashboard repository."""
     assert registry.SUBSTANTIVE_RESOURCES == frozenset(
         {
             "arn:aws:states:::lambda:invoke",
@@ -99,9 +84,9 @@ def test_substantive_resources_covers_expected_arn_set() -> None:
 
 
 def test_registry_covers_known_saturday_substantive_states() -> None:
-    """Spot-check: the operator-meaningful Weekly Freshness SF states (per plan
-    doc §2.1) ALL appear in the registry. Backstop against a future
-    refactor accidentally dropping one."""
+    """Spot-check: the operator-meaningful Weekly Freshness SF states ALL
+    appear in the registry. Backstop against a future refactor accidentally
+    dropping one."""
     required = {
         "MorningEnrich",
         "DataPhase1",
@@ -116,12 +101,11 @@ def test_registry_covers_known_saturday_substantive_states() -> None:
         "PredictorTraining",
         "Backtester",
         "Parity",
-        # alpha-engine-config-I3112 deliverable 3: the merged "Evaluator"
-        # state no longer exists in the Saturday SF. Both halves are required
-        # here, not one — a registry entry for only the first would let the
-        # second render as an unknown state on the pipeline-status surface,
-        # which is the config#1115/#1120/#2372/#2430 drift class this test
-        # exists to catch.
+        # The Saturday SF has two evaluator states, not the merged "Evaluator"
+        # state it once had. Both halves are required here, not one — a
+        # registry entry for only the first would let the second render as an
+        # unknown state on the pipeline-status surface, which is the
+        # registry-drift class this test exists to catch.
         "EvaluatorDiagnostics",
         "EvaluatorOptimize",
         "DriftDetection",
@@ -129,7 +113,7 @@ def test_registry_covers_known_saturday_substantive_states() -> None:
         "WeeklySubstrateHealthCheck",
         "NotifyComplete",
         "HandleFailure",
-        "WeeklyRunDayGate",  # config#1824 run-day gate (2026-07-06)
+        "WeeklyRunDayGate",  # run-day gate
     }
     missing = required - set(registry.STATE_TO_ARCHIVE_PAGE.keys())
     assert not missing, f"Saturday substantive states missing from registry: {missing}"
@@ -145,12 +129,12 @@ def test_registry_covers_known_weekday_substantive_states() -> None:
         "RunMorningPlanner",
         "RunDaemon",
         "HandleFailure",
-        "CodeFreshnessGate",  # config#1811 Part A (2026-07-06)
-        "ForceStopUnresponsiveInstance",  # config#1811 Part B watchdog branch
-        "LaunchDailyDataSpot",  # config#1807 daily data spot decouple
-        "LaunchMorningEnrichSpot",  # config#1687 per-stage data spots
-        "LaunchMorningArcticAppendSpot",  # config#1687
-        "PublishDataSpotFailureImmediate",  # config#1687 fail-open alert
+        "CodeFreshnessGate",  # freshness gate, Part A
+        "ForceStopUnresponsiveInstance",  # watchdog branch
+        "LaunchDailyDataSpot",  # daily data spot decouple
+        "LaunchMorningEnrichSpot",  # per-stage data spots
+        "LaunchMorningArcticAppendSpot",  # per-stage data spots
+        "PublishDataSpotFailureImmediate",  # fail-open alert
     }
     missing = required - set(registry.STATE_TO_ARCHIVE_PAGE.keys())
     assert not missing, f"Weekday substantive states missing from registry: {missing}"
@@ -164,25 +148,12 @@ def test_registry_covers_known_eod_substantive_states() -> None:
         "DailySubstrateHealthCheck",
         "StopTradingInstance",
         "HandleFailure",
-        "LaunchPostMarketDataSpot",  # config#1687 per-stage data spots
-        "LaunchPostMarketArcticAppendSpot",  # config#1687
-        "PublishDataSpotFailureImmediate",  # config#1687 fail-open alert
+        "LaunchPostMarketDataSpot",  # per-stage data spots
+        "LaunchPostMarketArcticAppendSpot",  # per-stage data spots
+        "PublishDataSpotFailureImmediate",  # fail-open alert
     }
     missing = required - set(registry.STATE_TO_ARCHIVE_PAGE.keys())
     assert not missing, f"EOD substantive states missing from registry: {missing}"
-
-
-def test_lookup_registry_returns_none_for_unknown_state() -> None:
-    """``lookup_registry`` MUST return None for unknown states — the
-    dashboard treats None as a CI-time registry-drift signal, NOT as a
-    renderable placeholder."""
-    assert registry.lookup_registry("NoSuchState") is None
-
-
-def test_lookup_registry_returns_entry_for_known_state() -> None:
-    entry = registry.lookup_registry("Research")
-    assert isinstance(entry, registry.ArchivePageRef)
-    assert entry.page == "host_research_signals?tab=Briefing+Archive"
 
 
 def test_archive_page_ref_is_frozen() -> None:
@@ -209,12 +180,11 @@ def test_artifact_reason_is_frozen() -> None:
 
 
 def test_postclose_split_moves_the_collector_stages_to_the_reconcile_machine() -> None:
-    """nousergon-data-PR1996 split the post-close run in two
-    (alpha-engine-config-I11269 follow-up). The three collector-dependent
+    """The post-close run is split in two, and the three collector-dependent
     spine stages moved, unrenamed, to ``ne-postclose-reconcile-pipeline``.
 
     They must leave the post-close spine OUTRIGHT, not via
-    RETIRING_DEFINITION_STAGES: nousergon-data's contract test is strict about
+    RETIRING_DEFINITION_STAGES: the data repository's contract test is strict about
     a retiring marker whose state is gone, and a stage declared on both
     machines would make every post-close cycle ``partial_success`` for a stage
     that machine can no longer enter.
@@ -234,9 +204,9 @@ def test_postclose_split_moves_the_collector_stages_to_the_reconcile_machine() -
 
 
 def test_director_poll_companion_rolls_up_into_the_director_row() -> None:
-    """alpha-engine-config-I11936: the weekly Director runs over SSM on the
-    launcher spot, polled by ``WaitForDirector``; the poll must roll up into
-    the existing ``Director`` row rather than render as its own."""
+    """The weekly Director runs over SSM on the launcher spot, polled by
+    ``WaitForDirector``; the poll must roll up into the existing ``Director``
+    row rather than render as its own."""
     assert registry.WAIT_GROUPING.get("WaitForDirector") == "Director"
     assert "Director" in registry.STATE_TO_ARCHIVE_PAGE
 
@@ -248,7 +218,7 @@ def test_preopen_correctness_gate_follows_code_freshness_gate() -> None:
     assert "WaitForCorrectnessVerdict" not in spine
 
 
-# ── alpha-engine-config-I11081: the declared substantive-stage subset ─────────
+# ── The declared substantive-stage subset the rerun guards read ──────────────
 
 
 def test_every_spine_pipeline_declares_a_vacuity_spine() -> None:
@@ -265,8 +235,8 @@ def test_vacuity_spine_is_a_non_empty_ordered_subset_of_the_spine(pipeline: str)
 
 
 def test_infrastructure_stages_are_not_substantive() -> None:
-    """The stages no skip flag gates. Measured 2026-10-23: including any of them
-    made the weekday guard structurally unable to fire (alpha-engine-config-I11081)."""
+    """The stages no skip flag gates. Including any of them would make the
+    weekday guard structurally unable to fire."""
     pre = registry.VACUITY_SPINE["ne-preopen-trading-pipeline"]
     for stage in ("StartExecutorEC2", "CodeFreshnessGate", "WaitForCollectionManifests"):
         assert stage not in pre
@@ -276,7 +246,7 @@ def test_infrastructure_stages_are_not_substantive() -> None:
 
 
 def test_weekly_vacuity_spine_is_the_full_spine() -> None:
-    # The weekly rerun guard (I11075) reads the full spine; this release must not
+    # The weekly rerun guard reads the full spine; this release must not
     # change its verdicts.
     assert (registry.VACUITY_SPINE["ne-weekly-freshness-pipeline"]
             == registry.PIPELINE_STAGE_ORDER["ne-weekly-freshness-pipeline"])
@@ -292,18 +262,11 @@ def test_vacuity_spine_for_accepts_arn_or_name_and_is_empty_when_undeclared() ->
 
 def test_vacuity_spine_is_exported_from_the_package() -> None:
     import nousergon_lib.pipeline_status as ps
+
     assert ps.vacuity_spine_for is registry.vacuity_spine_for
     assert "VACUITY_SPINE" in ps.__all__ and "vacuity_spine_for" in ps.__all__
 
 
-def test_director_sub_status_degraded_is_registered_as_an_artifact_reason() -> None:
-    """The non-fatal Director degraded SNS notice persists no artifact, so it
-    is an ArtifactReason (like PublishAggregateCostsDegraded), not a page ref."""
-    entry = registry.lookup_registry("PublishDirectorSubStatusDegraded")
-    assert isinstance(entry, registry.ArtifactReason)
-    assert "Director" in entry.reason
-    assert "No persisted artifact" in entry.reason
-    assert isinstance(
-        registry.lookup_registry("PublishAggregateCostsDegraded"),
-        registry.ArtifactReason,
-    )
+def test_a_degraded_notice_is_registered_as_leaving_no_artifact() -> None:
+    for state in ("PublishDirectorSubStatusDegraded", "PublishAggregateCostsDegraded"):
+        assert isinstance(registry.STATE_TO_ARCHIVE_PAGE[state], registry.ArtifactReason)

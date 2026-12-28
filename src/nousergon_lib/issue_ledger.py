@@ -4,18 +4,26 @@ Each run reads GitHub, works out where every started issue stands, and adds a ro
 reports to it, so a worker that stops can't lose an issue.
 
 **What enters.** An issue with a start label, an assignee, a pull request that names it with a closing keyword or on a
-``Tracker:`` line, or a claim in a work queue (``claims``). An open pull request that names no open issue enters by
-itself. The authors in ``ignored_authors`` are left out. The first run takes every open issue whose history holds such
-a start; an issue that closed before that run stays out.
+``Tracker:`` line, or a claim in a work queue (``claims``) or in a tool's record in the bucket (``claim_records``). A
+record starts an issue at ``taken`` without a label or person. Claims that ended since the last run count too, unless
+the ledger already marked the issue done or dropped. An open pull request that names no open issue enters by itself.
+A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>``) that nothing started
+enters with its close, so that its proof is looked for too; one closed as not planned stays out. The authors in
+``ignored_authors`` are left out. The first run takes every open issue whose history holds such a start; an issue that
+closed before that run stays out.
 
-**Where an item stands** is worked out from its whole GitHub history on every run, so a missed event repairs itself:
+**Where an item stands** is worked out from its whole GitHub history, so a missed event repairs itself. A run reads the
+history of each item that is in progress or that something touched since the last run. The first run of each UTC day
+reads every item, also the waiting ones that nothing touched:
 
 ==================  ============================================================================================
 open                ``in progress`` while someone holds it and its issue or pull request changed within ``quiet_hours``;
                     otherwise ``waiting`` for a new owner. A comment line ``Waiting for: <what> until <YYYY-MM-DD>``
                     (the date may be left out) makes it wait for that, until a newer start.
 closed, with proof  ``done``: a merged pull request names it with a closing keyword; or a closing comment links a
-                    merged pull request that names it, or a run record (``run_records``)
+                    merged pull request that names it, or a run record (``run_records``); or a comment line
+                    ``Proof: <link>`` (or ``Landed by <name>: <link>``) gives any merged pull request, as a public one
+                    can't name a private issue
 closed as not       ``dropped``: the reason is what whoever closed it wrote just before, as GitHub's "Close with
 planned             comment" does; or a comment line ``Dropped: <why>``, then or later
 closed, neither     ``waiting`` for proof
@@ -34,37 +42,62 @@ its moves and that row in one transaction, or nothing, so the next run reads the
 that the opening balance is incomplete. The console reads the views ``issue_item``, ``issue_day`` and ``issue_pass`` in
 its own schema by name and column.
 
+**The plan.** ``rows.json``, next to the check's verdict, has one row for each track that is open or closed within
+``PLAN_KEEPS``, with its counts, and one for each of its sub-issues, in the track's order, with the ledger's state of it. A sub-issue
+that is not on the ledger is ``not started``; if it was closed it is ``dropped`` when GitHub says "not planned", and
+else ``waiting`` for proof. Each sub-issue lists what blocks it (``blocked_by``), from GitHub's issue dependencies,
+with whether each blocker is still open. Every author's track counts, also one in ``ignored_authors``. A track's
+``rank`` is its place
+in the ``priorities`` file; it is null for a track the file leaves out, and for every track when the file can't be read,
+which also puts the books out of balance so that an unknown order never reads as no order.
+``paths.json`` has every move of each item that is on the plan or that moved within ``PATH_DAYS``, in order, so a
+reader can show an item's whole path from its rows: the states it went through, when, for whom, and what it waited for.
+
+**What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
+the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
+
+**Each day's share.** With ``share`` in the settings, ``share.json``, next to it, has one row for each of the last 14
+days in the configured time zone, newest first, with the day, how many pull requests of the organization were merged
+that day, and how many of those the configured author merged. Repositories and title phrases in the settings are left
+out of both counts.
+
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
-one ended, or an item disagrees with GitHub. The other measurements carry the day's figures. A run that can't read
-everything fails and writes nothing.
+one ended, an item disagrees with GitHub, or a claim record cannot be read or is more than an hour old. A failed
+record does not change the state of an issue that only it holds. The other measurements carry the day's figures. A run
+that can't read everything fails and writes nothing.
 
 It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata) and, with ``--publish``,
-``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts. It calls no
-model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
+``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts and the tables. It calls
+no model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import urllib.error
+import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
+from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, add_arguments, run_check
+from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
 if TYPE_CHECKING:
@@ -84,13 +117,16 @@ OVERLAP = timedelta(minutes=10)
 BEFORE_CLOSE = timedelta(hours=1)
 #: The comment with which someone closes an item comes at most this long before the close.
 WITH_CLOSE = timedelta(minutes=5)
+TRACK_LABEL = "track:"
+#: A closed track stays on the plan this long.
+PLAN_KEEPS = timedelta(days=7)
 #: GitHub allows 900 reads a minute; four at a time stay below it.
 READERS = 4
 #: Items named in the verdict; the log has all of them.
 NAMED = 10
 MEMBERS = frozenset({"OWNER", "MEMBER"})
 
-DDL = """CREATE SCHEMA IF NOT EXISTS nousergon;
+DDL = create_schema("nousergon") + """;
 CREATE TABLE IF NOT EXISTS nousergon.issue_move (
   -- GitHub's permanent id of the issue or pull request.
   item       text        NOT NULL,
@@ -147,11 +183,61 @@ INSERT = """INSERT INTO nousergon.issue_move
   (item, seq, repo, number, kind, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
    run_id)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+#: Every move of each item that moved within a span, or that is on the plan: the path that the console shows for it.
+#: Each item's whole path is chosen by its permanent id and keyed by where it is now, so a move made before the issue
+#: was transferred stays in the path under the key the plan's rows use.
+PATHS = """WITH place AS (SELECT DISTINCT ON (item) item, repo, number FROM nousergon.issue_move ORDER BY item, seq DESC)
+SELECT p.repo, p.number, m.seq, m.from_state, m.to_state, m.waits_for, m.owner, m.evidence, m.pulls, m.at
+FROM nousergon.issue_move m JOIN place p USING (item)
+WHERE m.item IN (SELECT item FROM nousergon.issue_move WHERE at >= %s)
+   OR (p.repo, p.number) IN (SELECT * FROM unnest(%s::text[], %s::integer[]))
+ORDER BY p.repo, p.number, m.seq"""
+#: How far back a moved item keeps its path in ``paths.json``.
+PATH_DAYS = 30
 #: Items whose rows do not form one chain from the pool.
 BROKEN = """SELECT DISTINCT item FROM (
   SELECT item, seq, from_state, lag(seq, 1, 0) OVER w AS before, lag(to_state, 1, 'pool') OVER w AS ended
   FROM nousergon.issue_move WINDOW w AS (PARTITION BY item ORDER BY seq)) m
 WHERE seq <> before + 1 OR from_state <> ended"""
+
+
+class ClaimRecord(BaseModel):
+    """One record in the bucket of issues that a program has taken."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", populate_by_name=True)
+
+    #: The name to show as the holder.
+    owner: str = Field(min_length=1, validation_alias=AliasChoices("owner", "name"))
+    #: Its key in the check's bucket.
+    key: str = Field(min_length=1)
+
+
+class Share(BaseModel):
+    """The author whose share of each day's merged pull requests is written."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: A GitHub login as its search takes it, such as ``app/some-bot``.
+    author: str = Field(min_length=1)
+    #: Repository names without the organization, left out of both counts.
+    left_out_repos: tuple[str, ...] = ()
+    #: Phrases left out of both counts when they appear in a title.
+    left_out_titles: tuple[str, ...] = ()
+    zone: str = "UTC"
+
+    @field_validator("left_out_repos", "left_out_titles", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: object) -> object:
+        return () if value is None else value
+
+    @field_validator("zone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        try:
+            _ = ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("zone: unknown zone") from None
+        return value
 
 
 class Settings(BaseModel):
@@ -169,9 +255,31 @@ class Settings(BaseModel):
     #: Patterns of a link to a run record.
     run_records: tuple[re.Pattern[str], ...] = ()
     track_repository: str
+    #: The file in the track repository that ranks the tracks, one ``<rank>. #<track> ...`` line each. A track it
+    #: leaves out has no rank.
+    priorities: str | None = None
     quiet_hours: int = Field(gt=0)
+    #: The title that names a week's plan: every milestone whose title starts with it, in any repository, is one. An
+    #: issue on it is expected; one put on it after the plan starts is added. A milestone's description gives the start
+    #: as a line ``starts: <ISO time>``; without one, the plan starts when the milestone was made.
+    cycle_prefix: str | None = None
+    #: A track with more open items than this has to choose. It is shown, and stops nothing.
+    track_items: int = Field(default=15, gt=0)
     #: Queries for the claims in work queues of the same database. Each gives repo (owner/name), number, owner, since.
     claims: tuple[str, ...] = ()
+    #: Records in the check's bucket of issues that a program has taken, each with the owner to show and its key.
+    claim_records: tuple[ClaimRecord, ...] = ()
+    #: The author whose share of each day's merged pull requests is written, and what is left out of it.
+    share: Share | None = None
+
+    @field_validator("claim_records", mode="before")
+    @classmethod
+    def _claim_records(cls, value: object) -> object:
+        if value is None:
+            return ()
+        if isinstance(value, Mapping):
+            return [{"owner": owner, "key": key} for owner, key in cast("Json", value).items()]
+        return value
 
 
 class Key(NamedTuple):
@@ -190,10 +298,10 @@ def _json(value: object) -> Json:
 
 
 def _time(value: object) -> datetime | None:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
+    return datetime.fromisoformat(value.upper().replace("Z", "+00:00")) if isinstance(value, str) else None
 
 
-def _date(text: str | None) -> date | None:
+def as_date(text: str | None) -> date | None:
     try:
         return date.fromisoformat(text or "")
     except ValueError:  # none given, or one that a person mistyped
@@ -209,9 +317,12 @@ _REFERENCE = (r"(?:https://github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:issues|pull)/
 _ANY = re.compile(_REFERENCE)
 _CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+" + _REFERENCE, re.IGNORECASE)
 _TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_FINISH = re.compile(r"^[^\w\n]*(?:Done when|Finish line|Acceptance)\b", re.IGNORECASE | re.MULTILINE)
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
-_WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
+WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]+(?P<until>\d{4}-\d\d-\d\d)\.?)?[ \t\r]*$",
                     re.IGNORECASE | re.MULTILINE)
+#: The proof that whoever closed the item gives in words. A public pull request can't name a private issue.
+_PROOF = re.compile(r"^[^\w\n]*(?:Proof|Landed by \w+)[^\w\n]*:[^\w\n]*" + _PULL.pattern, re.IGNORECASE | re.MULTILINE)
 _DROPPED = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
@@ -233,10 +344,17 @@ class Thing:
     id: str
     key: Key
     url: str
+    title: str
+    milestone: str | None
+    #: The day that its milestone is due, as YYYY-MM-DD.
+    due: str | None
     is_pull: bool
     is_open: bool
     not_planned: bool
     author: str
+    #: Whether a member of the organization or an app wrote it, and whether an app or a bot did.
+    ours: bool
+    automatic: bool
     created: datetime
     updated: datetime
     closed: datetime | None
@@ -245,12 +363,16 @@ class Thing:
     labels: frozenset[str]
     assignees: tuple[str, ...]
     parent: Key | None
-    #: Whether it has sub-issues, and whether one is open.
-    sub_issues: bool
+    #: How many sub-issues it has, and whether one is open.
+    sub_issues: int
     open_sub_issues: bool
     #: For a pull request: the issues it names with a closing keyword, and those plus the ones on its Tracker line.
     closes: frozenset[Key]
     names: frozenset[Key]
+    #: Whether its text says when it is done.
+    finish_line: bool
+    #: How many issues GitHub's dependencies say block it, open or closed.
+    blocked_by: int = 0
 
     @property
     def kind(self) -> str:
@@ -270,18 +392,27 @@ def thing(payload: Json) -> Thing:
     tracked = _keys(_ANY.finditer(tracker if pull else ""), repo)
     children = _json(payload.get("sub_issues_summary"))
     total, completed = cast("int", children.get("total", 0)), cast("int", children.get("completed", 0))
+    milestone = _json(payload.get("milestone"))
+    bot = _json(payload.get("user")).get("type") == "Bot"
     parent = re.search(r"/repos/([^/]+/[^/]+)/issues/(\d+)$", cast("str | None", payload.get("parent_issue_url")) or "")
     created = cast("datetime", _time(payload["created_at"]))
     return Thing(
         id=cast("str", payload["node_id"]), key=Key(repo, cast("int", payload["number"])),
-        url=cast("str", payload["html_url"]), is_pull=bool(pull), is_open=payload["state"] == "open",
+        url=cast("str", payload["html_url"]), title=cast("str", payload["title"]),
+        milestone=cast("str | None", milestone.get("title")),
+        due=(cast("str | None", milestone.get("due_on")) or "")[:10] or None,
+        is_pull=bool(pull), is_open=payload["state"] == "open",
         not_planned=payload.get("state_reason") in ("not_planned", "duplicate"), author=_login(payload.get("user")) or "",
+        ours=bot or payload.get("author_association") in MEMBERS,
+        automatic=bot or bool(payload.get("performed_via_github_app")),
         created=created, updated=_time(payload["updated_at"]) or created, closed=_time(payload.get("closed_at")),
         closed_by=_login(payload.get("closed_by")), merged=bool(_json(pull).get("merged_at")),
         labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload.get("labels", []))),
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
-        sub_issues=total > 0, open_sub_issues=total > completed, closes=closes, names=closes | tracked)
+        sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked,
+        finish_line=bool(_FINISH.search(body)),
+        blocked_by=cast("int", _json(payload.get("issue_dependencies_summary")).get("total_blocked_by", 0)))
 
 
 @dataclass(frozen=True)
@@ -355,6 +486,8 @@ class Claim:
     key: Key
     owner: str
     since: datetime
+    #: When the program let it go, or ``None`` while it still holds it.
+    ended: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -370,22 +503,38 @@ class Stand:
     evidence: str | None = None
 
 
-def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, settings: Settings,
-           started: datetime | None) -> list[Event]:
+def _claims(claim: Claim | Sequence[Claim] | None) -> list[Claim]:
+    if claim is None:
+        return []
+    return [claim] if isinstance(claim, Claim) else list(claim)
+
+
+def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Sequence[Claim] | None,
+           settings: Settings, started: datetime | None) -> list[Event]:
     """Every start in the item's history, oldest first, with the one that put it on the ledger: a claim leaves no trace."""
     found = [*past.starts, *(Event(f"{pull.id}:opened", pull.created, pull.author, pull.url) for pull in pulls)]
     if item.is_pull:
         found.append(Event(f"{item.id}:opened", item.created, item.author, item.url))
     if started:
         found.append(Event("ledger", started, None))
-    if claim:
-        found.append(Event(f"claim:{claim.owner}@{claim.since.isoformat()}", claim.since, claim.owner))
+    found += [Event(f"claim:{one.owner}@{one.since.isoformat()}", one.since, one.owner) for one in _claims(claim)]
     if not found and (item.assignees or item.labels & set(settings.start_labels)):
         found.append(Event(f"{item.id}:created", item.created, next(iter(item.assignees), item.author)))
     return sorted(found, key=lambda event: (event.at, event.id))
 
 
-def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settings) -> Stand:
+def is_track(item: Thing, settings: Settings) -> bool:
+    return (item.repo_name == settings.track_repository and not item.is_pull
+            and any(label.startswith(TRACK_LABEL) for label in item.labels))
+
+
+def _proofs(past: History) -> list[Key]:
+    """The pull requests that a ``Proof:`` line since the item was last reopened gives, oldest first."""
+    return [Key(m[1].lower(), int(m[2])) for comment in past.comments[past.before_reopened:]
+            for m in _PROOF.finditer(comment.body)]
+
+
+def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | None, settings: Settings) -> Stand:
     at = cast("datetime", item.closed)
     event_id = past.others[-1].id if past.others else f"{item.id}:closed"
     if item.repo_name == settings.track_repository and item.open_sub_issues:
@@ -398,6 +547,8 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
         news = past.reopened is None or (pull.closed is not None and pull.closed > past.reopened)
         if pull.merged and ((news and item.key in pull.closes) or pull.key in linked):
             return Stand(DONE, at, event_id, owner=pull.author, evidence=pull.url)
+    if proof and not item.not_planned:
+        return Stand(DONE, at, event_id, owner=proof.author, evidence=proof.url)
     for comment in words:
         for pattern in settings.run_records:
             if record := pattern.search(comment.body):
@@ -411,26 +562,44 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], settings: Settin
     return Stand(WAITING, at, event_id, PROOF, item.closed_by)
 
 
-def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | None, begun: Sequence[Event],
-          settings: Settings, now: datetime) -> Stand:
-    """Where an item is now. ``pulls`` are the pull requests that name it, ``begun`` its starts: at least one."""
+def _holding(item: Thing, pulls: Sequence[Thing], claims: Sequence[Claim],
+             settings: Settings) -> tuple[bool, str | None, Claim | None]:
+    """Whether something holds an issue, by whom, and its active claim: the one place that decides it."""
+    active_claim = max((one for one in claims if one.ended is None),
+                       key=lambda one: (one.since, one.owner), default=None)
+    live = [pull for pull in pulls if pull.is_open and pull.author not in settings.ignored_authors
+            and pull.key.repo.startswith(f"{settings.org.lower()}/")]
+    holder = (active_claim.owner if active_claim else None) or next(iter(item.assignees), None) or (
+        live[-1].author if live else None)
+    return holder is not None or bool(item.labels & set(settings.holding_labels)), holder, active_claim
+
+
+def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Sequence[Claim] | None,
+          begun: Sequence[Event], proof: Thing | None, settings: Settings, now: datetime) -> Stand:
+    """Where an item is now. ``pulls`` are the pull requests that name it, ``proof`` the merged one that a
+    ``Proof:`` line gives, ``begun`` its starts: at least one."""
     if not item.is_open:
-        return _closed(item, past, pulls, settings)
+        return _closed(item, past, pulls, proof, settings)
+    claims = _claims(claim)
+    held, holder, active_claim = _holding(item, pulls, claims, settings)
+    held = held or item.is_pull
     live = [pull for pull in pulls if pull.is_open]
-    holder = (claim.owner if claim else None) or next(iter(item.assignees), None) or (live[-1].author if live else None)
-    held = item.is_pull or holder is not None or bool(item.labels & set(settings.holding_labels))
-    holder = holder or (next((start.who for start in reversed(begun) if start.who), None) if held else None)
+    ended_ids = {f"claim:{one.owner}@{one.since.isoformat()}" for one in claims if one.ended is not None}
+    holder = holder or (next((start.who for start in reversed(begun)
+                              if start.who and start.id not in ended_ids), None) if held else None)
     for comment in reversed(past.comments):
-        if waits := _WAITS.search(comment.body):
+        if waits := WAITS.search(comment.body):
             if comment.at > begun[-1].at:
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
-                             _date(waits["until"]), comment.url)
+                             as_date(waits["until"]), comment.url)
             break
     if not held:
-        ends = [*begun, *past.others, *(Event(f"{pull.id}:closed", pull.closed, None) for pull in pulls if pull.closed)]
+        ends = [*begun, *past.others, *(Event(f"{pull.id}:closed", pull.closed, None) for pull in pulls if pull.closed),
+                *(Event(f"claim:{one.owner}@{one.since.isoformat()}:ended", one.ended, one.owner)
+                  for one in claims if one.ended)]
         last = max(ends, key=lambda event: event.at)
         return Stand(WAITING, last.at, last.id, NEW_OWNER)
-    active = max(item.updated, *(pull.updated for pull in live), claim.since if claim else item.updated)
+    active = max(item.updated, *(pull.updated for pull in live), active_claim.since if active_claim else item.updated)
     quiet_at = active + timedelta(hours=settings.quiet_hours)
     if now >= quiet_at:
         return Stand(WAITING, quiet_at, f"quiet@{active.isoformat()}", NEW_OWNER)
@@ -494,14 +663,38 @@ class GitHub:
         self.reads: int = 0
 
     def pages(self, path: str) -> Iterator[Json]:
+        total: object = None
+        given = 0
         while path:
             page, link = self._read(path)
             self.reads += 1
+            if isinstance(page, dict):  # a search, and all of it
+                found = cast("Json", page)
+                # The largest count any page gave: matches that vanish mid-read must not hide a cut.
+                count = found.get("total_count")
+                total = max(total, count) if isinstance(total, int) and isinstance(count, int) else count or total
+                page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
-            yield from cast("list[Json]", page)
+            items = cast("list[Json]", page)
+            given += len(items)
+            yield from items
             following = re.search(r'<([^>]+)>; rel="next"', link)
             path = following[1] if following else ""
+        # A search gives at most 1,000 results, and says so only by its count.
+        if isinstance(total, int) and given < total:
+            raise ValueError(f"GitHub's search gave {given} of its {total} results")
+
+    def count(self, query: str) -> int:
+        """How many items a search finds, in one request that asks for no items."""
+        self.reads += 1
+        found, _ = self._read(f"/search/issues?q={urllib.parse.quote(query)}&per_page=1")
+        page = _json(found)
+        total = page.get("total_count")
+        if (page.get("incomplete_results") is not False or not isinstance(total, int)
+                or isinstance(total, bool) or total < 0):
+            raise TypeError("GitHub answered a count request with something else")
+        return total
 
     def one(self, key: Key) -> Thing | None:
         """The issue or pull request, where it is now, or ``None`` when GitHub does not show it."""
@@ -514,6 +707,33 @@ class GitHub:
             if exc.code in (404, 410):
                 return None
             raise
+
+    def text(self, path: str) -> str | None:
+        """A file's text, or ``None`` when the token may not read it or it is not there."""
+        self.reads += 1
+        try:
+            found, _ = self._read(path)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 404):
+                return None
+            raise
+        return base64.b64decode(cast("str", _json(found)["content"])).decode()
+
+
+_RANK = re.compile(r"^(\d+)\.\s+#(\d+)\b", re.MULTILINE)
+
+
+def read_ranks(github: GitHub, settings: Settings) -> dict[int, int] | None:
+    """Each listed track's rank by its issue number, ``{}`` with no file named, ``None`` when the file can't be read."""
+    if not settings.priorities:
+        return {}
+    text = github.text(f"/repos/{settings.org}/{settings.track_repository}/contents/{urllib.parse.quote(settings.priorities)}")
+    if text is None:
+        return None
+    ranks: dict[int, int] = {}
+    for found in _RANK.finditer(text):
+        _ = ranks.setdefault(int(found[2]), int(found[1]))  # a track listed twice keeps its higher place
+    return ranks
 
 
 @dataclass
@@ -566,10 +786,21 @@ def _track(item: Thing, settings: Settings) -> str | None:
 
 def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], since: datetime | None,
              opened: datetime, claims: Iterable[Claim], settings: Settings, now: datetime,
-             pool: ThreadPoolExecutor) -> tuple[Reading, list[Move]]:
-    """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read."""
+             pool: ThreadPoolExecutor, frozen: Iterable[Key] = (),
+             archived: Iterable[str] = ()) -> tuple[Reading, list[Move]]:
+    """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read.
+
+    ``archived`` names the repositories (owner/name) that GitHub has made read-only. Nobody can finish an item that is
+    still there, so one that has not ended is dropped, with the repository as its evidence; one moved out before the
+    archive is followed to its new place as usual. Nothing in an archived repository starts.
+    """
     reading = read_lists(github, repos, since, settings, pool)
-    claimed = {claim.key: claim for claim in claims}
+    shut = {repo.lower() for repo in archived}
+    by_key: dict[Key, list[Claim]] = {}
+    for claim in claims:
+        by_key.setdefault(claim.key, []).append(claim)
+    claimed = set(by_key)
+    frozen_keys = set(frozen)
     covered = {repo.lower() for repo in repos}
 
     def fetch(keys: Iterable[Key]) -> dict[Key, Thing | None]:
@@ -580,8 +811,25 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                 reading.add(one)
         return found
 
+    # GitHub counts every request against one hourly limit, which this shares with others.
+    daily = since is None or (since + OVERLAP).date() != now.date()
+
+    def untouched(row: Row, one: Thing | None) -> bool:
+        """Whether a waiting item can only stand where it stood: it, its pull requests and its claim are as they were."""
+        if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or any(
+                pull.updated >= since for pull in reading.naming.get(row.key, {}).values()):
+            return False
+        closed = row.waits_for in NOT_OPEN
+        if one is None:  # in no list, as expected of one that was closed or gone before the last run
+            return closed
+        return (one.updated < since and one.is_open is not closed
+                and (one.id, one.key, _track(one, settings)) == (row.item, row.key, row.track))
+
+    settled = {row.item for row in rows.values()
+               if untouched(row, reading.ids.get(row.item) or reading.things.get(row.key))}
     # Items on the ledger, found by id, by place, or by asking GitHub, which follows a move to another repository.
-    homeless = {row.item: row.key for row in rows.values() if row.state not in ENDED and row.item not in reading.ids}
+    homeless = {row.item: row.key for row in rows.values()
+                if row.state not in ENDED and row.item not in reading.ids and row.item not in settled}
     asked = fetch(homeless.values())
     items: dict[str, Thing | None] = {}
     for row in rows.values():
@@ -625,6 +873,11 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             row = rows[item_id]
             gone = Stand(WAITING, now, f"missing@{now.isoformat()}", MISSING)
             return moves(row, item_id, row.key, row.kind, row.track, row.pulls, Event("", row.at, None), gone)
+        # Judged where it is now, so a transfer out of the repository before its archive is followed.
+        archived_now = item.key.repo in shut
+        if archived_now and (row is None or row.state in ENDED):
+            return []
+        item_claims = by_key.get(item.key, [])
         past = history(github.pages(f"/repos/{item.key.repo}/issues/{item.key.number}/timeline?per_page=100"), settings)
         naming = {pull.key: pull for pull in past.pulls if item.key in pull.names}
         naming.update({pull.key: pull for pull in reading.naming.get(item.key, {}).values()})
@@ -636,28 +889,260 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
         for key in others - set(naming):
             if ours(key) and (found := reading.things.get(key) or github.one(key)) and item.key in found.names:
                 naming[key] = found
+        # Kept apart from the pull requests that name the item: a proof doesn't start it.
+        proof = next((found for key in (_proofs(past) if item.closed and not item.is_pull else ()) if ours(key)
+                      and (found := reading.things.get(key) or github.one(key)) and found.merged), None)
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
-        claim = claimed.get(item.key)
-        begun = starts(item, past, named, claim, settings, row.started if row else None)
+        if (item.key in frozen_keys and row is not None and row.state not in ENDED and item.is_open
+                and not _holding(item, named, item_claims, settings)[0]):
+            return []
+        begun = starts(item, past, named, item_claims, settings, row.started if row else None)
+        if not begun and item.closed and not item.not_planned and item.parent and _track(item, settings):
+            track = reading.things.get(item.parent) or github.one(item.parent)
+            if track and is_track(track, settings):
+                begun = [Event(f"{item.id}:closed", item.closed, item.closed_by)]
         if not begun:
             return []
         if item.is_pull and item.is_open and not alone(item):
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, claim, begun, settings, now)
+            to = stand(item, past, named, item_claims, begun, proof, settings, now)
+        if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
+            to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
+                       evidence=f"https://github.com/{item.key.repo}")
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
-    return reading, [move for made in pool.map(look, items) for move in made]
+    return reading, [move for made in pool.map(look, [item for item in items if item not in settled]) for move in made]
 
 
-def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings) -> list[str]:
-    """The items on which the ledger and GitHub's lists differ, each with how."""
+def read_tracks(github: GitHub, settings: Settings, now: datetime,
+                pool: ThreadPoolExecutor) -> list[tuple[Thing, list[Thing]]]:
+    """The tracks of the plan, each with its sub-issues in their order.
+
+    It reads the track repository itself: the run's lists leave out authors and repositories that the plan must show.
+    """
+    since = now - PLAN_KEEPS
+    path = f"/repos/{settings.org}/{settings.track_repository}/issues?sort=updated&direction=desc&per_page=100&state="
+    found = {one.key: one for query in ("open", f"closed&since={since.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+             for one in map(thing, github.pages(path + query))
+             if is_track(one, settings) and (one.closed is None or one.closed >= since)}
+    tracks = [found[key] for key in sorted(found)]
+
+    def children(track: Thing) -> list[Thing]:
+        items = [thing(one) for one in github.pages(
+            f"/repos/{track.key.repo}/issues/{track.key.number}/sub_issues?per_page=100")]
+        if len(items) < track.sub_issues:  # GitHub leaves out what the token may not see
+            raise ValueError(f"{track.key} has {track.sub_issues} sub-issues and {len(items)} can be read")
+        return items
+
+    return list(zip(tracks, pool.map(children, tracks), strict=True))
+
+
+#: An RFC 3339 time: seconds, and a zone that is Z or a real offset; T and Z may be lower case (RFC 3339 § 5.6).
+_RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.IGNORECASE | re.ASCII)
+
+
+def _starts(description: str) -> datetime | None:
+    """The start that a plan's description gives on its own ``starts: <RFC 3339 time>`` line, or ``None``.
+
+    Read line by line, as people write it in any line ending; a value that is not exactly an RFC 3339 time gives none.
+    """
+    for line in description.splitlines():
+        name, colon, value = line.partition(":")
+        if colon and name.strip().lower() == "starts":
+            value = value.strip()
+            if not _RFC3339.fullmatch(value):
+                return None
+            try:
+                return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+            except ValueError:  # a date that does not exist, such as 30 February
+                return None
+    return None
+
+
+#: How many plans are kept: this week's and the one before, so a finished week's score stays to be read.
+CYCLES_KEPT = 2
+#: How deep GitHub nests sub-issues.
+GITHUB_NESTING = 8
+
+
+def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[dict[str, object]]:
+    """Every issue on the newest weeks' plans, one row each: where it stands and whether it was added.
+
+    A plan is a milestone of the track repository whose title starts with ``cycle_prefix``; the same title in another
+    repository holds that repository's issues of the plan. An issue is added when the newest time it was put on the
+    milestone (its timeline's ``milestoned`` event) is after the plan starts. Finished means closed as completed; one
+    closed any other way stays expected and unfinished as not planned. The track is the issue's nearest ancestor that is
+    a track, so work grouped under a sub-goal still counts toward the track above it.
+    """
+    if not settings.cycle_prefix:
+        return []
+    plans = sorted((one for one in github.pages(
+        f"/repos/{settings.org}/{settings.track_repository}/milestones?state=all&per_page=100")
+        if cast("str", one.get("title") or "").startswith(settings.cycle_prefix)),
+        key=lambda one: cast("str", one.get("created_at") or ""), reverse=True)[:CYCLES_KEPT]
+    starts: dict[str, datetime | None] = {}
+    for one in plans:
+        starts[cast("str", one["title"])] = (_starts(cast("str | None", one.get("description")) or "")
+                                             or _time(one.get("created_at")))
+
+    def members(title: str) -> list[Json]:
+        if '"' in title:  # GitHub's search can't quote it, so its issues can't be found: fail rather than miss them
+            raise ValueError(f"the plan {title!r} has a double quote in its title, which GitHub's search can't hold")
+        query = urllib.parse.quote(f'org:{settings.org} is:issue milestone:"{title}"')
+        return [one for one in github.pages(f"/search/issues?q={query}&per_page=100")
+                if _json(one.get("milestone")).get("title") == title]
+
+    # A search can repeat an issue across its pages while results change: each issue is one row.
+    found = list({thing(payload).key: payload for title in starts for payload in members(title)}.values())
+    seen: dict[Key, Thing | None] = {}
+
+    def track_of(one: Thing) -> Key | None:
+        # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk. The walk follows parents
+        # through any repository, but a track is what is_track says, the ledger's one definition: an issue of the track
+        # repository with a track label, so a labelled issue elsewhere is a sub-goal, not a track.
+        for _ in range(GITHUB_NESTING):
+            key = one.parent
+            if key is None:
+                return None
+            if key not in seen:
+                seen[key] = github.one(key)
+            if (up := seen[key]) is None:
+                return None
+            if is_track(up, settings):
+                return key
+            one = up
+        return None
+
+    def row(payload: Json) -> dict[str, object]:
+        one = thing(payload)
+        title = cast("str", _json(payload.get("milestone"))["title"])
+        start = starts[title]
+        put = [at for event in github.pages(f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100")
+               if event.get("event") == "milestoned" and _json(event.get("milestone")).get("title") == title
+               and (at := _time(event.get("created_at")))]
+        on = max(put, default=None)
+        parent = track_of(one)
+        return {"table": "cycle", "milestone": title, "starts": start.isoformat() if start else None,
+                "due": one.due, "item": str(one.key), "title": one.title, "url": one.url,
+                "track": str(parent) if parent else None,
+                # Finished only when GitHub says completed; any other close leaves it expected and unfinished.
+                "state": "open" if one.is_open else "finished" if payload.get("state_reason") == "completed"
+                else "not planned",
+                "closed_at": one.closed.astimezone(timezone.utc).isoformat() if one.closed else None,
+                "milestoned_at": on.astimezone(timezone.utc).isoformat() if on else None,
+                # Put on before the start, or when the timeline can't say: expected, so the score is never flattered.
+                "added": bool(on and start and on > start)}
+
+    return sorted(pool.map(row, found), key=lambda one: (str(one["starts"]), str(one["item"])), reverse=True)
+
+
+def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
+    """Every pull request merged in the 24 hours before ``now``, newest first."""
+    since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    query = urllib.parse.quote(f"org:{settings.org} is:pr merged:>={since}")
+    rows: dict[str, dict[str, object]] = {}
+    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100"):
+        one = thing(item)
+        rows[one.url] = {"repo": one.key.repo, "number": one.key.number, "title": one.title, "url": one.url,
+                         "author": one.author, "merged_at": _json(item["pull_request"])["merged_at"]}
+    return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
+
+
+def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
+    """The merged count and the configured author's count for each of the last 14 days, newest first."""
+    spec = settings.share
+    if spec is None:
+        return []
+    zone = ZoneInfo(spec.zone)
+    today = now.astimezone(zone).date()
+    left_out = "".join(f" -repo:{settings.org}/{name}" for name in spec.left_out_repos)
+    # GitHub reads a minus before a phrase as a word to find, and one ``in:title`` counts for the whole query.
+    left_out += "".join(f' NOT "{phrase}"' for phrase in spec.left_out_titles)
+    left_out += " in:title" if spec.left_out_titles else ""
+    rows: list[dict[str, object]] = []
+    for back in range(14):
+        day = today - timedelta(days=back)
+        start = datetime.combine(day, time.min, tzinfo=zone).astimezone(timezone.utc)
+        end = (datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone).astimezone(timezone.utc)
+               - timedelta(seconds=1))
+        span = f"{start.strftime('%Y-%m-%dT%H:%M:%SZ')}..{end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        query = f"org:{settings.org} is:pr merged:{span}{left_out}"
+        rows.append({"day": day.isoformat(), "merged": github.count(query),
+                     "author": github.count(f"{query} author:{spec.author}")})
+    return rows
+
+
+def _counts(items: Sequence[Thing], rows: Mapping[str, Row], now: datetime) -> dict[str, int]:
+    """A track's open items, those opened and closed in the last seven days, those past the date they wait for, and
+    the open ones whose text says no finish line."""
+    week = now - timedelta(days=7)
+    alive = [item for item in items if item.is_open]
+    places = {row.key: row for row in rows.values()}
+    return {"open": len(alive), "opened_7d": sum(item.created >= week for item in items),
+            "closed_7d": sum(item.closed is not None and item.closed >= week for item in items),
+            "overdue": sum(bool((row := rows.get(item.id) or places.get(item.key)) and row.until and row.until < now.date()) for item in alive),
+            "no_finish_line": sum(not item.finish_line for item in alive)}
+
+
+def blockers(github: GitHub, tracks: Iterable[tuple[Thing, Sequence[Thing]]],
+             pool: ThreadPoolExecutor) -> dict[Key, list[dict[str, object]]]:
+    """What blocks each track item, as GitHub's issue dependencies say, with each blocker's live state."""
+    blocked = [item for _, items in tracks for item in items if item.blocked_by]
+
+    def read(item: Thing) -> list[dict[str, object]]:
+        found = [thing(one) for one in github.pages(
+            f"/repos/{item.key.repo}/issues/{item.key.number}/dependencies/blocked_by?per_page=100")]
+        if len(found) < item.blocked_by:  # GitHub leaves out what the token may not see
+            raise ValueError(f"{item.key} is blocked by {item.blocked_by} issues and {len(found)} can be read")
+        return [{"item": str(one.key), "title": one.title, "url": one.url, "open": one.is_open} for one in found]
+
+    return dict(zip((item.key for item in blocked), pool.map(read, blocked), strict=True))
+
+
+def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
+         now: datetime, ranks: Mapping[int, int] | None = None,
+         blocked: Mapping[Key, list[dict[str, object]]] | None = None) -> list[dict[str, object]]:
+    """The rows of the console's plan page, which reads them by name. ``rank`` is null when unlisted or unknown."""
+    places = {row.key: row for row in rows.values()}
+    made: list[dict[str, object]] = []
+    for track, items in tracks:
+        made.append({"table": "track", "track": str(track.key), "title": track.title, "url": track.url,
+                     "state": "open" if track.is_open else "closed", "due": track.due, "milestone": track.milestone,
+                     "rank": (ranks or {}).get(track.key.number),
+                     "most": settings.track_items, **_counts(items, rows, now)})
+        for order, item in enumerate(items, 1):
+            row = rows.get(item.id) or places.get(item.key)
+            # Closed and never on the ledger: nothing proves the work, and it must not be offered as the next item.
+            state, waits_for = ((row.state, row.waits_for) if row else ("not started", None) if item.is_open
+                                else (DROPPED, None) if item.not_planned else (WAITING, "proof: it was closed without the ledger"))
+            made.append({
+                "table": "item", "track": str(track.key), "item": str(item.key), "title": item.title, "url": item.url,
+                "order": order, "state": state, "waits_for": waits_for, "blocked_by": (blocked or {}).get(item.key, []),
+                "owner": row.owner if row else None, "until": row.until.isoformat() if row and row.until else None,
+                "moved_at": (row.at if row else item.closed or item.created).astimezone(timezone.utc).isoformat()})
+    return made
+
+
+def paths(moves: Iterable[tuple[object, ...]]) -> list[dict[str, object]]:
+    """Each move of ``PATHS`` as a row of ``paths.json``, keyed by where its item is now, as the plan's rows key it."""
+    return [{"table": "move", "item": str(Key(cast("str", repo), cast("int", number))), "seq": seq, "from": was,
+             "to": to, "waits_for": waits, "owner": owner, "evidence": evidence, "pulls": list(cast("list[str]", pulls)),
+             "at": cast("datetime", at).astimezone(timezone.utc).isoformat()}
+            for repo, number, seq, was, to, waits, owner, evidence, pulls, at in moves]
+
+
+def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings, archived: Iterable[str] = ()) -> list[str]:
+    """The items on which the ledger and GitHub's lists differ, each with how. One in an ``archived`` repository can't."""
     wrong: list[str] = []
     places = {row.key: row for row in rows.values()}
+    shut = {repo.lower() for repo in archived}
     for key, one in reading.things.items():
+        if key.repo in shut:
+            continue
         row = rows.get(one.id) or places.get(key)
         if row is None:
             held = bool(one.assignees or one.labels & set(settings.start_labels) or any(
@@ -698,7 +1183,7 @@ def prepare(cursor: Cursor, console_schema: str) -> None:
     cursor.execute("SET LOCAL statement_timeout = '60s'")
     cursor.execute(DDL)
     schema = sql.Identifier(console_schema)
-    cursor.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+    cursor.execute(create_schema(console_schema))
     cursor.execute(sql.SQL(VIEWS).format(schema=schema))
 
 
@@ -711,6 +1196,81 @@ def read_claims(cursor: Cursor, settings: Settings) -> list[Claim]:
     return found
 
 
+class _RecordBody(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _RecordS3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _RecordBody]: ...  # noqa: N803 - boto3's names
+
+
+def _record_key(item: object) -> Key | None:
+    if not isinstance(item, str):
+        return None
+    issue = item.partition(":")[0]
+    repo, marker, number = issue.rpartition("#")
+    if not marker or "/" not in repo or not number.isdigit():
+        return None
+    return Key(repo.lower(), int(number))
+
+
+def _record_claims(payload: Json, record: ClaimRecord, now: datetime) -> tuple[list[Claim], bool]:
+    """The claims in one record, and whether its ``ran_at`` is stale."""
+    ran_at = _time(payload.get("ran_at"))
+    if ran_at is None or ran_at.tzinfo is None:
+        raise ValueError("record has no readable ran_at")
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        raise ValueError("record has no rows list")
+    found: list[Claim] = []
+    for value in cast("list[object]", rows):
+        row = _json(value)
+        if row.get("table") != "issue":
+            continue
+        key = _record_key(row.get("item"))
+        taken = _time(row.get("taken"))
+        if key is None or taken is None or taken.tzinfo is None:
+            raise ValueError("issue row has no readable item or taken")
+        ended_value = row.get("ended")
+        ended = _time(ended_value) if ended_value is not None else None
+        if ended_value is not None and (ended is None or ended.tzinfo is None):
+            raise ValueError("issue row has an unreadable ended")
+        found.append(Claim(key, record.owner, taken, ended))
+    return found, now - ran_at > MAX_AGE
+
+
+def read_claim_records(bucket: str, settings: Settings, now: datetime,
+                       last_run: datetime | None = None,
+                       closed: Iterable[Key] = ()) -> tuple[list[Claim], list[str], dict[str, set[Key]]]:
+    """The claims in the configured records, the failures that make the books look, and the keys each failed
+    record is known to hold. An ended row counts only if it ended after ``last_run`` and its issue is not
+    already ``closed``."""
+    claims: list[Claim] = []
+    failures: list[str] = []
+    failed: dict[str, set[Key]] = {}
+    ended_closed = set(closed)
+    s3: _RecordS3 | None = None
+    for record in settings.claim_records:
+        try:
+            if s3 is None:
+                s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
+            body = s3.get_object(Bucket=bucket, Key=record.key)["Body"].read()
+            found, stale = _record_claims(_json(json.loads(body)), record, now)
+        except Exception:  # noqa: BLE001 - one bad record must not stop the run
+            failures.append(f"claim record {record.owner} ({record.key}) cannot be read")
+            failed.setdefault(record.owner, set())
+            continue
+        if stale:
+            failures.append(f"claim record {record.owner} ({record.key}) is more than an hour old")
+            failed.setdefault(record.owner, set()).update(one.key for one in found if one.ended is None)
+        else:
+            claims.extend(
+                one for one in found
+                if one.ended is None or (
+                    (last_run is None or one.ended > last_run) and one.key not in ended_closed))
+    return claims, failures, failed
+
+
 def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
     states = Counter(row.state for row in rows.values())
     unproven = sum(row.waits_for == PROOF for row in rows.values())
@@ -721,13 +1281,16 @@ def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
             "proven_percent": round(100 * states[DONE] / ended, 1) if ended else 100}
 
 
-def measure(settings: Settings, check_id: str, console_schema: str, publish: bool, now: datetime) -> list[Measurement]:
+def measure(settings: Settings, check_id: str, console_schema: str, bucket: str, publish: bool,
+            now: datetime) -> list[Measurement]:
     token, run_id = required_env("GITHUB_TOKEN"), uuid4().hex
-    covered = [cast("str", repo["full_name"]) for repo in org_repos(settings.org, token)
+    repos = org_repos(settings.org, token)
+    covered = [cast("str", repo["full_name"]) for repo in repos
                if not repo.get("archived") and cast("str", repo["name"]) not in settings.left_out]
+    archived = [cast("str", repo["full_name"]) for repo in repos if repo.get("archived")]
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
-    since, opened, claims = None, now, []
+    since, opened, claims, last_run = None, now, [], None
     if publish:
         import psycopg2
 
@@ -738,12 +1301,25 @@ def measure(settings: Settings, check_id: str, console_schema: str, publish: boo
             rows = current(cursor)
             cursor.execute("SELECT min(read_to), max(read_to) FROM nousergon.issue_pass")
             first, last = cast("tuple[datetime | None, datetime | None]", cursor.fetchone())
-            since, opened = (last - OVERLAP if last else None), first or now
+            since, opened, last_run = (last - OVERLAP if last else None), first or now, last
             claims = read_claims(cursor, settings)
+    record_claims, record_problems, record_failed = read_claim_records(
+        bucket, settings, now, last_run, (row.key for row in rows.values() if row.state in ENDED))
+    frozen = {key for keys in record_failed.values() for key in keys}
+    for owner in record_failed:
+        frozen.update(row.key for row in rows.values() if row.owner == owner and row.state == IN_PROGRESS)
+    claims = [*claims, *record_claims]
     github = GitHub(token)
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
-        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool)
+        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
+                                 archived=archived)
+        tracks = read_tracks(github, settings, now, pool)
+        week = cycle(github, settings, pool)
+        blocked = blockers(github, tracks, pool)
+    ranks = read_ranks(github, settings)
+    landed = merged(github, settings, now)
+    shares = share(github, settings, now) if settings.share is not None else None
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
@@ -751,18 +1327,35 @@ def measure(settings: Settings, check_id: str, console_schema: str, publish: boo
             rows = current(cursor)
             cursor.execute(BROKEN)
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
+            planned = [item.key for _, items in tracks for item in items]
+            cursor.execute(PATHS, (now - timedelta(days=PATH_DAYS), [key.repo for key in planned],
+                                   [key.number for key in planned]))
+            steps = paths(cast("list[tuple[object, ...]]", cursor.fetchall()))
     else:
         rows = {move.row.item: move.row for move in made}
-    wrong = broken + disagreements(reading, rows, settings)
+        steps = []
+    wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
+             + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
+                      "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
+                      "merged": len(landed),
                       "wrong": wrong}), flush=True)
+    store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    if settings.cycle_prefix:
+        store_rows(check_id, week, bucket=bucket, now=now, publish=publish, name="cycle")
+    if connect:
+        store_rows(check_id, steps, bucket=bucket, now=now, publish=publish, name="paths")
+    if shares is not None:
+        store_rows(check_id, shares, bucket=bucket, now=now, publish=publish, name="share")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [
         Measurement(key="books", state="attention" if wrong else "ok",
-                    detail=detail if wrong else f"{len(rows)} items agree with GitHub in {len(covered)} repositories",
+                    detail=detail if wrong else f"{len(rows)} items agree with GitHub in {len(covered)} repositories, "
+                           f"{github.reads} requests",
                     observed_at=ended, max_age=MAX_AGE, final_at=now),
         *(Measurement(key=key, state="ok", detail=f"{value:g}", value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
           for key, value in counts.items())]
@@ -782,10 +1375,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # The file is private: say where it is wrong, not what it holds.
         places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors())
         parser.error(f"the settings are not valid: {places}")
-    now = datetime.now(timezone.utc)
+    now, bucket = datetime.now(timezone.utc), cast("str", args.bucket)
     return run_check(
-        check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), publish, now),
-        label="Ledger of started issues", expected=EXPECTED, bucket=cast("str", args.bucket),
+        check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), bucket, publish, now),
+        label="Ledger of started issues", expected=EXPECTED, bucket=bucket,
         cadence_minutes=cast("int", args.cadence_minutes), grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 

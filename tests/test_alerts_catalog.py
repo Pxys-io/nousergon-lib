@@ -19,6 +19,7 @@ from psycopg2.extensions import connection as Connection
 
 from nousergon_lib import alerts_catalog
 from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
+from nousergon_lib.run_check import PAGING_EXIT
 
 BUCKET = "example-bucket"
 PREFIX = "catalog/"
@@ -333,11 +334,34 @@ def test_an_incomplete_upload_is_skipped_and_never_fails_the_run(
     assert runs[whole]["outcome"] == "loaded" and runs[whole]["events_new"] == 1
     assert (code, status, findings) == (0, "ok", {})
     assert query(db, "SELECT run FROM alerts.load") == [(whole,)]
+    # A reader of S3 records that cannot reach Postgres gets the open faults, as the console's view shows them.
+    rows = json.loads(bucket.get_object(Bucket=BUCKET, Key="ops/checks/alerts-catalog-load/rows.json")["Body"].read())
+    assert [{**row, "age_hours": None} for row in rows["rows"]] == [
+        {"component": "job", "condition": "job_failed", "treatment": "person", "opened_at": (now - 2 * HOUR).isoformat(),
+         "last_seen_at": (now - 2 * HOUR).isoformat(), "age_hours": None, "event_count": 1, "wait_until": None,
+         "work_link": None}]
     # The next hour: the run already loaded is neither read again nor logged; it is counted.
     bucket.delete_object(Bucket=BUCKET, Key=f"{PREFIX}dt={(now - HOUR).date().isoformat()}/{whole}/events.ndjson")
     assert _run(monkeypatch, server)[:2] == (0, "ok")
     out = capsys.readouterr().out
     assert whole not in out and '"detail": "0 loaded, 1 already loaded, 1 incomplete skipped"' in out
+
+
+def test_a_fault_that_is_over_by_morning_is_never_seen(
+    db: Connection, bucket: object, server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old, over, still = (now - hours * HOUR for hours in (30, 5, 2))
+    faults = [fault(name, at, state="closed" if closed else "open", closed_at=iso(closed) if closed else None,
+                    close_reason="cleared" if closed else None)
+              for name, at, closed in (("old", old, old + HOUR), ("over", over, over + HOUR), ("still", still, None),
+                                       ("ended", old, over))]
+    events = [event(name, name, at) for name, at in (("old", old), ("over", over), ("still", still), ("ended", old))]
+    _ = _upload(bucket, now - HOUR, files(now - 31 * HOUR, events, faults))
+    assert _run(monkeypatch, server)[:2] == (0, "ok")
+    rows = json.loads(bucket.get_object(Bucket=BUCKET, Key="ops/checks/alerts-catalog-load/recent.json")["Body"].read())["rows"]
+    assert [(row["condition"], row["closed_at"], row["close_reason"]) for row in rows] == [
+        ("still", None, None), ("over", (over + HOUR).isoformat(), "cleared"), ("ended", over.isoformat(), "cleared")]
 
 
 def test_a_failed_run_logs_a_fixed_reason_never_the_rejected_row_and_the_next_run_still_loads(
@@ -367,10 +391,12 @@ def test_a_catalog_that_stopped_arriving_or_was_never_loaded_fails_the_freshness
 ) -> None:
     code, status, findings = _run(monkeypatch, server)
     assert (code, status, findings) == (1, "error", {"freshness": "alerts.load has no row"})
+    # No catalog was ever loaded, so no table of open faults stands in for one: none is written.
+    assert bucket.list_objects_v2(Bucket=BUCKET, Prefix="ops/checks/alerts-catalog-load/rows.json")["KeyCount"] == 0
     old = datetime.now(timezone.utc) - 4 * HOUR
     _ = alerts_catalog.load_run(db, old.strftime("%Y-%m-%dT%H:%M:%SZ"), files(old - 6 * HOUR, [], []))
     code, status, findings = _run(monkeypatch, server)
-    assert status == "attention" and findings["freshness"].endswith("minutes old, over 180") and code != 0
+    assert status == "attention" and findings["freshness"].endswith("minutes old, over 180") and code == PAGING_EXIT
 
 
 def test_an_unreachable_database_is_named_by_a_fixed_class_not_the_driver_text(

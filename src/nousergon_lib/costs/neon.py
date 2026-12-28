@@ -10,9 +10,12 @@ The check states, for each project the config declares (``<id>`` is the Neon pro
 * ``<id>:compute``, ``<id>:transfer``, ``<id>:storage``: the period's usage against the project's line.
   ``attention`` at ``alert_at_percent`` of the line or more. Compute (CU-hours) and public transfer come
   from consumption history v2, Neon's billing source, for the project's latest billing period. When v2
-  has no row, compute comes from the project's counter and transfer is ``unknown``, because that counter
-  includes private transfer. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
-  Storage is the project's ``synthetic_storage_size``, a level that does not reset with the period.
+  has no row, compute comes from the project's counter. Transfer then uses the project's counter only as an
+  upper bound, because it includes private transfer: ``ok`` while the bound is under the alert level,
+  ``unknown`` once it is not. A metric v2 leaves out, or a period begun before this month, is ``unknown``.
+  Storage is the period's billed GB-months from v2 (root, child, restore history and snapshots); without a
+  v2 row, the project's ``synthetic_storage_size``. A storage of 0 is ``unknown``: Neon reports 0 where it
+  does not measure it. Compute's line is the lower of the line and a hard quota, which stops the project.
 * ``<id>:awake``, for a project with ``awake_max_percent``: the share of wall time the project's
   compute was awake, from ``active_time_seconds`` between two daily snapshots taken
   ``cadence_minutes`` apart (plus or minus ``grace_minutes``). ``attention`` when each of the last
@@ -60,6 +63,7 @@ from krepis.http_retry import request_with_retry
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
@@ -73,6 +77,14 @@ PAGE_LIMIT = 400
 #: Consumption history v2's page size for projects.
 V2_PAGE_LIMIT = 100
 V2_METRICS = {"compute": "compute_unit_seconds", "transfer": "public_network_transfer_bytes"}
+#: The billed storage of a period, in byte-months: their sum is what Neon charges for storage
+#: (https://neon.com/docs/guides/consumption-metrics). ``synthetic_storage_size`` reads 0 on the Launch plan.
+STORAGE_METRICS = (
+    "root_branch_bytes_month",
+    "child_branch_bytes_month",
+    "instant_restore_bytes_month",
+    "snapshot_storage_bytes_month",
+)
 BYTES_PER_GB = 1e9
 SECONDS_PER_HOUR = 3600.0
 #: The awake share compares one day's snapshot with the next, so it needs a daily cadence.
@@ -122,13 +134,8 @@ class ProjectSpec(_Model):
         return self
 
 
-class NeonConfig(_Model):
-    check_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+$")]
+class NeonConfig(_Model, CheckSettings):
     checks_bucket: Annotated[str, Field(min_length=1)]
-    #: How often the timer runs this, and how much later its record may still count as current. The awake
-    #: share compares two snapshots this far apart, give or take the grace.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: Full name of the SSM SecureString that holds the Neon API key (an organisation key, read-only use).
     secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
     org_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+$")]
@@ -239,7 +246,16 @@ class Usage(_Answer):
     period_start: str
     compute_unit_seconds: float | None = None
     public_network_transfer_bytes: float | None = None
+    root_branch_bytes_month: float | None = None
+    child_branch_bytes_month: float | None = None
+    instant_restore_bytes_month: float | None = None
+    snapshot_storage_bytes_month: float | None = None
     whole: bool = True
+
+    def storage_bytes_month(self) -> float | None:
+        """The period's billed storage, or ``None`` when the answer named none of its metrics."""
+        named = [value for value in (getattr(self, metric) for metric in STORAGE_METRICS) if value is not None]
+        return sum(named) if named else None
 
 
 # -- The snapshot. Field names are the earlier monitor's, which other programs read. --
@@ -359,7 +375,7 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
                     "from": _iso(frm),
                     "to": _iso(to),
                     "granularity": granularity,
-                    "metrics": ",".join(V2_METRICS.values()),
+                    "metrics": ",".join((*V2_METRICS.values(), *STORAGE_METRICS)),
                     "limit": V2_PAGE_LIMIT,
                 },
             )
@@ -377,7 +393,7 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
                     raise NeonError("consumption history returned a period_start with no time zone")
                 entry = by_period.setdefault(begun, {})
                 for metric in (m for frame in period.consumption for m in frame.metrics):
-                    if metric.metric_name in V2_METRICS.values():
+                    if metric.metric_name in (*V2_METRICS.values(), *STORAGE_METRICS):
                         if not math.isfinite(metric.value):
                             raise NeonError("consumption history returned a value that is not a number")
                         entry[metric.metric_name] = entry.get(metric.metric_name, 0.0) + metric.value
@@ -401,7 +417,7 @@ class Reading(BaseModel):
 
     def used(self, axis: str) -> float:
         if axis == "storage":
-            return _number(self.project.synthetic_storage_size) / BYTES_PER_GB
+            return self._storage()
         if self.usage is not None:
             if not self.usage.whole:
                 raise NeonError(
@@ -426,6 +442,35 @@ class Reading(BaseModel):
 
     def period_start(self, now: datetime) -> str:
         return self.project.consumption_period_start or _iso(billing_month(now)[0])
+
+    def _storage(self) -> float:
+        """GB-months billed this period. A database is never empty, so a 0 is a figure Neon does not give."""
+        found = self.usage.storage_bytes_month() if self.usage is not None else None
+        if self.usage is not None and found is not None:
+            if not self.usage.whole:
+                raise NeonError(
+                    f"the billing period began {self.usage.period_start}, before this month, so its billed "
+                    "storage was only partly read"
+                )
+            value = found
+        else:
+            value = _number(self.project.synthetic_storage_size)
+            if value <= 0:
+                raise NeonError(
+                    "consumption history names no storage metric, and the project's synthetic_storage_size reads "
+                    "0, which Neon reports on this plan whatever the size"
+                )
+        if value <= 0:
+            raise NeonError(
+                "billed storage reads 0 or less, and a database is never empty: Neon did not give the figure"
+            )
+        return value / BYTES_PER_GB
+
+    def unit(self, axis: str) -> str:
+        """Storage billed from consumption history is GB-months for the period, not a size in GB."""
+        if axis == "storage" and self.usage is not None and self.usage.storage_bytes_month() is not None:
+            return "GB-month"
+        return UNITS[axis]
 
 
 def _number(value: float | None) -> float:
@@ -458,12 +503,15 @@ def level(used: float, line: float | None, alert_at_percent: float) -> str:
 
 
 def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> tuple[State, str]:
+    if axis == "transfer" and reading.usage is None:
+        return _grade_transfer_bound(reading, line, config)
     used = reading.used(axis)
-    unit = UNITS[axis]
+    unit = reading.unit(axis)
+    billed = reading.usage is not None and (axis != "storage" or reading.usage.storage_bytes_month() is not None)
     source = (
-        ""
+        (", GB-months billed this period" if billed else ", project size")
         if axis == "storage"
-        else (", billed figure" if reading.usage is not None else ", project counter: consumption history has no row")
+        else (", billed figure" if billed else ", project counter: consumption history has no row")
     )
     detail = f"{used:.2f} of {line:g} {unit}, {100.0 * used / line:.0f}%{source}"
     if level(used, line, config.alert_at_percent) == "OK":
@@ -472,6 +520,30 @@ def grade_axis(axis: str, reading: Reading, line: float, config: NeonConfig) -> 
         "attention",
         f"{detail}: at or past {config.alert_at_percent:g}% of the line. Find the caller, or raise the line",
     )
+
+
+def _grade_transfer_bound(reading: Reading, line: float, config: NeonConfig) -> tuple[State, str]:
+    """Without a v2 row, the project counter (public and private transfer) bounds the public figure from above:
+    under the alert level it proves the line is safe; at or past it, it proves nothing."""
+    bound = _number(reading.project.data_transfer_bytes) / BYTES_PER_GB
+    if level(bound, line, config.alert_at_percent) != "OK":
+        raise NeonError(
+            f"consumption history has no row, and the project counter, {bound:.2f} of {line:g} GB, counts private "
+            "transfer as well as public, so it cannot grade the public line"
+        )
+    return "ok", (
+        f"at most {bound:.2f} of {line:g} GB, {100.0 * bound / line:.0f}%, project counter (public and private "
+        "transfer): consumption history has no row"
+    )
+
+
+def lines_of(spec: ProjectSpec) -> dict[str, float]:
+    """Each axis's line. Compute is the lower of the line and a hard quota: Neon stops the project at the quota,
+    so a warning measured only against the line would come after the stop."""
+    compute = spec.compute_cu_hours
+    if spec.limits == "hard_quota" and spec.quota_compute_time_seconds is not None:
+        compute = min(compute, spec.quota_compute_time_seconds / SECONDS_PER_HOUR)
+    return {"compute": compute, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
 
 
 def grade_quota(spec: ProjectSpec, reading: Reading) -> tuple[State, str]:
@@ -608,7 +680,7 @@ def _snapshot_entry(
     frozen: str | None,
 ) -> dict[str, object]:
     project = reading.project
-    lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb} if spec else {}
+    lines = lines_of(spec) if spec else {}
     axes: dict[str, object] = {}
     for axis in AXES:
         try:
@@ -617,7 +689,7 @@ def _snapshot_entry(
             continue  # no reading: left out, because readers format "used" as a number
         axes[axis] = {
             "used": round(used, 4),
-            "unit": UNITS[axis],
+            "unit": reading.unit(axis),
             "quota": lines.get(axis),
             "level": level(used, lines.get(axis), config.alert_at_percent),
         }
@@ -653,6 +725,107 @@ def _read_previous(s3: S3Client, config: NeonConfig, day: date) -> _Previous | N
         return None
 
 
+class _State(Protocol):
+    """Adds one measurement to the run's result."""
+
+    def __call__(self, key: str, st: State, detail: str, value: float | None = None) -> None: ...
+
+
+def _grade_plan(api: Api, config: NeonConfig, state: _State) -> str | None:
+    """Grade the organisation's plan against the declared one, and return it, or None when it could not be read."""
+    try:
+        plan = _Org.model_validate_json(api.get(f"/organizations/{config.org_id}")).plan
+        if plan is None:
+            raise NeonError("the organisation's answer names no plan")
+        state(
+            "plan",
+            "ok" if plan == config.plan else "attention",
+            f"plan {plan}"
+            + (
+                ""
+                if plan == config.plan
+                else f", declared {config.plan}: a plan change moves "
+                "every price and limit. Confirm it and update the config"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        plan = None
+        state("plan", "unknown", f"the plan could not be read: {_reason(exc)}")
+    return plan
+
+
+def _grade_project(
+    pid: str,
+    spec: ProjectSpec,
+    config: NeonConfig,
+    now: datetime,
+    state: _State,
+    s3: S3Client,
+    *,
+    discovered: Sequence[str],
+    failures: Mapping[str, str],
+    readings: Mapping[str, Reading],
+    stored: dict[date, _Previous | None],
+    shares: dict[str, Share | None],
+    frozen: dict[str, str | None],
+) -> None:
+    """Grade one declared project. One that was read also gets its entry in ``shares`` and ``frozen``. ``stored``
+    holds the snapshots read so far, so that no day is read twice."""
+    keys = [f"{pid}:{axis}" for axis in AXES] + [f"{pid}:quota", f"{pid}:max_cu"]
+    keys += [f"{pid}:awake"] if spec.awake_max_percent is not None else []
+    name = f"{spec.label} ({pid})"
+    if pid not in discovered:
+        for key in keys:
+            state(key, "attention", f"{name} is declared but not in the organisation: remove it from the config")
+        return
+    if pid in failures:
+        for key in keys:
+            state(key, "unknown", f"{name} could not be read: {failures[pid]}")
+        return
+    reading = readings[pid]
+    lines = lines_of(spec)
+    for axis in AXES:
+        try:
+            st, detail = grade_axis(axis, reading, lines[axis], config)
+        except NeonError as exc:
+            st, detail = "unknown", str(exc)
+        state(f"{pid}:{axis}", st, f"{name}: {detail}")
+    for key, grade in (("quota", grade_quota), ("max_cu", grade_max_cu)):
+        st, detail = grade(spec, reading)
+        state(f"{pid}:{key}", st, f"{name}: {detail}")
+    today = now.astimezone(timezone.utc).date()
+    days = [today - timedelta(days=back) for back in range(config.awake_days, 0, -1)]
+    for day in days:
+        if day not in stored:
+            stored[day] = _read_previous(s3, config, day)
+    frozen[pid] = frozen_since(stored[days[-1]], pid, days[-1], reading, now)
+    current = None
+    if reading.project.active_time_seconds is not None and frozen[pid] is None:
+        current = AwakeReading(at=now, period=reading.period_start(now), seconds=reading.project.active_time_seconds)
+    chain = [awake_from(stored[day], pid, day) for day in days] + [current]
+    daily = [awake_share(before, after, config) for before, after in zip(chain[:-1], chain[1:])]
+    shares[pid] = daily[-1]
+    if spec.awake_max_percent is not None:
+        st, detail = grade_awake(spec.awake_max_percent, daily)
+        if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
+            st = "unknown"
+            detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"
+        today_share = exact(daily[-1])
+        state(f"{pid}:awake", st, f"{name}: {detail}", None if today_share is None else round(100 * today_share, 2))
+
+
+def _publish_snapshot(s3: S3Client, config: NeonConfig, snapshot: Mapping[str, object], today: date) -> None:
+    """Write the snapshot under the day's key and under ``latest``."""
+    body = json.dumps(snapshot, indent=2).encode()
+    for day in (today.isoformat(), "latest"):
+        s3.put_object(
+            Bucket=config.snapshot_bucket,
+            Key=config.snapshot_key.format(day=day),
+            Body=body,
+            ContentType="application/json",
+        )
+
+
 def measure(
     config: NeonConfig, now: datetime, run_id: str, *, secret: Callable[[str], str], s3: S3Client, publish: bool
 ) -> list[Measurement]:
@@ -674,24 +847,7 @@ def measure(
             state(key, "unknown", why)
         return out
 
-    try:
-        plan = _Org.model_validate_json(api.get(f"/organizations/{config.org_id}")).plan
-        if plan is None:
-            raise NeonError("the organisation's answer names no plan")
-        state(
-            "plan",
-            "ok" if plan == config.plan else "attention",
-            f"plan {plan}"
-            + (
-                ""
-                if plan == config.plan
-                else f", declared {config.plan}: a plan change moves "
-                "every price and limit. Confirm it and update the config"
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001
-        plan = None
-        state("plan", "unknown", f"the plan could not be read: {_reason(exc)}")
+    plan = _grade_plan(api, config, state)
 
     try:
         usage = consumption(api, config.org_id, now)
@@ -722,48 +878,20 @@ def measure(
     shares: dict[str, Share | None] = {}
     frozen: dict[str, str | None] = {}
     for pid, spec in config.projects.items():
-        keys = [f"{pid}:{axis}" for axis in AXES] + [f"{pid}:quota", f"{pid}:max_cu"]
-        keys += [f"{pid}:awake"] if spec.awake_max_percent is not None else []
-        name = f"{spec.label} ({pid})"
-        if pid not in discovered:
-            for key in keys:
-                state(key, "attention", f"{name} is declared but not in the organisation: remove it from the config")
-            continue
-        if pid in failures:
-            for key in keys:
-                state(key, "unknown", f"{name} could not be read: {failures[pid]}")
-            continue
-        reading = readings[pid]
-        lines = {"compute": spec.compute_cu_hours, "transfer": spec.transfer_gb, "storage": spec.storage_gb}
-        for axis in AXES:
-            try:
-                st, detail = grade_axis(axis, reading, lines[axis], config)
-            except NeonError as exc:
-                st, detail = "unknown", str(exc)
-            state(f"{pid}:{axis}", st, f"{name}: {detail}")
-        for key, grade in (("quota", grade_quota), ("max_cu", grade_max_cu)):
-            st, detail = grade(spec, reading)
-            state(f"{pid}:{key}", st, f"{name}: {detail}")
-        days = [today - timedelta(days=back) for back in range(config.awake_days, 0, -1)]
-        for day in days:
-            if day not in stored:
-                stored[day] = _read_previous(s3, config, day)
-        frozen[pid] = frozen_since(stored[days[-1]], pid, days[-1], reading, now)
-        current = None
-        if reading.project.active_time_seconds is not None and frozen[pid] is None:
-            current = AwakeReading(
-                at=now, period=reading.period_start(now), seconds=reading.project.active_time_seconds
-            )
-        chain = [awake_from(stored[day], pid, day) for day in days] + [current]
-        daily = [awake_share(before, after, config) for before, after in zip(chain[:-1], chain[1:])]
-        shares[pid] = daily[-1]
-        if spec.awake_max_percent is not None:
-            st, detail = grade_awake(spec.awake_max_percent, daily)
-            if frozen[pid] is not None:  # a frozen day must never pass on the strength of an earlier one
-                st = "unknown"
-                detail += f"; the counters are unchanged since {frozen[pid]}: Neon's reading is frozen"
-            today_share = exact(daily[-1])
-            state(f"{pid}:awake", st, f"{name}: {detail}", None if today_share is None else round(100 * today_share, 2))
+        _grade_project(
+            pid,
+            spec,
+            config,
+            now,
+            state,
+            s3,
+            discovered=discovered,
+            failures=failures,
+            readings=readings,
+            stored=stored,
+            shares=shares,
+            frozen=frozen,
+        )
 
     projects = {
         pid: _snapshot_entry(reading, config.projects.get(pid), now, config, shares.get(pid), frozen.get(pid))
@@ -788,14 +916,7 @@ def measure(
     written = "complete; a dry run does not write it"
     if publish:
         try:
-            body = json.dumps(snapshot, indent=2).encode()
-            for day in (today.isoformat(), "latest"):
-                s3.put_object(
-                    Bucket=config.snapshot_bucket,
-                    Key=config.snapshot_key.format(day=day),
-                    Body=body,
-                    ContentType="application/json",
-                )
+            _publish_snapshot(s3, config, snapshot, today)
             written = "written"
         except Exception as exc:  # noqa: BLE001
             state("snapshot", "unknown", f"may not have been written: {_reason(exc)}")

@@ -558,16 +558,84 @@ def test_an_irreversible_delete_is_red_line_4() -> None:
     assert lines(change("decommission.d/x.yaml", "", "state: executing", status="added")) == [4]
 
 
+def test_a_delete_whose_line_changed_before_it_is_not_new() -> None:
+    assert lines(change("scripts/x.py", 'boto3.client("s3").delete_object(', "client.delete_object(")) == []
+
+
+def test_a_new_delete_still_stops() -> None:
+    assert lines(change("scripts/x.py", "", "client.delete_object(")) == [4]
+    assert lines(change("scripts/x.py", "client.delete_object(",
+                        "client.delete_object(\nclient.delete_object(")) == [4]
+    assert lines(change("scripts/a.py", "client.delete_object(", ""),
+                 change("scripts/b.py", "", "client.delete_object(")) == [4]
+    assert lines(change("scripts/x.py", "s3.delete_object(Bucket=a)", "s3.delete_object(Bucket=b)")) == [4]
+    call = "client.delete_object(Bucket=b)"
+    assert lines(change("src/x.py", "// " + call, call, "renamed", old_path="src/x.ts")) == [4]
+
+
+def test_a_word_in_a_node_test_is_no_skipped_check() -> None:
+    line = "['commit', '--no-verify']"
+    assert lines(change("test/x.test.ts", "", line, status="added")) == []
+    assert lines(change("test/x.test.ts", "", line)) == []
+    assert lines(change("src/x.ts", "", line)) == [3]
+    for added in ('const msg = "skip: none";', "const msg = 'it.skip(';",
+                  'const command = "npm test || true";', "run(); // test.only("):
+        assert lines(change("test/x.test.ts", added=added)) == []
+
+
+@pytest.mark.parametrize("suffix", ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"])
+def test_a_commented_or_moved_node_skip_is_ordinary(suffix: str) -> None:
+    path = f"test/x.test.{suffix}"
+    marker = 'it.skip("example", fn)'
+    assert lines(change(path, added="// " + marker)) == []
+    assert lines(change(path, added=marker, status="added")) == []
+    assert lines(change(path, marker, "  " + marker)) == []
+    moved = [change(path, removed=marker), change("test/y.test.ts", added=marker)]
+    assert lines(*moved) == []
+    assert lines(*moved, change("test/z.test.ts", added=marker)) == [3]
+
+
+def test_a_skipped_node_test_is_red_line_3() -> None:
+    for added in ("it.skip(", "test.only(", "describe.todo(", "{ skip: true }", "suite.only(",
+                  'test("example", { todo: true }, fn)', "  only: true,"):
+        assert lines(change("test/x.test.ts", "", added)) == [3]
+
+
 def test_a_budget_raised_or_added_is_red_line_5() -> None:
     assert lines(change("config/budgets.yaml", "monthly_usd: 20", "monthly_usd: 40")) == [5]
     assert lines(change("config/budgets.yaml", "", "  gemini_budget_usd: 15")) == [5]
     assert lines(change("config/budgets.yaml", "monthly_usd: 40", "monthly_usd: 20")) == []
 
 
+@pytest.mark.parametrize(("path", "red"), [
+    ("test/spend.ts", []), ("web/spend.test.tsx", []), ("src/spend.spec.mjs", []),
+    ("src/test/spend.ts", [5]), ("src/spend.ts", [5]), ("src/latest.ts", [5]), ("test", [5]),
+])
+def test_an_amount_in_a_typescript_test_is_no_raised_budget(path: str, red: list[int]) -> None:
+    assert lines(change(path, "monthly_usd: 20,", "monthly_usd: 40,")) == red
+
+
 def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None:
     assert rl.declared("fix\n\nRed-line: 1, 3") == {1, 3}
     assert rl.declared("fix\n\nred-line: yes") == {3}
     assert lines(declared={2}) == [2]
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ("Merge: owner, red line 1 (three keys for the 2 routers) · Operator: none", {1}),
+    ("Merge: Alex red lines 1 and 3 · Operator: apply it on Monday 12-28", {1, 3}),
+    ("**Merge:** Alex (the choice is theirs)", {3}),
+    ("+ Merge: owner, red line 1", {1}),
+    ("2. `Merge:` owner, red line 2", {2}),
+    ("Merge:", {3}),
+    ("Merge: auto · Operator: none", set()),
+    ("Merge: auto after a review, no red line 1 or 3", set()),
+    ("Merge: agent, on green checks", set()),
+    ("Merge: `auto`, or `owner, red line N (which)` when the change", set()),
+    ("Merge pull request #12 from acme/x", set()),
+])
+def test_a_change_that_says_a_person_merges_it_is_merged_without_one(line: str, expected: set[int]) -> None:
+    assert rl.declared(f"feat: x\n\nTracker: N/A\n{line}\n") == expected
 
 
 def test_policy_reads_ruleset_contexts_and_refuses_unknown_and_repeated_keys(tmp_path: Path) -> None:
@@ -889,3 +957,133 @@ def test_parity_refuses_an_installed_version_other_than_the_pin(capsys: pytest.C
                      "--head", "0" * 40, "--expected-version", "0.0.0",
                      "--reference-cmd", "unused"]) == 2
     assert "expected classifier 0.0.0, installed" in capsys.readouterr().err
+
+
+# ── words that look like a red line but do nothing ───────────────────────────
+
+
+@pytest.mark.parametrize(("path", "removed", "added"), [
+    # nousergon-lib#910: a name that contains "refused" is not a refuse statement.
+    ("src/x/run_check.py", "    refused, unknown, attention, healthy, _ = _judge(m)",
+     "    refused, unknown, attention, healthy, standing = _judge(m)"),
+    # system-ops#606: an alarm's dimension names the state machine it watches, and grants nothing.
+    ("infrastructure/x.tf", "", '  dimensions          = { StateMachineArn = "arn:aws:states:${local.region}:${local.account}:stateMachine:p" }'),
+    # system-ops#527: an alarm's description names DeleteObjects, and deletes nothing.
+    ("infrastructure/x.tf", "", '  alarm_description   = "Find the principal in CloudTrail (DeleteObject/DeleteObjects, key arcticdb/)."'),
+    ("infrastructure/alarms/x.json", "", '  "AlarmDescription": "Fires when the stack arn:aws:cloudformation:x DeleteStack ran",'),
+    # nousergon-lib#887: a trigger that refuses TRUNCATE names it as an event, and truncates nothing.
+    ("src/x/ledger.py", "", "CREATE OR REPLACE TRIGGER only_added BEFORE UPDATE OR DELETE OR TRUNCATE ON nousergon.moves"),
+])
+def test_a_word_in_a_name_a_description_or_a_dimension_is_not_a_red_line(path: str, removed: str, added: str) -> None:
+    assert lines(change(path, removed, added)) == []
+
+
+@pytest.mark.parametrize(("path", "removed", "added", "expected"), [
+    ("src/x/run_check.py", "        refuse(reason)", "", [3]),
+    ("src/x/run_check.py", "        raise SystemExit(1)", "", [3]),
+    ("scripts/check_x.sh", '  fail "missing"', "", [3]),
+    ("infrastructure/x.tf", "", '      Resource = "arn:aws:s3:::example/*"', [1]),
+    ("infrastructure/x.tf", "", '  description = "x"\n  policy = jsonencode({ Effect = "Allow" })', [1]),
+    # The Cut fat thread's case: the same ARN is no grant as a dimension, and still one in a policy of the same file.
+    ("infrastructure/x.tf", "", '  dimensions = { StateMachineArn = "arn:aws:states:r:1:stateMachine:p" }\n'
+     '      Resource = "arn:aws:states:r:1:stateMachine:p"', [1]),
+    ("scripts/x.sh", "", "aws s3 rb s3://example --force", [4]),
+    ("scripts/x.py", "", 'cur.execute("TRUNCATE TABLE runs")', [4]),
+    # A key named like prose that holds a call is code: the delete still counts.
+    ("scripts/x.py", "", "failure_reason = s3.delete_objects(Bucket=b, Delete=d)", [4]),
+    # A check's call whose name starts with the word still stops the run.
+    ("scripts/check_x.py", "    resp.raise_for_status()", "", [3]),
+    ("scripts/check_x.py", '    return refused("no scan")', "", [3]),
+    # Recording a refusal or a failure is part of the check, and so is setting its flag.
+    ("src/x/run_check.py", '        refused.append((key, "read too long ago"))', "", [3]),
+    ("scripts/check_x.py", "    failures.append(name)", "", [3]),
+    ("scripts/check_x.py", "    failed = True", "", [3]),
+    # A shell runs a command substitution inside double quotes, and a workflow's run block runs its lines.
+    ("scripts/x.sh", "", 'reason="$(aws s3 rb s3://example --force)"', [4]),
+    (".github/workflows/x.yml", "", "          comment: `aws s3 rb s3://example --force`", [4]),
+])
+def test_the_same_rules_still_catch_a_real_red_line(path: str, removed: str, added: str, expected: list[int]) -> None:
+    assert lines(change(path, removed, added)) == expected
+
+
+BASE_SETTINGS = "a:\n  secrets:\n    APP_KEY: /shop/app/APP_KEY\nb: {memory: 1}\n"
+
+
+def _named(path: str, old: str, new: str, **policy: Any) -> list[str]:
+    c = rl.Change(path, "modified" if old else "added", "@@ -1 +1 @@\n",
+                  read=lambda side: (old if side == "old" else new) or None)
+    rules = rl.RedLinePolicy(schema_version=1, **policy)
+    return [f.detail for f in rl.classify("app", [c], rules) if f.rule == "secret-named" and f.line == 1]
+
+
+@pytest.mark.parametrize(("path", "old", "new"), [
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS.replace("{memory: 1}", "{leads: {secrets: {APP_KEY: /shop/app/APP_KEY}}}")),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "    x: 1\nup: {eu: {address: https://eu.example/v1, key: /shop/llm/EU_API_KEY}}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS.replace("/shop/app/APP_KEY", "/shop/admin/APP_KEY")),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "job: {dsn_parameter: /shop/db/reader}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "deploy: {credentials: {ssm_prefix: /shop/writer/}}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "router: {credential_secret: CONSUMER_SHOP}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "run: {key_env: {ROUTER_KEY: CONSUMER_SHOP}}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "c: {secrets: [SLACK_TOKEN]}\n"),
+    ("a.yaml", "x: {ssm_prefix: /app/reader/}\n", "x: {ssm_prefix: /app/writer/}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "key: /data/shop/API_KEY\n"),
+    ("a.yaml", "", BASE_SETTINGS),
+    ("a.yaml", "a: {{ x }}\n", "a: {{ x }}\nkey: /shop/app/APP_KEY\n"),
+    ("s.json", '{"parameters": {}}', '{"parameters": {"DB": "/shop/db/url"}}'),
+    ("s.toml", 'a = 1\n', 'a = 1\n[secrets]\nAPP_KEY = "/shop/app/APP_KEY"\n'),
+    ("a.yaml", "a: 1\n---\nb: !x 1\n", "a: 1\n---\nb: !x 1\nc: {secrets: [SLACK_TOKEN]}\n"),
+    ("a.yaml", "readers:\n- {name: x, parameter: /shop/app/K}\n", "readers:\n- {name: x, parameter: /shop/app/K}\n- {name: y, parameter: /shop/app/K}\n"),
+    ("app/.env", "A=1\n", "A=1\nFLEX=/shop/flex_token\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nExecStart=/opt/run $SECRETS -- /opt/app\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironment=ROUTER_CREDENTIAL_SECRET=CONSUMER_SHOP\n"),
+    ("u/a.service", "[Service]\nExecStart=/bin/sh -c 'x \"$u\"'\n", "[Service]\nExecStart=/bin/sh -c 'x \"$u\" \"$(cat DNS_TOKEN)\"'\n"),
+    ("tmpfiles.conf", "d /etc/app\n", "d /etc/app\nL+ /etc/app/db - - - - /run/box-secrets/db\n"),
+    ("app.conf", "A=1\n", "A=1\nSECRETS=TOKEN=/shop/flex_token ID=/shop/flex_id\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nLoadCredential=token:/run/box/TOKEN\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironmentFile=/etc/monitors/env\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nExecStart=/bin/sh -c 'K=$(aws ssm get-parameter --name /shop/api_key) run'\n"),
+])
+def test_a_service_is_given_a_secret_without_the_owner(path: str, old: str, new: str) -> None:
+    assert _named(path, old, new)
+
+
+@pytest.mark.parametrize(("path", "old", "new"), [
+    ("a.yaml", BASE_SETTINGS, "# reads /shop/app/OTHER_KEY\n" + BASE_SETTINGS.replace("memory: 1", "memory: 2")),
+    ("a.yaml", BASE_SETTINGS, "b: {memory: 1}\na: {secrets: {APP_KEY: /shop/app/APP_KEY}}\n"),
+    ("a.yaml", BASE_SETTINGS, "b: {memory: 1}\n"),
+    ("a.yaml", BASE_SETTINGS, BASE_SETTINGS + "log: /var/log/app.log\nurl: https://x.example/a/APP_KEY\ntokens_in: 5\nkey: name\n"),
+    ("a.yaml", "a: 1\n", "sort_key: PRICE_DATE\ntoken_metric: TOTAL_TOKENS\ns3: {key: DAILY}\ndescription: GET /oauth/v1/token\n"),
+    ("a.yaml", "name: x\nsecrets: {A: /shop/a}\n", "name: y\nsecrets: {A: /shop/a}\n"),
+    ("nginx.conf", "server {}\n", "server {\n  location /oauth/v1/token { return 404; }\n}\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironment=MAX_TOKENS=4000\nEnvironment=MODE=FAST\nRestart=on-failure\n"),
+    ("u/a.service", "[Service]\n", "[Service]\nEnvironmentFile=/opt/a/current/config/a.conf\nExecStart=/opt/a/run\n"),
+])
+def test_a_settings_change_that_gives_no_secret_is_held(path: str, old: str, new: str) -> None:
+    assert _named(path, old, new) == []
+
+
+@pytest.mark.parametrize(("path", "new"), [
+    ("u/a.service", "[Service]\nSetCredential=pin:hunter2\n"),
+    ("u/a.service", "[Service]\nEnvironment=API_TOKEN=hunter2\n"),
+    ("a.yaml", "secrets: [hunter2]\n"),
+    ("a.yaml", "secrets: [HUNTER2]\n"),
+    ("a.yaml", "steps: [{name: read /hunter2/API_KEY, run: x}, {name: hunter2, key: /shop/API_KEY}]\n"),
+    ("a.yaml", "secrets: {PIN: /hunter2/x}\n"),
+    ("a.yaml", "secrets: {HUNTER2: PIN}\n"),
+    ("a.conf", "API_KEY=/hunter2/API_KEY\n"),
+    ("a.yaml", "secrets: {PIN: hunter2}\n"),
+])
+def test_a_secret_written_into_a_file_is_shown_by_the_check(path: str, new: str) -> None:
+    assert (found := _named(path, "", new)) and "hunter2" not in " ".join(found).lower()
+
+
+def test_a_list_of_names_that_the_policy_knows_gives_no_secret() -> None:
+    new = "tracked: [/shop/app/APP_KEY]\n"
+    assert _named("lists/a.yaml", "tracked: []\n", new) and not _named("lists/a.yaml", "tracked: []\n", new, secret_lists=["lists/a.yaml"])
+
+
+def test_a_settings_file_that_moves_to_another_service_brings_its_secrets_unseen() -> None:
+    def rules(to: str) -> list[str]:
+        moved = rl.Change(to, "renamed", "", old_path="a/x.yaml", read=lambda side: BASE_SETTINGS)
+        return [f.rule for f in rl.classify("app", [moved], rl.RedLinePolicy(schema_version=1))]
+    assert rules("b/x.yaml") == ["secret-named"] and rules("a/y.yaml") == []

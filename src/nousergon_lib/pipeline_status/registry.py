@@ -28,9 +28,9 @@ how the two stay in sync without a runtime coupling.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Annotated, Final, Literal, Union
+from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 # ── Substantive-state filtering (§3.2 of the plan doc) ────────────────────
 
@@ -177,17 +177,6 @@ WAIT_GROUPING: Final[dict[str, str]] = {
 # ── Pretty-label registry (mirrors sf-telegram-notifier verbatim) ─────────
 
 
-PIPELINE_LABELS: Final[dict[str, str]] = {
-    "ne-weekly-freshness-pipeline": "Weekly Freshness SF",
-    "ne-preopen-trading-pipeline": "Pre-open Trading SF",
-    "ne-postclose-trading-pipeline": "Post-close Trading SF",
-    # alpha-engine-config-I11269 follow-up (nousergon-data-PR1996): the
-    # collector-dependent half of the post-close run, split into its own
-    # machine. Verbatim with sf-telegram-notifier's _SF_LABELS entry.
-    "ne-postclose-reconcile-pipeline": "Post-close Reconcile SF",
-}
-
-
 # ── Artifact registry types ───────────────────────────────────────────────
 
 
@@ -240,17 +229,6 @@ class ArtifactReason(BaseModel):
 
     kind: Literal["artifact_reason"] = "artifact_reason"
     reason: str
-
-
-# Discriminated union for :class:`TaskRow.archive` — Pydantic V2 routes
-# dict input to the right variant via the ``kind`` tag, so
-# ``model_dump(mode="json")`` → ``model_validate`` round-trips reconstruct
-# the typed instance (instead of leaving the dict raw, which the page-25
-# ``isinstance`` checks would mis-classify as registry drift).
-RegistryEntry = Annotated[
-    Union[ArchivePageRef, ArtifactReason],
-    Field(discriminator="kind"),
-]
 
 
 # ── The registry ──────────────────────────────────────────────────────────
@@ -355,7 +333,7 @@ STATE_TO_ARCHIVE_PAGE: Final[dict[str, ArchivePageRef | ArtifactReason]] = {
     ),
     # alpha-engine-config-I7726 — the research module's §2.3a CORRECTNESS
     # VERDICT: a known-answer battery over the DEPLOYED instrument
-    # (crucible-research scoring/self_test.py -> nousergon_lib.quant.selftest).
+    # (crucible-research scoring/self_test.py).
     # The producer was always correct and NO LIVE TRIGGER REACHED IT — measured
     # 2026-08-19, research/{trading_day}/self_test.json had ZERO instances in
     # the bucket ever, since its registry row was created 2026-08-13. This state
@@ -1636,17 +1614,6 @@ STATE_TO_ARCHIVE_PAGE: Final[dict[str, ArchivePageRef | ArtifactReason]] = {
         "operational only."
     ),
 }
-
-
-def lookup_registry(state_name: str) -> ArchivePageRef | ArtifactReason | None:
-    """Return the registry entry for ``state_name`` (None if absent).
-
-    ``None`` here signals "this state is not in the registry" — distinct
-    from :class:`ArtifactReason` ("registered as substrate-only with this
-    reason"). The dashboard consumer should treat ``None`` as a CI-time
-    test failure (registry drift); it should NEVER render in production.
-    """
-    return STATE_TO_ARCHIVE_PAGE.get(state_name)
 
 
 # ── Work-verdict declarations (alpha-engine-config-I8045) ─────────────────

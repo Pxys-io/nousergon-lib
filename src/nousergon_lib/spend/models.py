@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
+
+from nousergon_lib.check_settings import CheckSettings
 
 Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -19,12 +22,16 @@ class _Model(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
 
+Line = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+ParameterName = Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+
+
 class DeepInfraSource(_Model):
     """A spend line metered by DeepInfra's billing API."""
 
     meter: Literal["deepinfra"]
     #: The document's row key, and ``line:<line>`` in the check.
-    line: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]*$")]
+    line: Line
     label: Annotated[str, Field(min_length=1)]
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
@@ -32,25 +39,102 @@ class DeepInfraSource(_Model):
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
-    secret: Annotated[str, Field(pattern=r"^(/[A-Za-z0-9_.-]+)+$")]
+    secret: ParameterName
 
 
-class SpendConfig(_Model):
-    #: The fleet check this publishes, and the owner of ``document``: a document of another check is refused.
-    check_id: Annotated[str, Field(min_length=1)]
+class _Balance(_Model):
+    """A prepaid credit: what is left, and how long it lasts at the burn. ``balance:<line>`` in the check."""
+
+    line: Line
+    label: Annotated[str, Field(min_length=1)]
+    #: Attention when what is left lasts fewer days than this at the burn. Whole days, as expiry is a date.
+    warn_days: Annotated[int, Field(ge=0)]
+    #: Attention when what is left is at or under this, whatever the burn.
+    floor_usd: Usd
+
+
+class _MeasuredBalance(_Balance):
+    """A balance read each run, whose burn is the fall of the stored readings since the last top-up, so a
+    top-up does not count as negative spend."""
+
+    #: The burn is measured over this many days of stored readings.
+    burn_days: Annotated[float, Field(gt=0, le=14)]
+    #: Until the readings since the last top-up span this many hours the burn is not known, and only the floor
+    #: and a suspension count. At most half of ``burn_days``, so a missed or late run cannot keep the burn
+    #: unknown. A burn still unknown after ``burn_days`` makes the line unknown, unless the floor or a
+    #: suspension makes it attention.
+    min_burn_hours: Annotated[float, Field(gt=0)]
+    max_unread_hours: Annotated[float, Field(gt=0, le=72)]
+
+    @model_validator(mode="after")
+    def _readings_outlast_the_unread_window(self) -> Self:
+        # Readings older than burn_days are dropped, so a shorter window would make an unread balance unknown
+        # before max_unread_hours.
+        if self.burn_days * 24 < self.max_unread_hours:
+            raise ValueError("burn_days must cover max_unread_hours")
+        if self.min_burn_hours > self.burn_days * 12:
+            raise ValueError("min_burn_hours must be at most half of burn_days")
+        return self
+
+
+class DeepInfraBalanceSource(_MeasuredBalance):
+    """A prepaid DeepInfra account, read from its billing checklist."""
+
+    meter: Literal["deepinfra_balance"]
+    secret: ParameterName
+
+
+JsonField = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+
+
+class PublishedBalanceSource(_MeasuredBalance):
+    """A prepaid credit whose balance another job publishes as a JSON object in S3, such as the server's own
+    ledger of a provider credit no key we hold can read. A reading is the document's dollars at its own time,
+    so a publisher that stops leaves the last reading to age into unknown after ``max_unread_hours``."""
+
+    meter: Literal["published_balance"]
+    document: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
+    #: Top-level field with the dollars left: a number.
+    usd_field: JsonField = "available_usd"
+    #: Top-level field with when the publisher read it: an ISO 8601 time with its offset.
+    at_field: JsonField = "generated_at"
+
+
+class RecordedBalanceSource(_Balance):
+    """A prepaid credit no API key we hold can read, recorded by a person: the balance on the provider's page,
+    when it was read, and the burn they expect. What is left now is estimated from those, and the line is
+    unknown once the record is older than ``max_record_days``, so a forgotten record never reads as healthy."""
+
+    meter: Literal["recorded_balance"]
+    balance_usd: Usd
+    #: With its offset. A string or a YAML timestamp.
+    recorded_at: Annotated[AwareDatetime, Field(strict=False)]
+    burn_usd_per_day: Usd
+    max_record_days: Annotated[float, Field(gt=0, le=31)]
+    #: The day the credit expires, if it does. Attention from ``warn_days`` days before it, that day included.
+    expires_on: Annotated[date | None, Field(strict=False)] = None
+
+
+BalanceSource = Annotated[
+    DeepInfraBalanceSource | PublishedBalanceSource | RecordedBalanceSource, Field(discriminator="meter")
+]
+
+
+class SpendConfig(_Model, CheckSettings):
     #: Bucket of the fleet check records.
     checks_bucket: Annotated[str, Field(min_length=1)]
-    #: How often the caller runs this, and how much later its record may still count as current.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: Each run writes ``<document>YYYY-MM.json``.
     document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
     sources: Annotated[list[DeepInfraSource], Field(min_length=1)]
+    #: Prepaid credits that stop every caller when they run out.
+    balances: list[BalanceSource] = []
 
     @model_validator(mode="after")
     def _each_line_once(self) -> Self:
         if len({source.line for source in self.sources}) != len(self.sources):
             raise ValueError("a line is configured twice")
+        if len({balance.line for balance in self.balances}) != len(self.balances):
+            raise ValueError("a balance is configured twice")
         return self
 
 
@@ -74,15 +158,38 @@ class ClaudePlanSource(_Model):
     max_age_minutes: Annotated[int, Field(gt=0)]
 
 
-class PlanConfig(_Model):
+class ClaudeOAuthSource(_Model):
+    """Read a Claude plan's usage windows with a file-backed sign-in, without a model call.
+
+    The source refreshes the sign-in when its access token nears expiry. The refresh token rotates on
+    every refresh, so give one host's sign-in to exactly one home; see :mod:`nousergon_lib.spend.claude_oauth`.
+    """
+
+    meter: Literal["claude_oauth"]
+    #: The sign-in's home. The credential file is ``<home>/.claude/.credentials.json``; its lock, refresh
+    #: backoff and login-age files sit beside it. Only the account that runs the check should read it.
+    home: Annotated[str, Field(pattern=r"^/")]
+    #: The OAuth client id the sign-in was made with. The refresh sends it; it is an identifier, not a secret.
+    client_id: Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
+    #: Length of the window published as ``weekly``.
+    window_minutes: Annotated[int, Field(gt=0)]
+    #: At this sign-in age the ``login`` measurement asks for a new sign-in.
+    login_warn_days: Annotated[float, Field(gt=0, le=365, allow_inf_nan=False)]
+    #: Bound on each HTTP request, and on the wait for the sign-in lock.
+    timeout_seconds: Annotated[float, Field(gt=0, le=60, allow_inf_nan=False)]
+    #: When a person last signed in (``claude auth login``), set by that person after signing in. The
+    #: credential file carries nothing that tells a new sign-in from a refresh, since both rotate the refresh
+    #: token, so the sign-in age only ever restarts from this field. Once set and not in the future it is the
+    #: sign-in date, whatever the sidecar says; until it is set, the oldest known age stands.
+    login_reset_at: AwareDatetime | None = None
+
+
+class PlanConfig(_Model, CheckSettings):
     """One plan usage record and its fleet check, separate from dollar spend."""
 
-    check_id: Annotated[str, Field(min_length=1)]
     checks_bucket: Annotated[str, Field(min_length=1)]
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    source: Annotated[CodexPlanSource | ClaudePlanSource, Field(discriminator="meter")]
+    source: Annotated[CodexPlanSource | ClaudePlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
 
 
 class LastRead(_Model):
@@ -113,6 +220,25 @@ class Row(_Model):
     reported_percent: Usd
 
 
+class BalanceReading(_Model):
+    at: AwareDatetime
+    #: Dollars ready to spend. Negative when the account owes.
+    usd: Annotated[float, Field(allow_inf_nan=False)]
+    suspended: bool
+
+
+class BalanceRow(_Model):
+    """One API-read prepaid balance and the good readings its burn is measured from, oldest first."""
+
+    key: str
+    label: str
+    status: Literal["ok", "error"]
+    error: str | None
+    readings: list[BalanceReading]
+    #: Since when the burn could not be measured from the readings; ``None`` while it can.
+    burn_unknown_since: AwareDatetime | None = None
+
+
 class Document(_Model):
     #: UTC calendar month, ``YYYY-MM``.
     period: str
@@ -121,3 +247,4 @@ class Document(_Model):
     check_id: str
     run_id: str
     providers: list[Row]
+    balances: list[BalanceRow] = []

@@ -14,66 +14,12 @@
 # reports. The key is (path, pattern) -- one entry covers every line in that
 # file matching that class.
 #
-# Nothing here is exempted by PATH. The egress proxy is the fleet's DLP
-# chokepoint and legitimately names provider hosts; that legitimacy is
-# recorded as a dated, expiring reason rather than as a silent path rule,
-# because a path rule would have hidden exactly the call sites this guard
-# exists to catch.
+# Nothing here is exempted by PATH: a path rule would hide exactly the call
+# sites this guard exists to catch.
 
 entries:
 
-  # -- the egress proxy: the one component whose JOB is naming upstream hosts --
-  #
-  # These are not call sites. `nousergon_lib.egress.proxy` is the DLP
-  # chokepoint that traffic is forwarded THROUGH; the host and credential
-  # env-var names appear as CLI argument documentation and as the published
-  # route contract. A model is never selected here -- the router upstream of
-  # it has already done that.
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: deepseek:base_url
-    reason: >-
-      Egress-proxy CLI usage examples and --upstream-host help text. The proxy
-      forwards to a caller-supplied host; it does not choose a provider.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: deepseek:env_key
-    reason: >-
-      --api-key-env help text naming an example credential variable the proxy
-      reads once at startup to authenticate a forwarded request.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: xai:base_url
-    reason: >-
-      Same as the deepseek entry above -- the second worked example in the
-      proxy's own CLI documentation.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/proxy.py
-    pattern: xai:env_key
-    reason: >-
-      Same as the deepseek entry above -- --api-key-env help text.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/__init__.py
-    pattern: deepseek:base_url
-    reason: >-
-      Package docstring reproducing the proxy's launch example.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
-
-  - path: src/nousergon_lib/egress/__init__.py
-    pattern: deepseek:env_key
-    reason: >-
-      Package docstring reproducing the proxy's launch example.
-    expires: 2027-02-28
-    tracking: alpha-engine-config-I9263
+  # -- the published route list of the old model proxy: data that names upstream hosts, not a call site --
 
   - path: src/nousergon_lib/egress/routes.v1.json
     pattern: anthropic:base_url
@@ -204,3 +150,19 @@ entries:
       not serve this path.
     expires: 2027-02-28
     tracking: alpha-engine-config-I9263
+
+  - path: src/nousergon_lib/spend/claude_oauth.py
+    pattern: anthropic:base_url
+    reason: >-
+      The Claude plan meter's sign-in refresh and plan-usage endpoints. They
+      return the subscription's usage windows; no model is called or selected,
+      and the router does not serve these paths.
+    expires: 2027-02-28
+
+  - path: tests/test_spend_plan_claude_oauth.py
+    pattern: anthropic:base_url
+    reason: >-
+      Tests of the endpoint allow-list in spend/claude_oauth.py: the same two
+      URLs, and look-alikes that must be refused. Nothing here sends a request
+      to a provider.
+    expires: 2027-02-28

@@ -218,6 +218,11 @@ def test_a_start_within_the_delay_the_timer_allows_is_not_missed():
     assert goods(success_share.interval_occasions(timer, runs, T0, runs[-1].end)) == [(True, False)] * 5
 
 
+def test_one_slow_start_on_a_busy_host_reads_as_a_lost_start():
+    runs = [run(moment * MINUTE, "good") for moment in (0, 1.4, 2.4, 3.4)]
+    assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0, runs[-1].end)) == [(True, False)] * 4
+
+
 def test_an_automatic_restart_is_not_a_second_occasion():
     runs = [run(MINUTE, "bad"), run(1.2 * MINUTE, "good", restart=True), run(2 * MINUTE, "bad")]
     assert goods(success_share.interval_occasions(EVERY_MINUTE, runs, T0 + MINUTE, T0 + 3 * MINUTE)) == [(True, True), (False, False)]
@@ -228,7 +233,7 @@ def entry(second: int, kind: str | None, run_id: str = "r1", **fields: str) -> d
     return {"__REALTIME_TIMESTAMP": stamp, "MESSAGE_ID": kind, "INVOCATION_ID": run_id, "_BOOT_ID": "b1", **fields}
 
 
-@pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
+@pytest.mark.parametrize("status, result, outcome", [("3", "exit-code", "good"), ("4", "exit-code", "good"), ("1", "exit-code", "bad"), ("3", "timeout", "bad")])
 def test_a_check_that_found_a_problem_worked_and_one_that_broke_did_not(status, result, outcome):
     entries = [
         entry(0, success_share.STARTING),
@@ -249,6 +254,17 @@ def test_a_new_component_is_not_blamed_for_the_days_before_its_first_run():
     assert {day: row.counts.due for day, row in rows.items()} == {D[1]: 6, D[2]: 24}
     again = success_share.merge(rows, "hourly", {D[1]: Counts(due=24, good=6), D[2]: Counts(due=24, good=23), D[3]: Counts(due=24)})
     assert {day: row.counts.due for day, row in again.items()} == {D[1]: 6, D[2]: 24, D[3]: 24}
+
+
+def test_a_journal_that_lost_a_days_first_hours_does_not_hide_the_starts_missing_in_them():
+    rows = {D[0]: Row("hourly", Counts(24, 24)), D[1]: Row("hourly", Counts(24, 12))}
+    merged = success_share.merge(rows, "hourly", {D[1]: Counts(12, 12, whole=False), D[2]: Counts(9, 9, whole=False)})
+    assert merged == {**rows, D[2]: Row("hourly", Counts(9, 9, whole=False))}
+
+
+def test_a_long_run_that_ends_well_after_the_first_reading_repairs_its_day():
+    rows = {D[0]: Row("hourly", Counts(24, 24)), D[1]: Row("hourly", Counts(24))}
+    assert success_share.merge(rows, "hourly", {D[1]: Counts(1, 1)})[D[1]].counts == Counts(1, 1)
 
 
 def test_a_changed_schedule_does_not_rewrite_the_days_of_the_old_one():

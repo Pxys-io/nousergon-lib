@@ -4,7 +4,8 @@ A deterministic reading of a diff against five red lines. No model call. Each ru
 over the patch (added and removed lines) or, for IAM and alarm JSON, over both parsed versions:
 
 1. access widening (an IAM/trust statement that allows more, a removed Deny, a new token scope or
-   secret reference in a workflow, an IAM grant in a template);
+   secret reference in a workflow, an IAM grant in a template, a secret that a service's settings name
+   where they didn't before);
 2. trading risk limits and position sizing;
 3. removing or loosening a check, alarm, limit, hold or approval step;
 4. deleting production data in a way that cannot be undone;
@@ -39,6 +40,7 @@ from typing import Literal, Protocol, cast
 import yaml
 
 from nousergon_lib.redline.policy import RedLinePolicy
+from nousergon_lib.redline.secret_refs import is_settings, new_secrets
 
 RED_LINES = {
     1: "access widening",
@@ -48,6 +50,7 @@ RED_LINES = {
     5: "raising a budget or spend limit",
 }
 
+_NODE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 DOC_SUFFIXES = (".md", ".rst")
 #: Templates and scripts where an added ARN, action or principal is an access grant.
 TEMPLATE_SUFFIXES = (".yaml", ".yml", ".tf", ".hcl", ".json", ".sh", ".template")
@@ -113,7 +116,7 @@ class Change:
 
 def _comment_prefixes(path: str) -> tuple[str, ...]:
     suffix = PurePosixPath(path).suffix.lower()
-    if suffix in (".js", ".ts", ".tsx", ".go", ".java", ".jsonc"):
+    if suffix in _NODE_SUFFIXES or suffix in (".go", ".java", ".jsonc"):
         return ("//", "/*", "*")
     if suffix == ".sql":
         return ("--",)
@@ -126,6 +129,26 @@ def code_lines(path: str, lines: Iterable[str]) -> list[str]:
     """The lines that are not blank and not comments."""
     prefixes = _comment_prefixes(path)
     return [ln for ln in lines if ln.strip() and not (prefixes and ln.strip().startswith(prefixes))]
+
+
+#: A line that sets a description or a reason: its value is prose that nothing runs, so the words in it
+#: (an ARN, "DeleteObjects") grant and delete nothing. system-ops#527 adopted an alarm whose text named
+#: DeleteObjects and read as red line 4.
+#: The value must be the whole of a string literal (any value of such a key in YAML, which runs nothing), so
+#: `reason = s3.delete_objects(...)` in code still reads as the delete it is. A value with a command substitution
+#: (`$(...)` or a backtick) is never prose: a shell runs it inside double quotes, and in a workflow's `run:` block.
+_PROSE_KEY = r"""^\s*["']?\w*(?:description|reason|comment)["']?\s*"""
+_PROSE = re.compile(_PROSE_KEY + r"""[:=]\s*(?:"[^"$`]*"|'[^']*')\s*,?\s*$""", re.IGNORECASE)
+_PROSE_YAML = re.compile(_PROSE_KEY + r":(?!.*(?:\$\(|`))", re.IGNORECASE)
+#: An alarm's metric dimensions name what it watches, never who may act on it: system-ops#606 adopted two
+#: alarms on a state machine's ARN and read as red line 1.
+_DIMENSIONS = re.compile(r"""^\s*["']?dimensions["']?\s*[:=]""", re.IGNORECASE)
+
+
+def acting_lines(path: str, lines: Iterable[str]) -> list[str]:
+    """The code lines whose words can do something: not a description's prose."""
+    prose = _PROSE_YAML if path.endswith((".yaml", ".yml")) else _PROSE
+    return [ln for ln in code_lines(path, lines) if not prose.search(ln)]
 
 
 _VERSIONISH = re.compile(r"\b[0-9a-f]{7,40}\b|\d+(?:\.\d+)*")
@@ -151,8 +174,14 @@ def _removed_code(c: Change) -> Iterator[str]:
 
 
 def is_test(path: str) -> bool:
+    """By the names that pytest, and Node's and the usual TypeScript test runners, look for."""
     p = PurePosixPath(path)
-    return "tests" in p.parts or p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py"
+    return "tests" in p.parts[:-1] or p.parts[:1] == ("test",) and len(p.parts) > 1 or p.name == "conftest.py" \
+        or re.fullmatch(r"test_.*|.*_test\.py|.+\.(?:test|spec)\.[cm]?[jt]sx?", p.name) is not None
+
+
+def _is_node_test(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _NODE_SUFFIXES and is_test(path)
 
 
 def is_doc(path: str) -> bool:
@@ -366,12 +395,26 @@ _IAM_LINE = re.compile(
     r"|\baws\s+iam\s+(?:put|attach|create|update-assume)")
 
 
+def _secret_findings(c: Change) -> list[Finding]:
+    """The secrets that a settings file names where it didn't before: whoever reads the file gets them."""
+    if not is_settings(c.path):
+        return []
+    old, new = c.text("old") if c.status != "added" else None, c.text("new")
+    if new is None or (c.status != "added" and old is None):
+        # Only the diff is there, so a name that it adds counts and one that it moves doesn't.
+        new, old = "\n".join(c.added), "\n".join(c.removed)
+    if c.old_path and PurePosixPath(c.old_path).parent != PurePosixPath(c.path).parent:
+        old = None  # in another folder it is another service's
+    count = new_secrets(c.path, new, c.old_path or c.path, old)
+    return [Finding(1, c.path, "secret-named", f"{count} not handed out there before")] if count else []
+
+
 def _template_findings(c: Change) -> list[Finding]:
     """An infrastructure tree's templates and scripts (not its tests); a grant in its other code is
     the general ``iam-grant-in-script`` rule's."""
     if is_test(c.path) or not c.path.endswith(TEMPLATE_SUFFIXES):
         return []
-    hits = [ln.strip() for ln in code_lines(c.path, c.added) if _IAM_LINE.search(ln)]
+    hits = [ln.strip() for ln in acting_lines(c.path, c.added) if _IAM_LINE.search(ln) and not _DIMENSIONS.search(ln)]
     return [Finding(1, c.path, "iam-grant-in-template", hits[0])] if hits else []
 
 
@@ -382,6 +425,10 @@ def _template_findings(c: Change) -> list[Finding]:
 _WRITE_SCOPE = re.compile(r"^\s*(?:permissions\s*:\s*write-all|[a-z-]+\s*:\s*write)\s*$")
 _SECRET = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)|secrets\s*:\s*inherit")
 _SKIPS_TEST = re.compile(r"pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\(|unittest\.skip")
+_NODE_STRING_OR_COMMENT = re.compile(r"""(['"`])(?:\\.|(?!\1)[^\\])*\1|//.*|/\*.*?(?:\*/|$)""")
+_SKIPS_NODE_TEST = re.compile(
+    r"\b(?:it|test|describe|suite)\s*\.\s*(?:skip|only|todo)\b"
+    r"|(?:^|[{,])\s*(?:skip|only|todo)\s*:")
 _DEF = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+(\w+)")
 _LOOSEN = re.compile(
     rf"{_SKIPS_TEST.pattern}|--no-verify\b|--exit-zero\b"
@@ -398,13 +445,27 @@ CONFIG_SUFFIXES = (".json", ".yaml", ".yml", ".toml")
 _EXEMPT_LINE = re.compile(r"grandfather|exempt|allow-?list|carve-?out|waive|bypass", re.IGNORECASE)
 _CHECK_SCRIPT = re.compile(r"^(?:check|lint|gate|guard|verify|validate)[_-]|[_-](?:check|gate|guard|lint)\.py$")
 _GUARD_STMT = re.compile(r"\b(?:raise|sys\.exit|assert|return\s+(?:False|1)\b|exit\s+[1-9]|fail|refuse)")
+#: The names an unpacking assigns to (`refused, unknown, _ = judge(...)`): naming a result stops nothing, so a
+#: line whose only guard word is there is no guard (nousergon-lib#910 renamed `_` to `standing` in one). Every
+#: other use of the word still counts: a call, a method on it (`refused.append(...)`), a single assignment.
+_UNPACK_TARGETS = re.compile(r"^\s*\w+(?:\s*,\s*\w+)+\s*=(?!=)")
+
+
+def _guards(line: str) -> bool:
+    return bool(_GUARD_STMT.search(_UNPACK_TARGETS.sub("", line)))
 _DELETE = re.compile(
     r"\bdelete-(?:bucket|objects?|table|stack|db-instance|db-cluster|secret|parameters?|function|role"
     r"|role-policy|policy|alarms|log-group|repository|snapshot|user|cluster|backup)\b|\bs3\s+(?:rm|rb)\b"
     r"|\bs3api\s+delete|(?<!:)\bDelete(?:Bucket|Objects?|Table|Secret|DBInstance|LogGroup|Stack)\b"
     r"|\.delete_(?:bucket|objects?|table|secret|stack|db_instance|log_group|parameters?)\("
-    r"|\bDROP\s+(?:TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b|\bDELETE\s+FROM\s+[\w.\"]+\s*(?:;|[\"']|$)|terminate[-_]instances"
+    r"|\bDROP\s+(?:TABLE|SCHEMA|DATABASE)\b|\bTRUNCATE\b(?!\s+ON\b)|\bDELETE\s+FROM\s+[\w.\"]+\s*(?:;|[\"']|$)|terminate[-_]instances"
     r"|\bpush\s+(?:--force|-f)\b|force_destroy|\bsync\b.*\s--delete\b")
+
+
+def _delete_tail(line: str) -> str:
+    """A line from its first delete match to its end, spaces trimmed; empty when it has no delete."""
+    match = _DELETE.search(line)
+    return line[match.start():].strip() if match else ""
 
 
 #: An added `if:` skips the step or job it sits on, so it is red line 3 only when that step or job is a
@@ -772,12 +833,22 @@ def exemptions(c: Change, added: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _loosening_lines(path: str, lines: list[str]) -> list[str]:
+    if _is_node_test(path):
+        return [ln for ln in lines if _SKIPS_NODE_TEST.search(_NODE_STRING_OR_COMMENT.sub(" ", ln))]
+    return [ln for ln in lines if _LOOSEN.search(ln)]
+
+
 def _loosening(c: Change, added: list[str]) -> list[str]:
-    """The added lines that skip or ignore a check. A skip in a Python test that the same change adds takes
-    nothing away; one in a fixture, helper or `conftest.py` can reach tests that were there before."""
-    hits = [a for a in added if _LOOSEN.search(a)]
+    """The added lines that skip or ignore a check. A skip in a Python or Node test that the same change adds
+    takes nothing away; one in a fixture, helper or `conftest.py` can reach tests that were there before."""
+    hits = _loosening_lines(c.path, added)
     name = PurePosixPath(c.path).name
-    if not hits or not is_test(c.path) or not name.endswith(".py") or name == "conftest.py":
+    if not is_test(c.path):
+        return hits
+    if _is_node_test(c.path):
+        return [] if c.status == "added" else hits
+    if not name.endswith(".py") or name == "conftest.py":
         return hits
     if c.status == "added":
         return []
@@ -872,7 +943,7 @@ def _trading(c: Change, scope: Scope) -> list[Finding]:
 
 
 def _check_script(c: Change, scope: Scope) -> list[Finding]:
-    gone = [r.strip() for r in _removed_code(c) if _GUARD_STMT.search(r)] if c.status != "removed" else []
+    gone = [r.strip() for r in _removed_code(c) if _guards(r)] if c.status != "removed" else []
     return [Finding(3, c.path, "check-statement-removed", gone[0])] if gone else []
 
 
@@ -1010,8 +1081,8 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
     scope = Scope.of(repo, policy, authority)
     # Each removed line offsets one identical addition anywhere in this commit.
     removed_loosen = Counter(
-        line.strip() for c in changes if not is_doc(c.old_path or c.path)
-        for line in code_lines(c.old_path or c.path, c.removed) if _LOOSEN.search(line)
+        line.strip() for c in changes if not is_doc(path := c.old_path or c.path)
+        for line in _loosening_lines(path, code_lines(path, c.removed))
     )
     for c in changes:
         found, names, content = _actual(c, scope)
@@ -1021,7 +1092,10 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         added = code_lines(c.path, c.added)
         loosens = _loosening(c, added)
         if not is_test(c.path):
-            dels = [a.strip() for a in added if _DELETE.search(a)]
+            added_dels = [line for line in acting_lines(c.path, c.added) if _DELETE.search(line)]
+            removed_dels = Counter(
+                tail for line in acting_lines(c.old_path or c.path, c.removed) if (tail := _delete_tail(line)))
+            dels = [line.strip() for line in _not_readded(added_dels, removed_dels, _delete_tail, consume=True)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
             iam_calls = [a.strip() for a in added if re.search(r"\baws\s+iam\s+(?:put|attach|create|update-assume)", a)]
@@ -1031,10 +1105,11 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
             if exempt:
                 out.append(Finding(3, c.path, "exemption-added", exempt[0]))
             out += _kv_findings(c)
+            out += _secret_findings(c) if c.path not in policy.secret_lists else []
         loose = list(_not_readded(
             loosens, removed_loosen, str.strip, consume=True
         ))
-        if c.status != "added":
+        if c.status != "added" and not _is_node_test(c.path):
             loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a)))
         if loose:
             out.append(Finding(3, c.path, "check-skipped", loose[0].strip()))
@@ -1056,14 +1131,26 @@ def lines_of(findings: Iterable[Finding]) -> list[int]:
 
 
 _TRAILER = re.compile(r"^[ \t]*Red-line[ \t]*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+#: A pull request's `Merge:` line, also as a list item, a quote or a heading.
+_MERGE = re.compile(r"^[^\nA-Za-z]*Merge[*_`]*[ \t]*:[*_`]*(.*)$", re.IGNORECASE | re.MULTILINE)
+_BY_ITSELF = re.compile(r"[\s*_`]*(?:auto|agent)", re.IGNORECASE)
+_NAMED = re.compile(r"red[ -]lines?[ :]*((?:[1-5]\b(?:[\s,&+/]|and\b)*)+)", re.IGNORECASE)
+
+
+def left_to_a_person(message: str) -> list[str]:
+    """What each `Merge:` line says that leaves the merge to a person: every one that doesn't start with `auto` or
+    `agent`."""
+    return [said.strip() for said in cast("list[str]", _MERGE.findall(message)) if not _BY_ITSELF.match(said)]
 
 
 def declared(message: str) -> set[int]:
-    """Red lines a `Red-line:` trailer declares. A trailer naming no digit 1-5 counts as 3 (fail
-    closed: the author said it is on a red line)."""
+    """The red lines that a change's own text says it is on: a `Red-line:` trailer, or a `Merge:` line that leaves
+    the merge to a person (`Merge: owner, red line 1 (a new key)`). One that names no digit 1-5 counts as 3 (fail
+    closed: the author said that somebody has to decide)."""
     out: set[int] = set()
-    for group in _TRAILER.findall(message):
+    said: list[str] = _TRAILER.findall(message)
+    said += [" ".join(_NAMED.findall(line)) for line in left_to_a_person(message)]
+    for group in said:
         nums = {int(n) for n in re.findall(r"[1-5]", group)}
         out |= nums or {3}
     return out
-
