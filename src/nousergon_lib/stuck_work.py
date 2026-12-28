@@ -26,7 +26,7 @@ own word: ``copy_info`` in a database, ``generated_utc`` or ``ran_at`` in JSON. 
 
 A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``,
 ``what`` and ``since`` for everything that waits; a row counts as stuck once ``hours`` have passed since then. Where
-``since`` is null, it is the item's last known date, or when a run first saw it: ``seen.json`` keeps that.
+``since`` is null or still to come, it is the item's last known date, or when a run first saw it: ``seen.json`` keeps that.
 ``rows.json`` holds the stuck ones, the longest wait first::
 
     {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
@@ -212,7 +212,9 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
     for kind, rows in found.items():
         for row in rows:
             item = cast("str", row["item"])
-            since = row["since"] or first.get((kind, item), now.isoformat())
+            since = row["since"]
+            if not since or datetime.fromisoformat(since) > now:
+                since = first.get((kind, item), now.isoformat())
             seen.append({"kind": kind, "item": item, "since": since})
             began = datetime.fromisoformat(since)
             hours = (now - began).total_seconds() / 3600
