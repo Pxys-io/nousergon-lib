@@ -200,19 +200,42 @@ def test_an_occasion_on_the_day_in_progress_is_not_counted(host: FakeHost) -> No
 def test_a_journal_that_cannot_be_read_is_an_error(host: FakeHost) -> None:
     host.begins = None
     host.shown = shown(calendar=("*-*-* 06:00:00",))
-    with pytest.raises(ValueError, match="journal does not reach back"):
+    with pytest.raises(ValueError, match="journal holds none"):
         success_share.timer_days("a.timer", False, T0, T0 + DAY, T0 + DAY)
 
 
-def test_a_journal_that_begins_after_the_first_day_is_an_error(host: FakeHost) -> None:
-    start = T0
-    expression = "*-*-* 06:00:00"
-    host.begins = start + timedelta(seconds=1)
-    host.shown = shown(calendar=(expression,))
-    host.calendars[expression] = [T0 + timedelta(days=day, hours=6) for day in range(30)]
-    host.entries = []
-    with pytest.raises(ValueError, match="journal does not reach back"):
-        success_share.timer_days("a.timer", False, start, start + DAY, start + DAY)
+def test_a_journal_that_begins_after_the_days_read_is_an_error_and_not_a_quiet_week(host: FakeHost) -> None:
+    host.begins = T0 + DAY
+    host.shown = shown(calendar=("*-*-* 06:00:00",))
+    with pytest.raises(ValueError, match="journal holds none"):
+        success_share.timer_days("a.timer", False, T0, T0 + DAY, T0 + 2 * DAY)
+
+
+@pytest.mark.parametrize("schedule", [{"calendar": ("hourly",)}, {"monotonic": (("OnUnitActive", "1h"),)}])
+def test_the_first_day_of_a_new_disk_does_not_stay_unmeasured_for_the_whole_window(host: FakeHost, schedule: dict) -> None:
+    host.begins = T0 + DAY + 12 * HOUR + 10 * MINUTE  # the first timer starts two hours later, once its product is installed
+    host.shown = shown(**schedule)
+    host.calendars["hourly"] = [T0 + hour * HOUR for hour in range(24 * 9)]
+    host.entries = [part for hour in range(38, 48) if hour != 40 for part in run(hour * HOUR + timedelta(seconds=5), "good", f"r{hour}")]
+    _, days = success_share.timer_days("a.timer", False, T0, T0 + 2 * DAY, T0 + 2 * DAY)
+    assert days == {D[1]: Counts(due=10, good=9, whole=False)}
+
+
+@pytest.mark.parametrize("schedule", [{"calendar": ("hourly",)}, {"monotonic": (("OnUnitActive", "1h"),)}])
+def test_starts_missing_after_the_journals_first_day_are_not_hidden_by_a_late_first_run(host: FakeHost, schedule: dict) -> None:
+    host.begins = T0 + 12 * HOUR
+    host.shown = shown(**schedule)
+    host.calendars["hourly"] = [T0 + hour * HOUR for hour in range(24 * 9)]
+    host.entries = [part for hour in range(36, 48) for part in run(hour * HOUR + timedelta(seconds=5), "good", f"r{hour}")]
+    _, days = success_share.timer_days("a.timer", False, T0, T0 + 2 * DAY, T0 + 2 * DAY)
+    assert days == {D[0]: Counts(due=12, whole=False), D[1]: Counts(due=24, good=12)}
+
+
+def test_a_timer_that_never_starts_on_a_new_disk_is_missing_from_the_first_hour(host: FakeHost) -> None:
+    host.begins = T0 + 12 * HOUR
+    host.shown = shown(calendar=("hourly",))
+    host.calendars["hourly"] = [T0 + hour * HOUR for hour in range(24 * 9)]
+    assert success_share.timer_days("a.timer", False, T0, T0 + DAY, T0 + DAY)[1] == {D[0]: Counts(due=12, whole=False)}
 
 
 @pytest.mark.parametrize(("load", "unit"), [("masked", "a.service"), ("loaded", None)], ids=["not-loaded", "no-unit"])

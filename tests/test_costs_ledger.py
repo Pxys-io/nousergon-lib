@@ -22,7 +22,16 @@ from pydantic import ValidationError
 from nousergon_lib.costs.ledger import config as cfg
 from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
-from nousergon_lib.costs.ledger.lines import Line, credit_split, fell_from, line_forecast, trend_daily, trend_line
+from nousergon_lib.costs.ledger.lines import (
+    Line,
+    aws_export_through,
+    credit_split,
+    fell_from,
+    line_forecast,
+    spend_document_lines,
+    trend_daily,
+    trend_line,
+)
 from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, daily_spend, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
@@ -882,6 +891,87 @@ def test_budgets_come_from_the_config_never_the_source(world: tuple[FakeS3, Fake
     run(ledger(tmp, s3, db))
     rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
     assert rows["vendor_a"]["budget_usd"] == 40.0  # the monitor said 999.0
+
+
+def test_aws_budgets_come_from_the_capability_file_and_expire_with_it(tmp_path: Path) -> None:
+    """One home for an AWS budget: a second copy, or a temporary allocation left in after its end, is refused or gone."""
+    raw = settings().model_dump(mode="json")
+    raw["aws"] |= {
+        "monthly_budget_usd": None,
+        "services": {"Example Compute": {"stopped": True}},
+        "budgets_file": "capability.yaml",
+    }
+    services: dict[str, object] = {
+        "Example Compute": {
+            "monthly_budget_usd": 40.0,
+            "temporary_allocation": {"monthly_budget_usd": 55.5, "expires": "2026-03-31"},
+        },
+        "Example Storage": {"monthly_budget_usd": 3.25},
+    }
+    capability = {
+        "check_id": "example",
+        "checks_bucket": BUCKET,
+        "cadence_minutes": 60,
+        "grace_minutes": 5,
+        "enforcement": {"loop_calls_per_day": 1000, "alert_cycle_days": 2},
+        "services": services,
+        "capability_gate": {},
+    }
+    path = tmp_path / "ledger.yaml"
+    path.write_text(json.dumps(raw))
+    (tmp_path / "capability.yaml").write_text(json.dumps(capability))
+
+    aws = cfg.load(path, date(2026, 3, 31)).aws
+    assert {k: v.monthly_budget_usd for k, v in aws.services.items()} == {
+        "Example Compute": 55.5,
+        "Example Storage": 3.25,
+    }
+    assert aws.monthly_budget_usd == 58.75
+    assert aws.services["Example Compute"].stopped
+    after = cfg.load(path, date(2026, 4, 1)).aws
+    assert after.services["Example Compute"].monthly_budget_usd == 40.0
+    assert after.monthly_budget_usd == 43.25
+
+    raw["aws"]["services"]["Exampel Storage"] = {"stopped": True}
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="no budget in budgets_file"):
+        cfg.load(path)
+    raw["aws"]["services"] = {"Example Compute": {"monthly_budget_usd": 40.0}}
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="no AWS budget is stated here"):
+        cfg.load(path)
+
+
+def test_a_providers_temporary_budget_ends_by_itself(tmp_path: Path) -> None:
+    raw = settings().model_dump(mode="json")
+    raw["providers"]["vendor_a"]["temporary_allocation"] = {"monthly_budget_usd": 90.0, "expires": "2026-03-31"}
+    path = tmp_path / "ledger.yaml"
+    path.write_text(json.dumps(raw))
+    assert cfg.load(path, date(2026, 3, 31)).providers["vendor_a"].monthly_budget_usd == 90.0
+    assert cfg.load(path, date(2026, 4, 1)).providers["vendor_a"].monthly_budget_usd == 40.0
+    del raw["providers"]["vendor_a"]["monthly_budget_usd"]
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="needs the budget that follows it"):
+        cfg.load(path)
+
+
+def test_a_metered_line_without_a_stated_budget_carries_the_spend_monitors() -> None:
+    document = {
+        "period": "2026-03",
+        "providers": [
+            {
+                "key": "metered",
+                "last_read": {"at": "2026-03-19T23:30:00+00:00", "mtd_cost_usd": 4.0, "budget_usd": 25.0},
+            }
+        ],
+    }
+
+    def budget(spec: cfg.LineSpec) -> float | None:
+        ((line, _),) = spend_document_lines(document, "2026-03", {"metered": spec})
+        return line.budget_usd
+
+    assert budget(cfg.LineSpec()) == 25.0
+    assert budget(cfg.LineSpec(monthly_budget_usd=10.0)) == 10.0
 
 
 # ----------------------------------------------------------------------------- forecast
@@ -2117,52 +2207,59 @@ def _aws_days(line_id: str, through: int, mtd: float) -> list[tuple[object, ...]
     ]
 
 
+def _stale_and_through(rows: list[dict[str, object]]) -> dict[str, tuple[bool, object]]:
+    return {
+        str(r["line_id"]): (r["status"] == "stale", r["data_through"])
+        for r in rows
+        if str(r["line_id"]).startswith("aws:")
+    }
+
+
 def test_an_aws_service_that_left_a_fresh_billing_export_is_not_stale() -> None:
     """The incident: a service renamed in the export kept its old line, stale for weeks at $0."""
     stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
-    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
-    gone = rows["aws:Example Stream"]
-    assert gone["status"] != "stale" and gone["data_through"] == "2026-03-09"
-    assert rows["aws:Example Compute"]["status"] != "stale"
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10), aws_through=date(2026, 3, 9))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (False, "2026-03-09"),
+        "aws:Example Compute": (False, "2026-03-09"),
+    }
 
 
-def test_aws_lines_are_stale_when_the_billing_export_itself_is_old() -> None:
-    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 4, 12.0)
-    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
-    assert rows["aws:Example Stream"]["status"] == "stale"
-    assert rows["aws:Example Compute"]["status"] == "stale"
-
-
-def test_a_replacement_export_that_moves_the_cutoff_back_leaves_older_lines_stale() -> None:
-    """An export through day 9 is replaced by one through day 4: no line may borrow the old day 9."""
+def test_aws_lines_take_an_old_export_cutoff_even_when_their_own_rows_run_later() -> None:
+    """A replacement export through day 4: no line may keep the day 9 an earlier export gave it."""
     stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
-    later = list(stored[-1])
-    later[3], later[10] = date(2026, 3, 11), date(2026, 3, 4)  # read on the 11th, through the 4th
-    later[9] = datetime(2026, 3, 11, 23, tzinfo=UTC)
-    stored.append(tuple(later))
-    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 11))}
-    assert rows["aws:Example Stream"]["status"] == "stale"
-    assert rows["aws:Example Stream"]["data_through"] == "2026-03-04"
-    assert rows["aws:Example Compute"]["status"] == "stale"
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10), aws_through=date(2026, 3, 4))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (True, "2026-03-04"),
+        "aws:Example Compute": (True, "2026-03-04"),
+    }
 
 
-def test_an_aws_reading_without_a_cutoff_extends_no_line() -> None:
-    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 4, 12.0)
-    newest = list(stored[-1])
-    newest[3], newest[10] = date(2026, 3, 10), None  # the export had no complete day
-    newest[9] = datetime(2026, 3, 10, 23, tzinfo=UTC)
-    stored.append(tuple(newest))
+def test_without_an_export_cutoff_each_aws_line_keeps_its_own() -> None:
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (True, "2026-03-03"),
+        "aws:Example Compute": (False, "2026-03-09"),
+    }
+
+
+def test_the_cutoff_is_the_current_documents_not_the_stored_rows() -> None:
+    """Rows equal but for their read time are not rewritten, so the stored rows cannot tell which export
+    is newest: the cutoff comes from the document this run read."""
+    doc = {"totals": {"through": "2026-03-04"}}
+    assert aws_export_through(doc) == date(2026, 3, 4)
+    assert aws_export_through({"totals": {}}) is None
+    assert aws_export_through({}) is None
+
+
+def test_a_fallen_line_carries_its_last_good_forecast_so_the_total_has_one() -> None:
+    """The incident: one provider's bad read made the whole month's forecast unknown on the cost page."""
+    stored = provider_days("vendor_a", {8: 8.0, 9: 9.0, 10: 0.0})
+    fallen = list(stored[-1])
+    fallen[6] = fallen[12] = None  # the bad read gave no forecast either
+    stored[-1] = tuple(fallen)
     rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
-    assert rows["aws:Example Stream"]["status"] == "stale"
-
-
-def test_a_replacement_export_read_the_same_day_moves_the_cutoff_back_too() -> None:
-    """A second read on the 10th replaces an export through day 9 with one through day 4."""
-    stored = _aws_days("aws:Example Stream", 9, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
-    replaced = list(stored[-1])  # Compute's row of the 10th, read again later that day
-    replaced[9] = datetime(2026, 3, 10, 23, 30, tzinfo=UTC)
-    replaced[10] = date(2026, 3, 4)
-    stored[-1] = tuple(replaced)
-    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
-    for line in ("aws:Example Compute", "aws:Example Stream"):
-        assert rows[line]["status"] == "stale" and rows[line]["data_through"] == "2026-03-04"
+    assert rows["vendor_a"]["status"] == "stale" and rows["vendor_a"]["forecast_usd"] == 30.0
+    assert rows[TOTAL_ID]["forecast_usd"] == 30.0
+    assert "short of today" in str(rows[TOTAL_ID]["note"])

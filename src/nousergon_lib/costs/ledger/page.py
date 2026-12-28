@@ -212,6 +212,8 @@ def page_rows(
     today: date | None = None,
     credits: Mapping[str, LineSpec] | None = None,
     missing: Sequence[tuple[str, str]] = (),
+    *,
+    aws_through: date | None = None,
 ) -> list[Row]:
     """The page's rows from the stored month: each line's newest reading, its paid month to date,
     paid forecast and paid spend per day, then a total row and an AWS subtotal row in front.
@@ -228,16 +230,11 @@ def page_rows(
     for r in stored:
         by_line.setdefault(str(r[LINE]), []).append(r)
     # The AWS billing export is one document for every service: a service that stops appearing in an export
-    # that keeps arriving has had no new charges, and one still in it is as fresh as the export: every AWS line
-    # runs to the newest export's own cutoff, earlier or later than its own rows.
-    # Only the newest read counts, by its read time, so a replacement export that moves the cutoff back moves
-    # every line back with it, the same day or later; a read without a cutoff extends nothing.
-    aws_rows = [r for r in stored if str(r[PROVIDER]) == "aws"]
-    newest_read = max((cast(datetime, r[READ_AT]) for r in aws_rows), default=None)
-    aws_through = max(
-        (t for r in aws_rows if r[READ_AT] == newest_read and isinstance(t := r[THROUGH], date)),
-        default=None,
-    )
+    # that keeps arriving has had no new charges, and one still in it is as fresh as the export. So every AWS
+    # line runs to ``aws_through``, the cutoff of the export this run read, earlier or later than its own rows:
+    # a replacement export that moves the cutoff back moves every line back with it. It comes from the
+    # document, not the stored rows: a row equal but for its read time is not rewritten, so the stored rows
+    # cannot tell which export is the newest. Without a cutoff each line keeps its own.
     rows: list[Row] = []
     for line_id, recs in by_line.items():
         recs = sorted(recs, key=lambda r: cast(date, r[DAY]))
@@ -266,6 +263,14 @@ def page_rows(
             mtd = _paid(gross, credit, has_credit)
             good_through = good_row[THROUGH]
             through = good_through if isinstance(good_through, date) else good[0]
+            # A fallen read with no forecast takes the good day's, so the total still has a forecast.
+            # The row stays stale, and the total names it as short of today.
+            good_gross = num(good_row[FORECAST])
+            good_paid = (
+                num(good_row[PAID_FORECAST]) if (has_credit or good_row[PAID_FORECAST] is not None) else good_gross
+            )
+            if forecast is None and good_paid is not None:
+                gross_forecast, forecast = good_gross, good_paid
         row = _row(
             line_id,
             str(last[PROVIDER]),

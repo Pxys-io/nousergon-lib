@@ -300,6 +300,12 @@ def providers_through(doc: Mapping[str, object], monitor: Mapping[str, object] |
     return min(as_of, read).astimezone(UTC).date() if read is not None else as_of.astimezone(UTC).date()
 
 
+def aws_export_through(doc: Mapping[str, object]) -> date | None:
+    """The last complete day of the AWS billing export the document carries, or None when it has none."""
+    totals = doc.get("totals")
+    return day_of(cast(Mapping[str, object], totals).get("through")) if isinstance(totals, Mapping) else None
+
+
 def lines_from(
     doc: Mapping[str, object], today: date, budgets: Mapping[str, LineSpec], provider_through: date | None = None
 ) -> list[Line]:
@@ -312,7 +318,7 @@ def lines_from(
     totals = doc.get("totals")
     empty: Mapping[str, object] = {}
     tot = cast(Mapping[str, object], totals) if isinstance(totals, Mapping) else empty
-    aws_days, aws_through = num(tot.get("complete_days")), day_of(tot.get("through"))
+    aws_days, aws_through = num(tot.get("complete_days")), aws_export_through(doc)
     out: list[Line] = []
     for raw in cast(list[object], doc.get("services") or []):
         if not isinstance(raw, Mapping):
@@ -395,7 +401,8 @@ def spend_document_lines(
     document: Mapping[str, object] | None, period: str, budgets: Mapping[str, LineSpec]
 ) -> list[tuple[Line, datetime]]:
     """Metered lines from a ``nousergon_lib.spend`` document: each row's last good reading of this
-    month, and when it was read. A row with no reading this month is a gap, never zero."""
+    month, and when it was read. A row with no reading this month is a gap, never zero. A line whose
+    settings state no budget carries the one the spend monitor read it against."""
     if document is None or document.get("period") != period:
         return []
     out: list[tuple[Line, datetime]] = []
@@ -419,7 +426,7 @@ def spend_document_lines(
                     key,
                     key,
                     spec.label or str(r.get("label") or key),
-                    spec.monthly_budget_usd,
+                    num(lr.get("budget_usd")) if spec.monthly_budget_usd is None else spec.monthly_budget_usd,
                     mtd,
                     None,
                     (day - day.replace(day=1)).days,
