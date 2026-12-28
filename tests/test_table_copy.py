@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -52,3 +53,24 @@ def test_a_reader_gets_every_value_or_the_whole_old_copy_and_never_half_a_new_on
     # The second table of the copy can't be read, so the first is not shown either.
     assert run("INSERT INTO shown.cost DEFAULT VALUES; CREATE VIEW shown.fails AS SELECT 1 / (count(*) - 7) AS a FROM shown.cost") == "unknown"
     assert read("SELECT count(*) FROM cost") == [(6,)] and read("SELECT copied_at FROM copy_info") == made
+
+
+@mock_aws
+def test_the_list_is_of_the_same_moment_as_the_copy_and_a_wrong_query_is_not_read_as_an_empty_list(
+        server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import psycopg2
+
+    monkeypatch.setenv("DATABASE_URL", server)
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=BUCKET)
+    with closing(psycopg2.connect(server)) as conn, conn, conn.cursor() as cursor:
+        cursor.execute("CREATE SCHEMA work; CREATE TABLE work.job AS SELECT 'router' AS name, 'error' AS state")
+    query = tmp_path / "rows.sql"
+
+    def run(sql: str) -> tuple[str, object]:
+        query.write_text(sql)
+        [verdict] = table_copy.measure("work", BUCKET, "table-copy", True, datetime.now(timezone.utc), query)
+        return verdict.state, json.loads(s3.get_object(Bucket=BUCKET, Key="ops/checks/table-copy/rows.json")["Body"].read())["rows"]
+
+    assert run("SELECT name AS item, state FROM job") == ("ok", [{"item": "router", "state": "error"}])
+    assert run("SELECT nothing FROM job") == ("unknown", [{"item": "router", "state": "error"}])
