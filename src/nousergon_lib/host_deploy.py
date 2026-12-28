@@ -960,15 +960,15 @@ def _finite_json_float(value: str) -> float:
 
 
 def _too_deep(value: object, limit: int = 1000) -> bool:
-    stack = [(value, 1)]
+    stack: list[tuple[object, int]] = [(value, 1)]
     while stack:
         current, depth = stack.pop()
         if depth > limit:
             return True
         if isinstance(current, dict):
-            stack.extend((child, depth + 1) for child in current.values())
+            stack.extend((child, depth + 1) for child in cast(dict[str, object], current).values())
         elif isinstance(current, list):
-            stack.extend((child, depth + 1) for child in current)
+            stack.extend((child, depth + 1) for child in cast(list[object], current))
     return False
 
 
@@ -997,10 +997,11 @@ def _declared_checks(tree: Path, declaration: Path, tracked: Sequence[str]) -> t
     if not isinstance(document, list):
         return None, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
     slugs: set[str] = set()
-    for entry in document:
-        if not isinstance(entry, dict) or not isinstance(entry.get("slug"), str):
+    for entry in cast(list[object], document):
+        slug = cast(dict[str, object], entry).get("slug") if isinstance(entry, dict) else None
+        if not isinstance(slug, str):
             return None, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
-        slugs.add(cast(str, entry["slug"]))
+        slugs.add(slug)
     return slugs, None
 
 
