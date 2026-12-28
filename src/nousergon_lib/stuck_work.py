@@ -23,8 +23,9 @@ A source that ends in ``.sqlite`` (:mod:`nousergon_lib.table_copy` makes one) is
 Any other is JSON, and its list ``rows`` (or the one that ``list`` names) becomes a table of that name with one column,
 ``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed.
 
-A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``, ``what`` and ``since`` for
-everything that waits; a row counts as stuck once ``hours`` have passed since then. Where ``since`` is null, it is when a run first saw the item, which ``seen.json`` keeps.
+A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``,
+``what`` and ``since`` for everything that waits; a row counts as stuck once ``hours`` have passed since then. Where
+``since`` is null, it is the item's last known date, or when a run first saw it: ``seen.json`` keeps that.
 ``rows.json`` holds the stuck ones, the longest wait first::
 
     {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
@@ -59,7 +60,7 @@ from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.run_check import Measurement, run_check, store_rows
 
-COLUMNS = {"item", "what", "since"}
+COLUMNS = ["item", "since", "what"]
 #: The kind of a row that names a source the run could not use.
 BLIND = "blind"
 
@@ -154,9 +155,12 @@ def find(sources: Mapping[str, tuple[Source, bytes]], sql: str) -> list[dict[str
             attach(db, name, source, body, Path(folder))
         cursor = db.execute(sql)
         names = [cast("str", column[0]) for column in cursor.description or ()]
-        if set(names) != COLUMNS:
+        if sorted(names) != COLUMNS:
             raise ValueError("a finder must return item, what and since")
-        return [dict(zip(names, cast("tuple[str | None, ...]", row), strict=True)) for row in cursor]
+        rows = [dict(zip(names, cast("tuple[object, ...]", row), strict=True)) for row in cursor]
+    if any(not isinstance(value, str) and (value is not None or name == "item") for row in rows for name, value in row.items()):
+        raise ValueError("a finder must return text, and an item in every row")
+    return cast("list[dict[str, str | None]]", rows)
 
 
 def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measurement]:
@@ -190,8 +194,7 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
         for row in rows:
             item = cast("str", row["item"])
             since = row["since"] or first.get((kind, item), now.isoformat())
-            if not row["since"]:
-                seen.append({"kind": kind, "item": item, "since": since})
+            seen.append({"kind": kind, "item": item, "since": since})
             began = datetime.fromisoformat(since)
             hours = (now - began).total_seconds() / 3600
             if kind == BLIND or hours >= config.finders[kind].hours:

@@ -105,6 +105,14 @@ def test_an_item_without_a_date_counts_from_when_it_was_first_seen_and_anew_afte
     assert run(s3, later=2.2) == ("ok", [])
 
 
+def test_an_item_that_loses_its_date_keeps_its_age(s3: S3, tmp_path: Path) -> None:
+    components(s3, tmp_path, router="ok")
+    reviews(s3, ("old", 5))
+    assert run(s3) == ("ok", [("review", "old", 5.0)])
+    put(s3, "review-wait/rows.json", b'{"rows": [{"url": "old", "title": "a change"}]}')
+    assert run(s3, later=1) == ("ok", [("review", "old", 6.0)])
+
+
 def test_a_source_that_is_missing_or_old_is_named_and_its_items_keep_their_age(s3: S3, tmp_path: Path) -> None:
     components(s3, tmp_path, router="error")
     assert run(s3) == ("attention", [("blind", "review-wait/rows.json", 0.0)])
@@ -132,9 +140,11 @@ def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_lis
     reviews(s3, ("old", 1.5))
     components(s3, tmp_path)
     _ = run(s3)
-    wrong = config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": "SELECT row->>'url' AS item FROM reviews"}})
-    with pytest.raises(ValueError, match="must return"):
-        _ = run(s3, settings=wrong)
+    url, rest = "row->>'url' AS item", "NULL AS since FROM reviews"
+    for sql in (f"SELECT {url}, {rest}", f"SELECT 'x' AS item, {url}, 'x' AS what, {rest}", f"SELECT {url}, x'00' AS what, {rest}",
+                f"SELECT NULL AS item, 'x' AS what, {rest}"):
+        with pytest.raises(ValueError, match="must return"):
+            _ = run(s3, settings=config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": sql}}))
     assert [row["item"] for row in listed(s3)] == ["old"]
 
 
