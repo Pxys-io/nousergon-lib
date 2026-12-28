@@ -30,6 +30,12 @@ closed, neither     ``waiting`` for proof
 not found           ``waiting``: cannot be found, unless it was done or dropped
 ==================  ============================================================================================
 
+With ``review_label`` and ``reviewer`` in the settings, an open, non-draft pull request that carries the label and
+whose newest commit the reviewer has not judged waits for ``a review``, at the later of the label and that commit; an
+approval waits for ``its merge``, and a change request is ``in progress`` with the pull request's author. A
+``Waiting for:`` comment by a member still wins when it is newer. With ``review_hours``, the verdict names every item
+that has waited longer, oldest first.
+
 An issue of ``track_repository`` can't be done while a sub-issue of it is open. Closing comments are those from an hour
 before the close onwards. Only comments by a member of the organization or an app count. A reopened issue needs new
 proof: nothing from before it was last reopened ends it again. What came first is read from GitHub's order of the
@@ -61,7 +67,8 @@ out of both counts.
 
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, an item disagrees with GitHub, or a claim record cannot be read or is more than an hour old. A failed
-record does not change the state of an issue that only it holds. The other measurements carry the day's figures. A run
+record does not change the state of an issue that only it holds. The other measurements carry the day's figures,
+including the open reviews and the age of the oldest one in hours. A run
 that can't read everything fails and writes nothing.
 
 It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata) and, with ``--publish``,
@@ -94,6 +101,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.pg_schema import create_schema
+from nousergon_lib.redline.approval import VOTES, reviews_of
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
@@ -105,9 +113,12 @@ if TYPE_CHECKING:
 IN_PROGRESS, WAITING, DONE, DROPPED = "in progress", "waiting", "done", "dropped"
 ENDED = frozenset({DONE, DROPPED})
 NEW_OWNER, PROOF, SUB_ISSUES, MISSING = "a new owner", "proof", "its open sub-issues", "cannot be found"
+A_REVIEW, ITS_MERGE = "a review", "its merge"
+REVIEW_OPEN, REVIEW_PASS, REVIEW_FAIL = "open", "pass", "fail"
 #: An item that waits for one of these is closed on GitHub, or not there.
 NOT_OPEN = frozenset({PROOF, SUB_ISSUES, MISSING})
-EXPECTED = ("books", "started", "in_progress", "waiting", "done", "dropped", "oldest_open_days", "proven_percent")
+EXPECTED = ("books", "started", "in_progress", "waiting", "done", "dropped", "oldest_open_days", "proven_percent",
+            "open_reviews", "oldest_review_hours")
 MAX_AGE = timedelta(hours=1)
 #: Read again on the next run: GitHub's lists can lag its events.
 OVERLAP = timedelta(minutes=10)
@@ -175,7 +186,7 @@ SELECT (at AT TIME ZONE 'UTC')::date AS day, repo, coalesce(track, '') AS track,
 FROM nousergon.issue_move GROUP BY 1, 2, 3;
 CREATE OR REPLACE VIEW {schema}.issue_pass AS SELECT run_id, read_to, finished_at FROM nousergon.issue_pass"""
 CURRENT = """SELECT DISTINCT ON (item) item, seq, repo, number, kind, track, to_state, waits_for, owner, until, evidence,
-  pulls, at, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started
+  pulls, at, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started, event_id
 FROM nousergon.issue_move ORDER BY item, seq DESC"""
 INSERT = """INSERT INTO nousergon.issue_move
   (item, seq, repo, number, kind, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
@@ -254,6 +265,15 @@ class Settings(BaseModel):
     claim_records: tuple[ClaimRecord, ...] = ()
     #: The author whose share of each day's merged pull requests is written, and what is left out of it.
     share: Share | None = None
+    #: The label that asks for a review; without it and ``reviewer``, no review is read.
+    review_label: str | None = Field(default=None, validation_alias=AliasChoices(
+        "review_label", "asked_by", "review_asked_by", "review_request_label"))
+    #: The login whose vote is the review; without it and ``review_label``, no review is read.
+    reviewer: str | None = Field(default=None, validation_alias=AliasChoices(
+        "reviewer", "review_login", "reviewer_login"))
+    #: Hours after which an open review is a finding; None: no review is ever late.
+    review_hours: int | None = Field(default=None, ge=0, validation_alias=AliasChoices(
+        "review_hours", "hours", "review_after_hours", "review_max_hours", "review_limit_hours"))
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -486,6 +506,17 @@ class Stand:
     evidence: str | None = None
 
 
+@dataclass(frozen=True)
+class ReviewStand:
+    """What the configured reviewer said about a pull request's newest commit."""
+
+    state: str
+    at: datetime
+    head: str
+    url: str
+    author: str
+
+
 def _claims(claim: Claim | Sequence[Claim] | None) -> list[Claim]:
     if claim is None:
         return []
@@ -558,7 +589,8 @@ def _holding(item: Thing, pulls: Sequence[Thing], claims: Sequence[Claim],
 
 
 def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Sequence[Claim] | None,
-          begun: Sequence[Event], proof: Thing | None, settings: Settings, now: datetime) -> Stand:
+          begun: Sequence[Event], proof: Thing | None, settings: Settings, now: datetime,
+          reviews: Mapping[Key, ReviewStand] | None = None) -> Stand:
     """Where an item is now. ``pulls`` are the pull requests that name it, ``proof`` the merged one that a
     ``Proof:`` line gives, ``begun`` its starts: at least one."""
     if not item.is_open:
@@ -570,12 +602,32 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     ended_ids = {f"claim:{one.owner}@{one.since.isoformat()}" for one in claims if one.ended is not None}
     holder = holder or (next((start.who for start in reversed(begun)
                               if start.who and start.id not in ended_ids), None) if held else None)
+    candidates = list(live)
+    if item.is_pull and item.is_open and all(pull.key != item.key for pull in candidates):
+        candidates.append(item)
+    known = [(pull, reviews[pull.key]) for pull in candidates if reviews and pull.key in reviews]
+    opened = [(pull, review) for pull, review in known if review.state == REVIEW_OPEN]
+    chosen = min(opened, key=lambda found: (found[1].at, str(found[0].key))) if opened else (
+        max(known, key=lambda found: (found[1].at, found[0].created, str(found[0].key))) if known else None)
+    requested = max(begun[-1].at, chosen[1].at) if chosen else begun[-1].at
     for comment in reversed(past.comments):
         if waits := WAITS.search(comment.body):
-            if comment.at > begun[-1].at:
+            if comment.at > requested:
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
                              as_date(waits["until"]), comment.url)
             break
+    if chosen:
+        pull, review = chosen
+        if review.state == REVIEW_OPEN:
+            return Stand(WAITING, review.at, f"review@{review.head}", A_REVIEW, holder, evidence=review.url)
+        if review.state == REVIEW_PASS:
+            return Stand(WAITING, review.at, f"review@{review.head}", ITS_MERGE, holder, evidence=review.url)
+        active = max(item.updated, *(one.updated for one in live), active_claim.since if active_claim else item.updated,
+                     review.at)
+        quiet_at = active + timedelta(hours=settings.quiet_hours)
+        if now >= quiet_at:
+            return Stand(WAITING, quiet_at, f"quiet@{active.isoformat()}", NEW_OWNER)
+        return Stand(IN_PROGRESS, review.at, f"review@{review.head}", owner=review.author, evidence=review.url)
     if not held:
         ends = [*begun, *past.others, *(Event(f"{pull.id}:closed", pull.closed, None) for pull in pulls if pull.closed),
                 *(Event(f"claim:{one.owner}@{one.since.isoformat()}:ended", one.ended, one.owner)
@@ -608,6 +660,8 @@ class Row:
     at: datetime
     #: When its first row says that it started.
     started: datetime
+    #: The event that wrote this row, when it is known.
+    event_id: str | None = None
 
     def place(self) -> tuple[object, ...]:
         return self.key, self.track, self.state, self.waits_for, self.owner, self.until, self.evidence, self.pulls
@@ -629,10 +683,15 @@ def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | No
                      first.at)
         made.append(Move(before, "pool", first.id))
         if to.state == IN_PROGRESS:
+            if to.event_id.startswith("review@"):
+                after = replace(before, owner=to.owner, evidence=to.evidence, at=max(before.at, to.at),
+                                event_id=to.event_id)
+                return [Move(after, "pool", to.event_id)]
             return [Move(replace(before, owner=to.owner, evidence=to.evidence), "pool", first.id)]
     after = Row(item_id, before.seq + 1, key, kind, track, to.state, to.waits_for, to.owner, to.until, to.evidence,
-                pulls, max(before.at, to.at), before.started)
-    if after.place() != before.place():
+                pulls, max(before.at, to.at), before.started, to.event_id)
+    if after.place() != before.place() or (
+            to.event_id.startswith("review@") and to.event_id != before.event_id):
         made.append(Move(after, before.state, to.event_id))
     return made
 
@@ -644,6 +703,10 @@ class GitHub:
         self._read: Callable[[str], tuple[object, str]] = read or (lambda path: api_json("GET", path, token))
         self._token: str = token
         self.reads: int = 0
+
+    def get(self, path: str) -> tuple[object, str]:
+        self.reads += 1
+        return self._read(path)
 
     def pages(self, path: str) -> Iterator[Json]:
         while path:
@@ -749,6 +812,75 @@ def read_lists(github: GitHub, repos: Sequence[str], since: datetime | None, set
     return reading
 
 
+def _review_requested(github: GitHub, repo: str, pull: Json, asked_by: str) -> datetime:
+    """When GitHub was asked for the review on the pull request's newest commit."""
+    number, branch = cast("int", pull["number"]), _json(pull["head"])
+    head = cast("str", branch["sha"])
+    pushes, _ = github.get(f"/repos/{repo}/activity?per_page=100&ref="
+                           f"{urllib.parse.quote('refs/heads/' + cast('str', branch['ref']), safe='')}")
+    pushed = [cast("str", push["timestamp"]) for push in cast("list[Json]", pushes) if push.get("after") == head]
+    if not pushed:
+        raise LookupError(f"{repo}#{number}: GitHub names no push of its newest commit")
+    asked = [cast("str", event["created_at"]) for event in github.pages(
+        f"/repos/{repo}/issues/{number}/events?per_page=100")
+        if event.get("event") == "ready_for_review"
+        or (event.get("event") == "labeled" and _json(event.get("label")).get("name") == asked_by)]
+    return max(map(datetime.fromisoformat, [cast("str", pull["created_at"]), pushed[0], *asked]))
+
+
+def _review_state(reviews: Iterable[object], head: str, reviewer: str) -> tuple[str, object | None]:
+    votes = [review for review in reviews
+             if (user := getattr(review, "user", None)) is not None and user.login == reviewer
+             and getattr(review, "state", None) in VOTES]
+    last = votes[-1] if votes else None
+    if last is None or getattr(last, "commit_id", None) != head:
+        return REVIEW_OPEN, last
+    if getattr(last, "state", None) == "APPROVED":
+        return REVIEW_PASS, last
+    if getattr(last, "state", None) == "CHANGES_REQUESTED":
+        return REVIEW_FAIL, last
+    return REVIEW_OPEN, last
+
+
+def read_reviews(github: GitHub, repos: Sequence[str], settings: Settings,
+                 pool: ThreadPoolExecutor) -> dict[Key, ReviewStand]:
+    """What the configured reviewer said about each labelled, open, non-draft pull request of ``repos``."""
+    label, reviewer = settings.review_label, settings.reviewer
+    if label is None or reviewer is None:
+        return {}
+
+    def pulls(repo: str) -> list[tuple[str, Json]]:
+        return [(repo, pull) for pull in github.pages(f"/repos/{repo}/pulls?state=open&per_page=100")]
+
+    found = [one for some in pool.map(pulls, repos) for one in some]
+
+    def one(found_pull: tuple[str, Json]) -> tuple[Key, ReviewStand] | None:
+        repo, pull = found_pull
+        if pull.get("draft"):
+            return None
+        labels = [cast("str", _json(label).get("name")) for label in cast("list[object]", pull.get("labels") or [])]
+        if label not in labels:
+            return None
+        author = cast("str", _json(pull.get("user")).get("login") or "")
+        if author in settings.ignored_authors:
+            return None
+        head = _json(pull.get("head"))
+        sha, ref = head.get("sha"), head.get("ref")
+        if not isinstance(sha, str) or not isinstance(ref, str):
+            return None
+        number = cast("int", pull["number"])
+        state, last = _review_state(reviews_of(github.get, repo, number), sha, reviewer)
+        if state == REVIEW_OPEN:
+            at = _review_requested(github, repo, pull, label)
+        else:
+            submitted = getattr(last, "submitted_at", None) if last is not None else None
+            at = (_time(submitted) or _time(pull.get("updated_at")) or _time(pull.get("created_at"))
+                  or datetime.now(timezone.utc))
+        return Key(repo.lower(), number), ReviewStand(state, at, sha, cast("str", pull.get("html_url") or ""), author)
+
+    return {key: review for result in pool.map(one, found) if result is not None for key, review in (result,)}
+
+
 def _track(item: Thing, settings: Settings) -> str | None:
     if item.repo_name == settings.track_repository and item.sub_issues:
         return str(item.key)
@@ -768,6 +900,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     archive is followed to its new place as usual. Nothing in an archived repository starts.
     """
     reading = read_lists(github, repos, since, settings, pool)
+    reviews = read_reviews(github, repos, settings, pool)
+    reviews_on = settings.review_label is not None and settings.reviewer is not None
     shut = {repo.lower() for repo in archived}
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
@@ -790,7 +924,8 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     def untouched(row: Row, one: Thing | None) -> bool:
         """Whether a waiting item can only stand where it stood: it, its pull requests and its claim are as they were."""
         if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or any(
-                pull.updated >= since for pull in reading.naming.get(row.key, {}).values()):
+                pull.updated >= since for pull in reading.naming.get(row.key, {}).values()) or (
+                reviews_on and row.waits_for not in NOT_OPEN):
             return False
         closed = row.waits_for in NOT_OPEN
         if one is None:  # in no list, as expected of one that was closed or gone before the last run
@@ -881,7 +1016,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, item_claims, begun, proof, settings, now)
+            to = stand(item, past, named, item_claims, begun, proof, settings, now, reviews)
         if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
             to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
                        evidence=f"https://github.com/{item.key.repo}")
@@ -1023,14 +1158,14 @@ def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings,
 
 
 _Current = tuple[str, int, str, int, str, "str | None", str, "str | None", "str | None", "date | None", "str | None", "list[str]",
-                 datetime, datetime]
+                 datetime, datetime, str]
 
 
 def current(cursor: Cursor) -> dict[str, Row]:
     cursor.execute(CURRENT)
     return {item: Row(item, seq, Key(repo, number), kind, track, state, waits_for, owner, until, evidence, tuple(pulls),
-                      at, started)
-            for item, seq, repo, number, kind, track, state, waits_for, owner, until, evidence, pulls, at, started
+                      at, started, event_id)
+            for item, seq, repo, number, kind, track, state, waits_for, owner, until, evidence, pulls, at, started, event_id
             in cast("list[_Current]", cursor.fetchall())}
 
 
@@ -1139,10 +1274,14 @@ def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
     states = Counter(row.state for row in rows.values())
     unproven = sum(row.waits_for == PROOF for row in rows.values())
     ages = [(now - row.started).total_seconds() / 86400 for row in rows.values() if row.state not in ENDED]
+    reviews = [(max(0.0, (now - row.at).total_seconds() / 3600), row)
+               for row in rows.values() if row.state == WAITING and row.waits_for == A_REVIEW]
     ended = states[DONE] + unproven
     return {"started": len(rows), "in_progress": states[IN_PROGRESS], "waiting": states[WAITING], "done": states[DONE],
             "dropped": states[DROPPED], "oldest_open_days": round(max(ages, default=0), 1),
-            "proven_percent": round(100 * states[DONE] / ended, 1) if ended else 100}
+            "proven_percent": round(100 * states[DONE] / ended, 1) if ended else 100,
+            "open_reviews": len(reviews),
+            "oldest_review_hours": round(max((age for age, _ in reviews), default=0.0), 1)}
 
 
 def measure(settings: Settings, check_id: str, console_schema: str, bucket: str, publish: bool,
@@ -1195,6 +1334,15 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
+    late_reviews = sorted(
+        ((max(0.0, (now - row.at).total_seconds() / 3600), row) for row in rows.values()
+         if row.state == WAITING and row.waits_for == A_REVIEW and settings.review_hours is not None
+         and (now - row.at).total_seconds() / 3600 > settings.review_hours),
+        key=lambda found: (-found[0], str(found[1].key)))
+    review_detail = (
+        f"{len(late_reviews)} waited more than {settings.review_hours} hours for a review: "
+        f"{', '.join(str(row.key) for _, row in late_reviews)}"
+        if late_reviews else f"longest wait {counts['oldest_review_hours']:g} hours")
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,
                       "repositories": len(covered), "reads": github.reads, "moves": len(made), **counts,
                       "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
@@ -1212,7 +1360,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                            f"{github.reads} requests",
                     observed_at=ended, max_age=MAX_AGE, final_at=now),
         *(Measurement(key=key, state="ok", detail=f"{value:g}", value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
-          for key, value in counts.items())]
+          for key, value in counts.items() if key != "oldest_review_hours"),
+        Measurement(key="oldest_review_hours", state="attention" if late_reviews else "ok",
+                    detail=review_detail, value=counts["oldest_review_hours"], observed_at=ended, max_age=MAX_AGE,
+                    final_at=now)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
