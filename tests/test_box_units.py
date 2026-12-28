@@ -107,13 +107,14 @@ def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.
              "started_by": ["example-job.timer"], "invocation_id": None, "since": None,
              "changed": "2023-11-14T22:13:25+00:00", "last_trigger": None, "cpu_seconds": 1.0,
              "avg_cpu_share_pct": None, "last_run_seconds": 5.0, "memory_current_bytes": None,
-             "memory_peak_bytes": None, "tasks": None, "restarts": 0},
+             "memory_peak_bytes": None, "tasks": None, "restarts": 0, "started": "2023-11-14T22:13:20+00:00"},
             {"unit": "example-worker@one.service", "kind": "service", "template": "example-worker@.service",
              "active_state": "active", "sub_state": "running", "result": "success", "enabled_state": "enabled",
              "started_by": ["example-worker.timer"], "invocation_id": "0123456789abcdef0123456789abcdef",
              "since": "2023-11-14T22:13:20+00:00", "changed": "2023-11-14T22:13:21+00:00", "last_trigger": None,
              "cpu_seconds": 20.0, "avg_cpu_share_pct": 5.0, "last_run_seconds": None,
-             "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "tasks": 3, "restarts": 0},
+             "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "tasks": 3, "restarts": 0,
+             "started": "2023-11-14T22:13:20+00:00"},
         ],
         "cpu_last_hour": [], "cpu_readings": [],
     }
@@ -464,41 +465,70 @@ class NoSuchKey(Exception):
     """As botocore names it."""
 
 
-def test_a_job_that_burns_a_cpu_in_every_run_is_found_and_not_only_seen_by_hand(
-    host: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """2026-12-27: an install used 40 minutes of CPU an hour in runs of 30 minutes, for three hours, and no check named it."""
-    held: dict[str, bytes] = {}
+class CpuHost:
+    """A host with one job and one exempt worker, read every few minutes into a pretended bucket."""
 
-    class S3:
-        def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
-            if Key not in held:
-                raise NoSuchKey
-            return {"Body": SimpleNamespace(read=lambda: held[Key])}
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.monkeypatch = monkeypatch
+        self.held: bytes | None = None
+        self.down = False
+        self.config = box_units.Config.model_validate(CONFIG.model_dump(exclude_none=True) | {
+            "cadence_minutes": 15, "cpu": {"seconds_per_hour": 1800, "exempt": ["example-worker@*"]}})
+        monkeypatch.setattr(box_units, "importlib", SimpleNamespace(import_module=lambda _: SimpleNamespace(client=lambda _: self)))
 
-        def put_object(self, *, Key: str, Body: bytes, **_: object) -> None:
-            held[Key] = Body
+    def get_object(self, **_: object) -> dict[str, object]:
+        if self.down:
+            raise TimeoutError
+        if self.held is None:
+            raise NoSuchKey
+        return {"Body": SimpleNamespace(read=lambda: self.held)}
 
-    monkeypatch.setattr(box_units, "importlib", SimpleNamespace(import_module=lambda _: SimpleNamespace(client=lambda _: S3())))
-    config = box_units.Config.model_validate(CONFIG.model_dump(exclude_none=True) | {
-        "cadence_minutes": 15, "cpu": {"seconds_per_hour": 1800, "exempt": ["example-worker@*"]}})
+    def put_object(self, *, Body: bytes, **_: object) -> None:
+        self.held = Body
 
-    def read(minute: int, job_run: str, job_seconds: int, worker_seconds: int) -> box_units.Measurement:
+    def read(self, minute: int, job_run: str, job_seconds: int, worker_seconds: int = 20, started: int = 0) -> box_units.Measurement:
         job = FINISHED.replace("InvocationID=", f"InvocationID={job_run}").replace("CPUUsageNSec=1", f"CPUUsageNSec={job_seconds}")
+        job = job.replace("ExecMainStartTimestamp=@1700000000", f"ExecMainStartTimestamp=@{1700000000 + 60 * started}")
         worker = RUNNING.replace("CPUUsageNSec=20", f"CPUUsageNSec={worker_seconds}")
-        recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", worker + "\n\n" + job)
-        *_, cpu = box_units.measure(config, NOW + timedelta(minutes=minute), publish=True)
-        _ = capsys.readouterr()
+        recorded(self.monkeypatch, "example-worker@one.service\nexample-job.service", "", worker + "\n\n" + job)
+        *_, cpu = box_units.measure(self.config, NOW + timedelta(minutes=minute), publish=True)
         return cpu
 
-    # The job had used 9,000 s before the first reading, and starts again between minutes 15 and 45.
-    states = [read(*reading) for reading in (
+
+def test_a_job_that_burns_a_cpu_in_every_run_is_found_and_not_only_seen_by_hand(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-27: an install used 40 minutes of CPU an hour in runs of 30 minutes, for three hours, and no check named it."""
+    box = CpuHost(monkeypatch)
+    # The job had used 9,000 s before the first reading, and starts again between minutes 15 and 30.
+    states = [box.read(*reading) for reading in (
         (0, "a", 9000, 9000), (15, "a", 9900, 10800), (30, "b", 300, 12600), (45, "b", 1000, 14400), (60, "b", 1000, 16200), (75, "b", 1000, 18000))]
     assert [cpu.state for cpu in states] == ["ok", "ok", "ok", "attention", "attention", "ok"]
     assert "example-job.service used 1900 s" in states[3].detail
     assert "worker" not in states[3].detail
-    [document] = [json.loads(body) for body in held.values()]
-    assert document["cpu_last_hour"][:2] == [{"unit": "example-worker@one.service", "seconds": 7200.0}, {"unit": "example-job.service", "seconds": 1000.0}]
+    document = json.loads(box.held or b"")
+    assert document["cpu_last_hour"] == [{"unit": "example-worker@one.service", "seconds": 7200.0}, {"unit": "example-job.service", "seconds": 1000.0}]
     assert len(document["cpu_readings"]) == 4
-    held[next(iter(held))] = b"{"
-    assert read(90, "b", 1000, 18000).state == "unknown"
+
+
+def test_a_storage_failure_does_not_wipe_the_hour_already_read(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = CpuHost(monkeypatch)
+    _ = box.read(0, "a", 100), box.read(15, "a", 1900)
+    box.down = True
+    assert box.read(30, "a", 1900).state == "unknown"
+    box.down = False
+    assert box.read(45, "a", 2000).detail.startswith("example-job.service used 1900 s")
+    box.held = b"{"  # but a broken document is replaced, or the check would never recover
+    assert box.read(60, "a", 2000).state == "unknown"
+    assert box.read(75, "a", 2000).state == "ok"
+
+
+def test_runs_that_systemd_gives_no_id_are_told_apart_by_their_start(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = CpuHost(monkeypatch)
+    assert [box.read(0, "", 2000, started=0).state, box.read(15, "", 2000, started=0).state, box.read(30, "", 2000, started=16).state] == [
+        "ok", "ok", "attention"]
+
+
+def test_what_was_used_during_an_outage_is_not_taken_for_the_last_hour(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = CpuHost(monkeypatch)
+    _ = box.read(0, "a", 100)
+    assert box.read(180, "a", 3700).state == "ok"
+    assert box.read(195, "a", 5600).state == "attention"
