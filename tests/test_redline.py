@@ -558,6 +558,31 @@ def test_an_irreversible_delete_is_red_line_4() -> None:
     assert lines(change("decommission.d/x.yaml", "", "state: executing", status="added")) == [4]
 
 
+def test_a_delete_whose_line_changed_before_it_is_not_new() -> None:
+    assert lines(change("scripts/x.py", 'boto3.client("s3").delete_object(', "client.delete_object(")) == []
+
+
+def test_a_new_delete_still_stops() -> None:
+    assert lines(change("scripts/x.py", "", "client.delete_object(")) == [4]
+    assert lines(change("scripts/x.py", "client.delete_object(",
+                        "client.delete_object(\nclient.delete_object(")) == [4]
+    assert lines(change("scripts/a.py", "client.delete_object(", ""),
+                 change("scripts/b.py", "", "client.delete_object(")) == [4]
+    assert lines(change("scripts/x.py", "s3.delete_object(Bucket=a)", "s3.delete_object(Bucket=b)")) == [4]
+
+
+def test_a_word_in_a_node_test_is_no_skipped_check() -> None:
+    line = "['commit', '--no-verify']"
+    assert lines(change("test/x.test.ts", "", line, status="added")) == []
+    assert lines(change("test/x.test.ts", "", line)) == []
+    assert lines(change("src/x.ts", "", line)) == [3]
+
+
+def test_a_skipped_node_test_is_red_line_3() -> None:
+    for added in ("it.skip(", "test.only(", "describe.todo(", "{ skip: true }"):
+        assert lines(change("test/x.test.ts", "", added)) == [3]
+
+
 def test_a_budget_raised_or_added_is_red_line_5() -> None:
     assert lines(change("config/budgets.yaml", "monthly_usd: 20", "monthly_usd: 40")) == [5]
     assert lines(change("config/budgets.yaml", "", "  gemini_budget_usd: 15")) == [5]
