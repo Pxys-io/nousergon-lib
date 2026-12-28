@@ -663,8 +663,9 @@ class GitHub:
                 page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
-            given += len(page)
-            yield from cast("list[Json]", page)
+            items = cast("list[Json]", page)
+            given += len(items)
+            yield from items
             following = re.search(r'<([^>]+)>; rel="next"', link)
             path = following[1] if following else ""
         # A search gives at most 1,000 results, and says so only by its count.
