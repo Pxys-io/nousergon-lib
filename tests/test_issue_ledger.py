@@ -69,6 +69,7 @@ class World:
         self.asked: list[str] = []
         self.children: dict[int, list[dict[str, Any]]] = {}
         self.plans: list[list[dict[str, Any]]] = []
+        self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
         self.shares: list[list[dict[str, Any]]] = []
         self.incomplete = False
@@ -126,7 +127,7 @@ class World:
             def within(when: str) -> bool:
                 return start <= when <= end
         repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
-        phrases = [phrase.lower() for phrase in re.findall(r'-\"([^\"]*)\" in:title', query)]
+        phrases = [phrase.lower() for phrase in re.findall(r'NOT "([^"]*)"', query)]
         author = re.search(r"\bauthor:(\S+)", query)
         found = []
         for item in self.items.values():
@@ -210,7 +211,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"rows": world.plans, "merged": world.merges, "share": world.shares}[name].append(rows)
+        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -289,6 +290,9 @@ def test_an_issue_moved_out_of_a_repository_just_before_its_archive_starts_again
         assert ledger.run()["books"].state == "ok"
         assert ledger.items() == {"b#9": ("in progress", None, None)}
     assert ledger.ask("SELECT count(DISTINCT item), count(*) FILTER (WHERE to_state = 'dropped') FROM nousergon.issue_move") == [(1, 0)]
+    # Its path keeps the moves made before the transfer, under the key it has now.
+    assert {row["item"] for row in world.paths[-1]} == {"b#9"}
+    assert [row["seq"] for row in world.paths[-1]] == list(range(1, len(world.paths[-1]) + 1))
 
 
 def test_an_issue_whose_only_pull_request_was_abandoned_long_ago_is_lost(world: World, ledger: Ledger) -> None:
@@ -510,6 +514,9 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
          "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
          "no_finish_line": 0}]
+    # Each plan item's whole path, for the console's one-click view of it.
+    assert [(row["seq"], row["from"], row["to"], row["waits_for"]) for row in world.paths[-1] if row["item"] == "b#1"] == [
+        (1, "pool", "in progress", None), (2, "in progress", "waiting", "the vendor")]
     ledger.run(hours=24 * 7)
     assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
 
@@ -547,7 +554,7 @@ def test_the_share_of_a_day_counts_what_was_left_out(world: World, ledger: Ledge
     queries = [urllib.parse.unquote(path.partition("?q=")[2].partition("&")[0])
                for path in world.asked if path.startswith("/search/issues?") and path.endswith("&per_page=1")]
     span = "2026-12-01T00:00:00Z..2026-12-01T23:59:59Z"
-    base = f'org:example is:pr merged:{span} -repo:example/old -"skip me" in:title'
+    base = f'org:example is:pr merged:{span} -repo:example/old NOT "skip me" in:title'
     assert base in queries
     assert f"{base} author:app/some-bot" in queries
     rows = world.shares[-1]
