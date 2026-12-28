@@ -9,7 +9,7 @@ transaction reads it all, and the table ``copy_info`` says which (``copied_at``,
 ``ops/checks/<check id>/<schema>.sqlite`` only when it is complete, so a reader never sees half a copy, and after a failed
 run the old one, which says its age.
 
-``--rows-sql`` names a file with one query for the finished copy. What it returns is stored beside the copy as
+``--rows-sql`` names a YAML file whose ``sql`` is one query for the finished copy. What it returns is stored beside the copy as
 ``rows.json`` (:func:`nousergon_lib.run_check.store_rows`), for a reader that wants one list and no SQL, such as a job
 that starts an agent only when the list has something new.
 
@@ -42,6 +42,7 @@ from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
+from nousergon_lib.yaml_strict import safe_load_unique
 
 #: The module's fixed name in ``pg_stat_activity``.
 COMPONENT = "table-copy"
@@ -122,7 +123,7 @@ def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetim
             if publish:
                 cast("_S3", importlib.import_module("boto3").client("s3")).upload_file(str(file), bucket, key)
             if rows_sql is not None:
-                found = listed(file, rows_sql.read_text(encoding="utf-8"))
+                found = listed(file, cast("dict[str, str]", safe_load_unique(rows_sql.read_text(encoding="utf-8")))["sql"])
                 store_rows(check_id, found, bucket=bucket, now=now, publish=publish)
                 detail += f", {len(found)} rows listed"
         state = "ok"
@@ -140,7 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--check-id", required=True)
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
-    _ = parser.add_argument("--rows-sql", type=Path, help="file with a query for the finished copy, stored as rows.json")
+    _ = parser.add_argument("--rows-sql", type=Path, help="YAML file with an sql query for the copy, stored as rows.json")
     _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)

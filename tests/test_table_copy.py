@@ -65,10 +65,10 @@ def test_the_list_is_of_the_same_moment_as_the_copy_and_a_wrong_query_is_not_rea
     s3.create_bucket(Bucket=BUCKET)
     with closing(psycopg2.connect(server)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("CREATE SCHEMA work; CREATE TABLE work.job AS SELECT 'router' AS name, 'error' AS state")
-    query = tmp_path / "rows.sql"
+    query = tmp_path / "rows.yaml"
 
     def run(sql: str) -> tuple[str, object]:
-        query.write_text(sql)
+        query.write_text(f"sql: {sql}")
         [verdict] = table_copy.measure("work", BUCKET, "table-copy", True, datetime.now(timezone.utc), query)
         return verdict.state, json.loads(s3.get_object(Bucket=BUCKET, Key="ops/checks/table-copy/rows.json")["Body"].read())["rows"]
 
