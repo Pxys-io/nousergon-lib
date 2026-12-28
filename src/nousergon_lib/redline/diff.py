@@ -173,8 +173,10 @@ def _removed_code(c: Change) -> Iterator[str]:
 
 
 def is_test(path: str) -> bool:
+    """By the names that pytest, and Node's and the usual TypeScript test runners, look for."""
     p = PurePosixPath(path)
-    return "tests" in p.parts or p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py"
+    return "tests" in p.parts[:-1] or p.parts[:1] == ("test",) and len(p.parts) > 1 or p.name == "conftest.py" \
+        or re.fullmatch(r"test_.*|.*_test\.py|.+\.(?:test|spec)\.[cm]?[jt]sx?", p.name) is not None
 
 
 def is_doc(path: str) -> bool:

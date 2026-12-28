@@ -564,6 +564,14 @@ def test_a_budget_raised_or_added_is_red_line_5() -> None:
     assert lines(change("config/budgets.yaml", "monthly_usd: 40", "monthly_usd: 20")) == []
 
 
+@pytest.mark.parametrize(("path", "red"), [
+    ("test/spend.ts", []), ("web/spend.test.tsx", []), ("src/spend.spec.mjs", []),
+    ("src/test/spend.ts", [5]), ("src/spend.ts", [5]), ("src/latest.ts", [5]), ("test", [5]),
+])
+def test_an_amount_in_a_typescript_test_is_no_raised_budget(path: str, red: list[int]) -> None:
+    assert lines(change(path, "monthly_usd: 20,", "monthly_usd: 40,")) == red
+
+
 def test_a_red_line_trailer_always_counts_and_a_bare_one_is_red_line_3() -> None:
     assert rl.declared("fix\n\nRed-line: 1, 3") == {1, 3}
     assert rl.declared("fix\n\nred-line: yes") == {3}

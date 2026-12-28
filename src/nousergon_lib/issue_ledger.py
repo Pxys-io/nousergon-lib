@@ -45,12 +45,19 @@ its own schema by name and column.
 **The plan.** ``rows.json``, next to the check's verdict, has one row for each track that is open or closed within
 ``PLAN_KEEPS``, with its counts, and one for each of its sub-issues, in the track's order, with the ledger's state of it. A sub-issue
 that is not on the ledger is ``not started``; if it was closed it is ``dropped`` when GitHub says "not planned", and
-else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``. A track's ``rank`` is its place
+else ``waiting`` for proof. Each sub-issue lists what blocks it (``blocked_by``), from GitHub's issue dependencies,
+with whether each blocker is still open. Every author's track counts, also one in ``ignored_authors``. A track's
+``rank`` is its place
 in the ``priorities`` file; it is null for a track the file leaves out, and for every track when the file can't be read,
 which also puts the books out of balance so that an unknown order never reads as no order.
 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
+
+**Each day's share.** With ``share`` in the settings, ``share.json``, next to it, has one row for each of the last 14
+days in the configured time zone, newest first, with the day, how many pull requests of the organization were merged
+that day, and how many of those the configured author merged. Repositories and title phrases in the settings are left
+out of both counts.
 
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, an item disagrees with GitHub, or a claim record cannot be read or is more than an hour old. A failed
@@ -75,10 +82,11 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -191,6 +199,34 @@ class ClaimRecord(BaseModel):
     key: str = Field(min_length=1)
 
 
+class Share(BaseModel):
+    """The author whose share of each day's merged pull requests is written."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: A GitHub login as its search takes it, such as ``app/some-bot``.
+    author: str = Field(min_length=1)
+    #: Repository names without the organization, left out of both counts.
+    left_out_repos: tuple[str, ...] = ()
+    #: Phrases left out of both counts when they appear in a title.
+    left_out_titles: tuple[str, ...] = ()
+    zone: str = "UTC"
+
+    @field_validator("left_out_repos", "left_out_titles", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: object) -> object:
+        return () if value is None else value
+
+    @field_validator("zone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        try:
+            _ = ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("zone: unknown zone") from None
+        return value
+
+
 class Settings(BaseModel):
     """The private file named by ``--config``."""
 
@@ -220,6 +256,8 @@ class Settings(BaseModel):
     claims: tuple[str, ...] = ()
     #: Records in the check's bucket of issues that a program has taken, each with the owner to show and its key.
     claim_records: tuple[ClaimRecord, ...] = ()
+    #: The author whose share of each day's merged pull requests is written, and what is left out of it.
+    share: Share | None = None
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -320,6 +358,8 @@ class Thing:
     names: frozenset[Key]
     #: Whether its text says when it is done.
     finish_line: bool
+    #: How many issues GitHub's dependencies say block it, open or closed.
+    blocked_by: int = 0
 
     @property
     def kind(self) -> str:
@@ -358,7 +398,8 @@ def thing(payload: Json) -> Thing:
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
         sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked,
-        finish_line=bool(_FINISH.search(body)))
+        finish_line=bool(_FINISH.search(body)),
+        blocked_by=cast("int", _json(payload.get("issue_dependencies_summary")).get("total_blocked_by", 0)))
 
 
 @dataclass(frozen=True)
@@ -629,6 +670,17 @@ class GitHub:
         # A search gives at most 1,000 results, and says so only by its count.
         if isinstance(total, int) and given < total:
             raise ValueError(f"GitHub's search gave {given} of its {total} results")
+
+    def count(self, query: str) -> int:
+        """How many items a search finds, in one request that asks for no items."""
+        self.reads += 1
+        found, _ = self._read(f"/search/issues?q={urllib.parse.quote(query)}&per_page=1")
+        page = _json(found)
+        total = page.get("total_count")
+        if (page.get("incomplete_results") is not False or not isinstance(total, int)
+                or isinstance(total, bool) or total < 0):
+            raise TypeError("GitHub answered a count request with something else")
+        return total
 
     def one(self, key: Key) -> Thing | None:
         """The issue or pull request, where it is now, or ``None`` when GitHub does not show it."""
@@ -984,6 +1036,28 @@ def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
     return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
 
 
+def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
+    """The merged count and the configured author's count for each of the last 14 days, newest first."""
+    spec = settings.share
+    if spec is None:
+        return []
+    zone = ZoneInfo(spec.zone)
+    today = now.astimezone(zone).date()
+    left_out = "".join(f" -repo:{settings.org}/{name}" for name in spec.left_out_repos)
+    left_out += "".join(f' -"{phrase}" in:title' for phrase in spec.left_out_titles)
+    rows: list[dict[str, object]] = []
+    for back in range(14):
+        day = today - timedelta(days=back)
+        start = datetime.combine(day, time.min, tzinfo=zone).astimezone(timezone.utc)
+        end = (datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone).astimezone(timezone.utc)
+               - timedelta(seconds=1))
+        span = f"{start.strftime('%Y-%m-%dT%H:%M:%SZ')}..{end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        query = f"org:{settings.org} is:pr merged:{span}{left_out}"
+        rows.append({"day": day.isoformat(), "merged": github.count(query),
+                     "author": github.count(f"{query} author:{spec.author}")})
+    return rows
+
+
 def _counts(items: Sequence[Thing], rows: Mapping[str, Row], now: datetime) -> dict[str, int]:
     """A track's open items, those opened and closed in the last seven days, those past the date they wait for, and
     the open ones whose text says no finish line."""
@@ -996,8 +1070,24 @@ def _counts(items: Sequence[Thing], rows: Mapping[str, Row], now: datetime) -> d
             "no_finish_line": sum(not item.finish_line for item in alive)}
 
 
+def blockers(github: GitHub, tracks: Iterable[tuple[Thing, Sequence[Thing]]],
+             pool: ThreadPoolExecutor) -> dict[Key, list[dict[str, object]]]:
+    """What blocks each track item, as GitHub's issue dependencies say, with each blocker's live state."""
+    blocked = [item for _, items in tracks for item in items if item.blocked_by]
+
+    def read(item: Thing) -> list[dict[str, object]]:
+        found = [thing(one) for one in github.pages(
+            f"/repos/{item.key.repo}/issues/{item.key.number}/dependencies/blocked_by?per_page=100")]
+        if len(found) < item.blocked_by:  # GitHub leaves out what the token may not see
+            raise ValueError(f"{item.key} is blocked by {item.blocked_by} issues and {len(found)} can be read")
+        return [{"item": str(one.key), "title": one.title, "url": one.url, "open": one.is_open} for one in found]
+
+    return dict(zip((item.key for item in blocked), pool.map(read, blocked), strict=True))
+
+
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
-         now: datetime, ranks: Mapping[int, int] | None = None) -> list[dict[str, object]]:
+         now: datetime, ranks: Mapping[int, int] | None = None,
+         blocked: Mapping[Key, list[dict[str, object]]] | None = None) -> list[dict[str, object]]:
     """The rows of the console's plan page, which reads them by name. ``rank`` is null when unlisted or unknown."""
     places = {row.key: row for row in rows.values()}
     made: list[dict[str, object]] = []
@@ -1013,7 +1103,7 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
                                 else (DROPPED, None) if item.not_planned else (WAITING, "proof: it was closed without the ledger"))
             made.append({
                 "table": "item", "track": str(track.key), "item": str(item.key), "title": item.title, "url": item.url,
-                "order": order, "state": state, "waits_for": waits_for,
+                "order": order, "state": state, "waits_for": waits_for, "blocked_by": (blocked or {}).get(item.key, []),
                 "owner": row.owner if row else None, "until": row.until.isoformat() if row and row.until else None,
                 "moved_at": (row.at if row else item.closed or item.created).astimezone(timezone.utc).isoformat()})
     return made
@@ -1200,8 +1290,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                                  archived=archived)
         tracks = read_tracks(github, settings, now, pool)
         week = cycle(github, settings, pool)
+        blocked = blockers(github, tracks, pool)
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
+    shares = share(github, settings, now) if settings.share is not None else None
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
@@ -1219,10 +1311,12 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
                       "merged": len(landed),
                       "wrong": wrong}), flush=True)
-    store_rows(check_id, plan(tracks, rows, settings, now, ranks), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
     if settings.cycle_prefix:
         store_rows(check_id, week, bucket=bucket, now=now, publish=publish, name="cycle")
+    if shares is not None:
+        store_rows(check_id, shares, bucket=bucket, now=now, publish=publish, name="share")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [
