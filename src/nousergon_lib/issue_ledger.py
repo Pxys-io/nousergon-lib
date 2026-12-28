@@ -50,6 +50,8 @@ with whether each blocker is still open. Every author's track counts, also one i
 ``rank`` is its place
 in the ``priorities`` file; it is null for a track the file leaves out, and for every track when the file can't be read,
 which also puts the books out of balance so that an unknown order never reads as no order.
+``paths.json`` has every move of each item that is on the plan or that moved within ``PATH_DAYS``, in order, so a
+reader can show an item's whole path from its rows: the states it went through, when, for whom, and what it waited for.
 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
@@ -181,6 +183,17 @@ INSERT = """INSERT INTO nousergon.issue_move
   (item, seq, repo, number, kind, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
    run_id)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+#: Every move of each item that moved within a span, or that is on the plan: the path that the console shows for it.
+#: Each item's whole path is chosen by its permanent id and keyed by where it is now, so a move made before the issue
+#: was transferred stays in the path under the key the plan's rows use.
+PATHS = """WITH place AS (SELECT DISTINCT ON (item) item, repo, number FROM nousergon.issue_move ORDER BY item, seq DESC)
+SELECT p.repo, p.number, m.seq, m.from_state, m.to_state, m.waits_for, m.owner, m.evidence, m.pulls, m.at
+FROM nousergon.issue_move m JOIN place p USING (item)
+WHERE m.item IN (SELECT item FROM nousergon.issue_move WHERE at >= %s)
+   OR (p.repo, p.number) IN (SELECT * FROM unnest(%s::text[], %s::integer[]))
+ORDER BY p.repo, p.number, m.seq"""
+#: How far back a moved item keeps its path in ``paths.json``.
+PATH_DAYS = 30
 #: Items whose rows do not form one chain from the pool.
 BROKEN = """SELECT DISTINCT item FROM (
   SELECT item, seq, from_state, lag(seq, 1, 0) OVER w AS before, lag(to_state, 1, 'pool') OVER w AS ended
@@ -988,7 +1001,9 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     seen: dict[Key, Thing | None] = {}
 
     def track_of(one: Thing) -> Key | None:
-        # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk.
+        # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk. The walk follows parents
+        # through any repository, but a track is what is_track says, the ledger's one definition: an issue of the track
+        # repository with a track label, so a labelled issue elsewhere is a sub-goal, not a track.
         for _ in range(GITHUB_NESTING):
             key = one.parent
             if key is None:
@@ -1108,6 +1123,14 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
                 "owner": row.owner if row else None, "until": row.until.isoformat() if row and row.until else None,
                 "moved_at": (row.at if row else item.closed or item.created).astimezone(timezone.utc).isoformat()})
     return made
+
+
+def paths(moves: Iterable[tuple[object, ...]]) -> list[dict[str, object]]:
+    """Each move of ``PATHS`` as a row of ``paths.json``, keyed by where its item is now, as the plan's rows key it."""
+    return [{"table": "move", "item": str(Key(cast("str", repo), cast("int", number))), "seq": seq, "from": was,
+             "to": to, "waits_for": waits, "owner": owner, "evidence": evidence, "pulls": list(cast("list[str]", pulls)),
+             "at": cast("datetime", at).astimezone(timezone.utc).isoformat()}
+            for repo, number, seq, was, to, waits, owner, evidence, pulls, at in moves]
 
 
 def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings, archived: Iterable[str] = ()) -> list[str]:
@@ -1302,8 +1325,13 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             rows = current(cursor)
             cursor.execute(BROKEN)
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
+            planned = [item.key for _, items in tracks for item in items]
+            cursor.execute(PATHS, (now - timedelta(days=PATH_DAYS), [key.repo for key in planned],
+                                   [key.number for key in planned]))
+            steps = paths(cast("list[tuple[object, ...]]", cursor.fetchall()))
     else:
         rows = {move.row.item: move.row for move in made}
+        steps = []
     wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
@@ -1316,6 +1344,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
     if settings.cycle_prefix:
         store_rows(check_id, week, bucket=bucket, now=now, publish=publish, name="cycle")
+    if connect:
+        store_rows(check_id, steps, bucket=bucket, now=now, publish=publish, name="paths")
     if shares is not None:
         store_rows(check_id, shares, bucket=bucket, now=now, publish=publish, name="share")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
