@@ -181,7 +181,7 @@ def test_a_date_the_record_no_longer_lists_is_kept_and_named(db: Connection) -> 
     stored = store(db, settings(), {"shipru": rows({"days": days})})
     assert stored.kept["shipru"] == [date(2026, 12, 20)]
     assert date(2026, 12, 20) in {d for _, d, *_ in table(db)}
-    assert stored.missing["shipru"] == [date(2026, 12, d) for d in range(21, 24)]
+    assert stored.missing["shipru"] == [date(2026, 12, d) for d in range(20, 24)]
 
 
 def test_a_key_the_record_no_longer_lists_goes(db: Connection) -> None:
@@ -194,7 +194,7 @@ def test_an_empty_record_stores_nothing_and_names_each_date_missing(db: Connecti
     store(db, settings(), {"shipru": rows({"days": [row("2026-12-25")]})})
     stored = store(db, settings(), {"shipru": rows({"days": []})})
     assert len(table(db)) == 1
-    assert stored.missing["shipru"] == [date(2026, 12, 26), date(2026, 12, 27)]
+    assert stored.missing["shipru"] == [date(2026, 12, 25), date(2026, 12, 26), date(2026, 12, 27)]
 
 
 def test_repaired_is_null_when_unknown_and_zero_when_zero(db: Connection) -> None:
@@ -218,6 +218,50 @@ def test_a_plan_share_with_unknown_tokens_is_unknown_not_the_whole_price(db: Con
                             row("2026-12-24", model="plan-model", role="reviewer", sessions=1)]})
     store(db, settings(), {"shipru": loaded})
     assert [paid for *_, paid, _ in table(db)] == [None, None]
+
+
+def test_a_row_with_tokens_but_no_session_count_takes_its_share(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", tokens_in=600, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", sessions=1, tokens_in=400, tokens_out=0)]})
+    store(db, settings(), {"shipru": loaded})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT role, paid_usd FROM console.work_day ORDER BY role")
+        day = Decimal(100) / 31
+        assert cursor.fetchall() == [("reviewer", pytest.approx(day * Decimal("0.4"))),
+                                     ("writer", pytest.approx(day * Decimal("0.6")))]
+
+
+def test_a_corrected_plan_price_reaches_rows_a_source_no_longer_lists(db: Connection) -> None:
+    kept = rows({"days": [row("2026-12-24", model="plan-model", sessions=1, tokens_in=600, tokens_out=0)]})
+    store(db, settings(), {"shipru": kept})
+    cheaper = settings(SHIPRU, ROUTER, plans={"plan-model": {"name": "the-plan", "prices": [
+        {"from": "2026-01-01", "usd_per_month": "62"}]}})
+    router = work_days.priced(cheaper, ROUTER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model",
+                                                       sessions=1, tokens_in=400, tokens_out=0)], TODAY)
+    store(db, cheaper, {"router": router})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sum(paid_usd) FROM console.work_day")
+        assert cursor.fetchone() == (pytest.approx(Decimal(2)),)
+
+
+def test_two_sources_with_one_name_are_refused() -> None:
+    with pytest.raises(ValueError, match="two sources have one name"):
+        settings(SHIPRU, SHIPRU)
+
+
+@pytest.mark.parametrize("field", ["tokens_prompt", "spend_usd"])
+def test_a_negative_router_figure_is_refused(field: str) -> None:
+    record = {"consumer": "gen", "model_served": "model-a", "started_at": "2026-12-25T18:00:00Z", "status": "success",
+              "tokens_prompt": 10, "tokens_cached": 0, "tokens_completion": 1, "spend_usd": 0.1, field: -1}
+    with pytest.raises(RefusedError):
+        work_days.router_rows({"spend_records": [record]}, ZONE, frozenset())
+
+
+def test_many_tiny_router_costs_are_summed_before_rounding() -> None:
+    record = {"consumer": "gen", "model_served": "model-a", "started_at": "2026-12-25T18:00:00Z", "status": "success",
+              "tokens_prompt": 1, "tokens_cached": 0, "tokens_completion": 1, "spend_usd": 0.0000004}
+    [found] = work_days.router_rows({"spend_records": [record] * 1000}, ZONE, frozenset())
+    assert found.cost_microusd == 400
 
 
 def test_a_row_without_sessions_takes_no_share_of_a_plan(db: Connection) -> None:
@@ -250,7 +294,7 @@ def test_a_dry_run_reads_every_source_and_writes_nothing(tmp_path: Path, capsys:
                       Body=gzip.compress(json.dumps(export if day == "27" else {"spend_records": []}).encode()))
     s3.put_object(Bucket=BUCKET, Key=PRAXIS.key, Body=b"")
     found = work_days.measure(settings(SHIPRU, ROUTER, PRAXIS), BUCKET, "work-days", False, NOW)
-    assert [m.state for m in found] == ["ok", "unknown"]
+    assert [(m.key, m.state) for m in found] == [("load", "ok"), ("missing_shipru", "unknown"), ("missing_router", "unknown")]
     printed = json.loads(_json_block(capsys))
     assert {name: len(v) for name, v in printed.items()} == {"shipru": 1, "router": 1, "praxis": 0}
 

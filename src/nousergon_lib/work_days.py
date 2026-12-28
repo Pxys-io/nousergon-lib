@@ -28,9 +28,9 @@ Each source loads in one transaction with the others: its rows of every date it 
 row the source no longer lists goes. A date the table has that the source lists not at all is kept, never deleted,
 and named in the record, so a damaged record can't wipe the history.
 
-The record has two keys. ``load`` is ``ok`` when every source was read and stored, ``unknown`` when one could not be
-(nothing is written then). ``missing`` names each date from a daily source's first stored date to yesterday that has
-no row of it, and is ``attention`` when there is one.
+The record has a key ``load``, ``ok`` when every source was read and stored and ``unknown`` when one could not be
+(nothing is written then), and a key ``missing_<source>`` for each daily source. That one names each date from the
+source's first stored date to yesterday that the source does not list now, and is ``attention`` when there is one.
 
 Dates are calendar days in ``zone`` (Shipru uses the machine's local day; set the same zone). A null in a sum means
 unknown; a figure with nothing to count is 0.
@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, StringConstraints, ValidationError, model_validator
 
 from nousergon_lib.pg_schema import create_schema, transaction
 from nousergon_lib.required_env import required_env
@@ -77,7 +77,6 @@ COUNTS = (
     "lines_added", "lines_removed", "aged_count", "aged_kept_lines", "aged_added_lines",
     "verdicts_pass", "verdicts_fail", "findings",
 )
-EXPECTED = ("load", "missing")
 MAX_AGE = timedelta(hours=2)
 #: The router's export files; the newest one written is read.
 EXPORT = "router-spend-*.json.gz"
@@ -110,17 +109,18 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
 FROM {schema}.work_day"""
 
 #: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
-#: with sessions whose tokens are unknown makes every share of its plan and date unknown. A row that counts no
-#: sessions (the old engine's history) takes no share and stays unknown.
+#: that counts sessions but whose tokens are unknown makes every share of its plan and date unknown. A row with
+#: neither tokens nor sessions (the old engine's history) takes no share and stays unknown. The day's price is the
+#: same for every row of a plan and date: ``store`` sets it from the settings before this runs.
 PLAN_SHARE = """WITH t AS (
-    SELECT source, date, caller, model, role, complexity, kind, repository, sessions IS NULL AS no_sessions,
+    SELECT source, date, caller, model, role, complexity, kind, repository,
            tokens_in + tokens_out AS tokens,
-           sum(tokens_in + tokens_out) FILTER (WHERE sessions IS NOT NULL) OVER (PARTITION BY date, plan) AS plan_tokens,
+           sum(tokens_in + tokens_out) OVER (PARTITION BY date, plan) AS plan_tokens,
            bool_or(sessions IS NOT NULL AND (tokens_in IS NULL OR tokens_out IS NULL))
                OVER (PARTITION BY date, plan) AS unknown_tokens
     FROM {schema}.work_day WHERE payment = 'plan' AND date = ANY(%s))
 UPDATE {schema}.work_day w
-SET paid_usd = CASE WHEN NOT t.no_sessions AND NOT t.unknown_tokens AND t.plan_tokens > 0
+SET paid_usd = CASE WHEN t.tokens IS NOT NULL AND NOT t.unknown_tokens AND t.plan_tokens > 0
                     THEN w.plan_day_usd * t.tokens / t.plan_tokens END
 FROM t WHERE (w.source, w.date, w.caller, w.model, w.role, w.complexity, w.kind, w.repository)
            = (t.source, t.date, t.caller, t.model, t.role, t.complexity, t.kind, t.repository)"""
@@ -131,10 +131,13 @@ _PLACES = ", ".join(["%s"] * len(COLUMNS))
 INSERT = f"INSERT INTO {{schema}}.work_day ({', '.join(COLUMNS)}) VALUES ({_PLACES})"  # noqa: S608 - the module's own names
 DELETE = "DELETE FROM {schema}.work_day WHERE source = %s AND date = ANY(%s)"
 KEPT = "SELECT DISTINCT date FROM {schema}.work_day WHERE source = %s AND NOT date = ANY(%s) ORDER BY date"
-#: Each date from the source's first stored date to yesterday without a row of it.
+#: Each date from the source's first stored date to yesterday that the source does not list now. A date kept from an
+#: earlier run is still missing from the source.
 MISSING = """SELECT d::date FROM generate_series(
     (SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date, interval '1 day') d
-WHERE NOT EXISTS (SELECT 1 FROM {schema}.work_day w WHERE w.source = %s AND w.date = d::date) ORDER BY 1"""
+WHERE NOT d::date = ANY(%s) ORDER BY 1"""
+#: The day's price of one plan, the same for every row of it on that date.
+PLAN_PRICE = "UPDATE {schema}.work_day SET plan_day_usd = %s WHERE payment = 'plan' AND plan = %s AND date = %s"
 
 
 class ApiPrice(BaseModel):
@@ -188,8 +191,19 @@ class Settings(BaseModel):
     own_source_callers: frozenset[str] = frozenset()
     #: Per model-name prefix, its list prices.
     api_prices: Mapping[str, tuple[ApiPrice, ...]] = Field(default_factory=dict)
-    #: Per model-name prefix, the plan it is paid by.
+    #: Per model-name prefix, the plan it is paid by. Prefixes that name the same plan give it the same prices.
     plans: Mapping[str, Plan] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _one_meaning_per_name(self) -> Settings:
+        names = [source.name for source in self.sources]
+        if len(set(names)) != len(names):
+            raise ValueError("two sources have one name")
+        by_name: dict[str, Plan] = {}
+        for plan in self.plans.values():
+            if by_name.setdefault(plan.name, plan) != plan:
+                raise ValueError("one plan name with two lists of prices")
+        return self
 
 
 class DayRow(BaseModel):
@@ -336,6 +350,7 @@ def router_rows(document: object, zone: ZoneInfo, left_out: frozenset[str]) -> l
     if not isinstance(records, list):
         raise RefusedError("the export has no list spend_records")
     sums: dict[tuple[date, str, str], dict[str, int | None]] = {}
+    spent: dict[tuple[date, str, str], Decimal] = {}
     for item in cast("list[object]", records):
         if not isinstance(item, dict):
             raise RefusedError("a spend record that is not an object")
@@ -351,15 +366,28 @@ def router_rows(document: object, zone: ZoneInfo, left_out: frozenset[str]) -> l
         row["sessions"] = cast("int", row["sessions"]) + 1
         for name, given in (("tokens_in", "tokens_prompt"), ("tokens_cached", "tokens_cached"),
                             ("tokens_out", "tokens_completion")):
-            value, total = record.get(given), row[name]
-            row[name] = total + value if isinstance(value, int) and value >= 0 and total is not None else None
+            value, total = _count(record.get(given), given), row[name]
+            row[name] = None if value is None or total is None else total + value
         spend = record.get("spend_usd")
-        if isinstance(spend, int | float) and not isinstance(spend, bool) and spend >= 0:
-            row["cost_microusd"] = cast("int", row["cost_microusd"]) + round(Decimal(str(spend)) * MILLION)
-        else:
+        if spend is None:
             row["unknown_cost_sessions"] = cast("int", row["unknown_cost_sessions"]) + 1
+        elif isinstance(spend, int | float) and not isinstance(spend, bool) and spend >= 0:
+            spent[key] = spent.get(key, Decimal(0)) + Decimal(str(spend))
+        else:
+            raise RefusedError("a spend record with a spend that is negative or not a number")
+    for key, total in spent.items():  # rounded once per row, so many small calls are not lost
+        sums[key]["cost_microusd"] = round(total * MILLION)
     return [DayRow.model_validate({"date": day, "caller": caller, "model": None if model == NONE else model, **counts})
             for (day, caller, model), counts in sorted(sums.items())]
+
+
+def _count(value: object, name: str) -> int | None:
+    """A token count: None when the record has none, refused when it is negative or not a whole number."""
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    raise RefusedError(f"a spend record with {name} negative or not a whole number")
 
 
 def praxis_rows(lines: Iterable[str], zone: ZoneInfo) -> list[DayRow]:
@@ -447,9 +475,10 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     cursor.execute(VIEW.format(schema=schema, counts=", ".join(COUNTS)))
     insert = INSERT.format(schema=schema)
     touched: set[date] = set()
+    listed: dict[str, list[date]] = {}
     result = Stored()
     for name, rows in loaded.items():
-        dates = sorted({row.key[1] for row in rows})
+        dates = listed[name] = sorted({row.key[1] for row in rows})
         touched.update(dates)
         cursor.execute(DELETE.format(schema=schema), (name, dates))
         for row in rows:
@@ -457,11 +486,15 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
                                     row.plan_day_usd, row.paid_usd, row.api_usd, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
+    plans = {plan.name: plan for plan in settings.plans.values()}
+    for day in sorted(touched):
+        for plan in plans.values():
+            cursor.execute(PLAN_PRICE.format(schema=schema), (plan_day_usd(plan, day), plan.name, day))
     cursor.execute(PLAN_SHARE.format(schema=schema), (sorted(touched),))
     for source in settings.sources:
         if not source.daily:
             continue
-        cursor.execute(MISSING.format(schema=schema), (source.name, yesterday, source.name))
+        cursor.execute(MISSING.format(schema=schema), (source.name, yesterday, listed.get(source.name, [])))
         result.missing[source.name] = [cast("date", found) for (found,) in cursor.fetchall()]
     return result
 
@@ -471,13 +504,22 @@ def _dates(found: Sequence[date]) -> str:
     return named + (f" and {len(found) - NAMED} more" if len(found) > NAMED else "")
 
 
+def expected(settings: Settings) -> tuple[str, ...]:
+    """The record's keys: ``load``, and ``missing_<source>`` for each daily source."""
+    return ("load", *(f"missing_{source.name}" for source in settings.sources if source.daily))
+
+
 def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
     run_id = uuid4().hex
     today = now.astimezone(ZoneInfo(settings.zone)).date()
+    missing_keys = expected(settings)[1:]
 
     def stated(key: str, state: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
         step_log(check_id, key, run_id, state=state, detail=detail)
         return Measurement(key=key, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)
+
+    def failed(load: Literal["ok", "unknown"], detail: str, why: str) -> list[Measurement]:
+        return [stated("load", load, detail), *(stated(key, "unknown", why) for key in missing_keys)]
 
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
     loaded: dict[str, list[Row]] = {}
@@ -485,16 +527,14 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
         try:
             loaded[source.name] = priced(settings, source, read_source(s3, bucket, settings, source), today)
         except RefusedError as exc:
-            return [stated("load", "unknown", f"nothing stored: {exc}"), stated("missing", "unknown", "not read")]
+            return failed("unknown", f"nothing stored: {exc}", "not read")
         except Exception as exc:  # noqa: BLE001 - say which source, by the error's type only
-            return [stated("load", "unknown", f"nothing stored: {source.name} not read ({type(exc).__name__})"),
-                    stated("missing", "unknown", "not read")]
+            return failed("unknown", f"nothing stored: {source.name} not read ({type(exc).__name__})", "not read")
     sizes = ", ".join(f"{name} {len(rows)} rows" for name, rows in loaded.items())
     if not publish:
         print(json.dumps({name: [row.as_dict() for row in rows] for name, rows in loaded.items()}, default=str,
                          indent=1), flush=True)
-        return [stated("load", "ok", f"nothing stored: a dry run; {sizes}"),
-                stated("missing", "unknown", "not read: a dry run")]
+        return failed("ok", f"nothing stored: a dry run; {sizes}", "not read: a dry run")
     import psycopg2
 
     try:
@@ -502,20 +542,21 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
             result = store(cursor, settings, loaded, today - timedelta(days=1), now)
     except psycopg2.Error as exc:
         why = exc.pgcode or type(exc).__name__
-        return [stated("load", "unknown", f"nothing stored: {why}"), stated("missing", "unknown", f"not read: {why}")]
-    for name, days in result.kept.items():
-        if days:
-            step_log(check_id, "kept", run_id, source=name, dates=[day.isoformat() for day in days])
-    for name, days in result.missing.items():
-        if days:
-            step_log(check_id, "missing_dates", run_id, source=name, dates=[day.isoformat() for day in days])
+        return failed("unknown", f"nothing stored: {why}", f"not read: {why}")
+    # The record names the first dates, to stay within its summary's length; the log has every one.
+    for step, found in (("kept", result.kept), ("missing_dates", result.missing)):
+        for name, days in found.items():
+            if days:
+                step_log(check_id, step, run_id, source=name, dates=[day.isoformat() for day in days])
     kept = "; ".join(f"{name} kept {_dates(days)} it no longer lists" for name, days in result.kept.items() if days)
-    missing = {name: days for name, days in result.missing.items() if days}
     measured = [stated("load", "ok", f"stored {sizes}" + (f"; {kept}" if kept else ""))]
-    if missing:
-        return [*measured, stated("missing", "attention", "; ".join(
-            f"{name} has no row on {_dates(days)}" for name, days in missing.items()))]
-    return [*measured, stated("missing", "ok", "every date has its rows")]
+    for source in settings.sources:
+        if not source.daily:
+            continue
+        days = result.missing.get(source.name, [])
+        measured.append(stated(f"missing_{source.name}", "attention", f"no rows on {len(days)} dates: {_dates(days)}")
+                        if days else stated(f"missing_{source.name}", "ok", "every date has its rows"))
+    return measured
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -538,11 +579,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("the settings name a zone that does not exist")
     now = datetime.now(timezone.utc)
     return run_check(check_id, lambda: measure(settings, bucket, check_id, publish, now), label="Daily figures per model",
-                     expected=EXPECTED, bucket=bucket, cadence_minutes=cast("int", args.cadence_minutes),
+                     expected=expected(settings), bucket=bucket, cadence_minutes=cast("int", args.cadence_minutes),
                      grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 
-__all__ = ["DayRow", "Row", "Settings", "Source", "main", "measure", "praxis_rows", "priced", "router_rows",
+__all__ = ["DayRow", "Row", "Settings", "Source", "expected", "main", "measure", "praxis_rows", "priced", "router_rows",
            "shipru_rows", "store"]
 
 if __name__ == "__main__":
