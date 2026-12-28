@@ -160,7 +160,7 @@ def attach(db: sqlite3.Connection, name: str, source: Source, body: bytes, folde
     # In main, where SQLite looks before it looks in any copy: a copy's table of the same name can't take its place.
     _ = db.execute(f'CREATE TABLE main."{name}" (row TEXT)')
     _ = db.executemany(f'INSERT INTO main."{name}" VALUES (?)',  # noqa: S608 - a checked name
-                       [(json.dumps(row),) for row in cast("list[object]", rows)])
+                       [(json.dumps(row, ensure_ascii=False),) for row in cast("list[object]", rows)])
     return moment(fields.get("generated_utc") or fields.get("ran_at"))
 
 

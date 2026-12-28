@@ -207,6 +207,13 @@ def test_an_item_dated_in_the_future_waits_from_the_first_time_it_was_seen(s3: S
     assert run(s3, later=1.5)[1] == [("review", "misdated", 1.5)]
 
 
+def test_a_field_with_an_accent_is_found(s3: S3) -> None:
+    put(s3, "review-wait/rows.json", json.dumps({"generated_utc": NOW.isoformat(), "rows": [{"état": "ouvert"}]}).encode())
+    sql = f"SELECT row->>'état' AS item, 'x' AS what, '{NOW - timedelta(hours=2)}' AS since FROM reviews WHERE row->>'état' <> ''"  # noqa: S608
+    _ = run(s3, settings=config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": sql}}))
+    assert ("review", "ouvert") in [(row["kind"], row["item"]) for row in listed(s3)]
+
+
 def test_a_rehearsal_keeps_its_own_history(s3: S3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reviews(s3)
     components(s3, tmp_path, router="error")
