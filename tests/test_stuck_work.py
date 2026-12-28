@@ -176,10 +176,28 @@ def test_a_finder_can_not_pass_for_a_missing_source_or_name_one_that_is_not_ther
         _ = config(finders={name: {"hours": 1, "reads": [reads], "sql": "SELECT 1"}})
 
 
-def test_a_source_can_not_take_the_name_of_a_database_that_sqlite_has() -> None:
-    with pytest.raises(ValueError, match="main or temp"):
-        _ = config(sources={"main": {"record": "x.json", "hours": 1}},
-                   finders={"review": {"hours": 1, "reads": ["main"], "sql": "SELECT 1"}})
+@pytest.mark.parametrize("name", ["main", "temp", "sqlite_jobs"])
+def test_a_source_can_not_take_a_name_that_sqlite_keeps(name: str) -> None:
+    with pytest.raises(ValueError, match="keeps these names"):
+        _ = config(sources={name: {"record": "x.json", "hours": 1}},
+                   finders={"review": {"hours": 1, "reads": [name], "sql": "SELECT 1"}})
+
+
+def test_a_copy_with_a_table_of_the_same_name_does_not_hide_a_list(s3: S3, tmp_path: Path) -> None:
+    components(s3, tmp_path, router="error")
+    put(s3, "review-wait/rows.json", json.dumps({"generated_utc": NOW.isoformat(), "rows": [{"url": "listed"}]}).encode())
+    asked = {"hours": 1, "reads": ["copy", "component"],
+             "sql": f"SELECT row->>'url' AS item, 'x' AS what, '{NOW - timedelta(hours=2)}' AS since FROM component"}  # noqa: S608
+    sources = {"copy": {"record": "console-copy/console.sqlite", "hours": 3},
+               "component": {"record": "review-wait/rows.json", "hours": 3}}
+    _ = run(s3, settings=config(sources=sources, finders={"review": asked}))
+    assert [row["item"] for row in listed(s3)] == ["listed"]
+
+
+def test_a_record_from_the_future_is_not_believed_for_ever(s3: S3, tmp_path: Path) -> None:
+    components(s3, tmp_path)
+    put(s3, "review-wait/rows.json", json.dumps({"generated_utc": "2999-01-01T00:00:00Z", "rows": []}).encode())
+    assert run(s3)[0] == "attention"
 
 
 def test_a_rehearsal_keeps_its_own_history(s3: S3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

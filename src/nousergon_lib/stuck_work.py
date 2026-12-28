@@ -22,7 +22,7 @@ watches. The config file is YAML (:class:`Config`)::
 A source that ends in ``.sqlite`` (:mod:`nousergon_lib.table_copy` makes one) is attached under its name: ``copy.issues``.
 Any other is JSON, and its list ``rows`` (or the one that ``list`` names) becomes a table of that name with one column,
 ``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed, by its
-own word: ``copy_info`` in a database, ``generated_utc`` or ``ran_at`` in JSON.
+own word: ``copy_info`` in a database, ``generated_utc`` or ``ran_at`` in JSON. One from the future is not believed either.
 
 A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``,
 ``what`` and ``since`` for everything that waits; a row counts as stuck once ``hours`` have passed since then. Where
@@ -65,6 +65,9 @@ COLUMNS = ["item", "since", "what"]
 #: The kind of a row that names a source the run could not use.
 BLIND = "blind"
 
+#: How far the clock of whoever wrote a record may be ahead, or its write behind the start of this run.
+CLOCKS = timedelta(minutes=5)
+
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]*$")]
 Hours = Annotated[int, Field(gt=0)]
 
@@ -98,8 +101,8 @@ class Config(CheckSettings):
     def _names(self) -> Config:
         if BLIND in self.finders:
             raise ValueError("no finder may be named blind: that is the kind of a source that can't be read")
-        if {"main", "temp"} & set(self.sources):
-            raise ValueError("no source may be named main or temp: SQLite has databases of these names")
+        if any(name in {"main", "temp"} or name.startswith("sqlite_") for name in self.sources):
+            raise ValueError("no source may be named main, temp or sqlite_...: SQLite keeps these names for itself")
         if any(name not in self.sources for finder in self.finders.values() for name in finder.reads):
             raise ValueError("a finder reads a source that is not in sources")
         return self
@@ -154,9 +157,9 @@ def attach(db: sqlite3.Connection, name: str, source: Source, body: bytes, folde
     rows = fields.get(source.list)
     if not isinstance(rows, list):
         raise ValueError(f"the record has no list {source.list}")  # noqa: TRY004 - the record is wrong, not a caller
-    _ = db.execute(f"""ATTACH DATABASE ':memory:' AS "{name}" """)
-    _ = db.execute(f'CREATE TABLE "{name}"."{name}" (row TEXT)')
-    _ = db.executemany(f'INSERT INTO "{name}"."{name}" VALUES (?)',  # noqa: S608 - a checked name
+    # In main, where SQLite looks before it looks in any copy: a copy's table of the same name can't take its place.
+    _ = db.execute(f'CREATE TABLE main."{name}" (row TEXT)')
+    _ = db.executemany(f'INSERT INTO main."{name}" VALUES (?)',  # noqa: S608 - a checked name
                        [(json.dumps(row),) for row in cast("list[object]", rows)])
     return moment(fields.get("generated_utc") or fields.get("ran_at"))
 
@@ -193,6 +196,8 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
                 continue
         if age > timedelta(hours=source.hours):
             blind[name] = f"the record is {age.total_seconds() / 3600:.0f} hours old"
+        elif age < -CLOCKS:
+            blind[name] = "the record says that it was made in the future"
     found = {kind: find({name: bodies[name] for name in finder.reads}, finder.sql)
              for kind, finder in config.finders.items() if not any(name in blind for name in finder.reads)}
     for name, what in blind.items():
