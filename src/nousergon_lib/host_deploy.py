@@ -972,37 +972,36 @@ def _too_deep(value: object, limit: int = 1000) -> bool:
     return False
 
 
-def _declared_checks(tree: Path, declaration: Path, tracked: Sequence[str]) -> tuple[set[str] | None, str | None]:
-    """The healthcheck slugs the tracked declaration names, or the one repository problem with it."""
+def _declared_checks(
+    tree: Path, declaration: Path, tracked: Sequence[str]
+) -> tuple[set[str] | None, str | None, str | None]:
+    """The healthcheck slugs and text the tracked declaration names, or the one repository problem with it."""
     name = declaration.as_posix()
-    if any((tree / part).is_symlink() for part in (declaration, *declaration.parents)):
-        return None, f"{declaration}: the healthcheck declaration is a symbolic link or is below one"
-    if (
-        declaration.is_absolute()
-        or ".." in declaration.parts
-        or name not in tracked
-        or not (tree / declaration).is_file()
-    ):
-        return None, f"{declaration}: the healthcheck declaration is missing or not tracked"
+    if declaration.is_absolute() or ".." in declaration.parts or name not in tracked:
+        return None, None, f"{declaration}: the healthcheck declaration is missing or not tracked"
     try:
+        if any((tree / part).is_symlink() for part in (declaration, *declaration.parents)):
+            return None, None, f"{declaration}: the healthcheck declaration is a symbolic link or is below one"
+        if not (tree / declaration).is_file():
+            return None, None, f"{declaration}: the healthcheck declaration is missing or not tracked"
         text = (tree / declaration).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        return None, f"{declaration}: the healthcheck declaration cannot be read"
+        return None, None, f"{declaration}: the healthcheck declaration cannot be read"
     try:
         document = json.loads(text, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
         if _too_deep(document):
             raise ValueError("the declaration is nested too deeply")
     except (ValueError, RecursionError):
-        return None, f"{declaration}: the healthcheck declaration is not valid JSON"
+        return None, text, f"{declaration}: the healthcheck declaration is not valid JSON"
     if not isinstance(document, list):
-        return None, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
+        return None, text, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
     slugs: set[str] = set()
     for entry in cast(list[object], document):
         slug = cast(dict[str, object], entry).get("slug") if isinstance(entry, dict) else None
         if not isinstance(slug, str):
-            return None, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
+            return None, text, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
         slugs.add(slug)
-    return slugs, None
+    return slugs, text, None
 
 
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
@@ -1016,71 +1015,36 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     ]
     # A declaration that cannot be read is one problem of its own, reported below; it stops no other check.
     declaration_name = settings.healthchecks.as_posix() if settings.healthchecks else None
-    for name in tracked:
-        if name == declaration_name:
-            continue
-        most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
-        if most is None:
-            continue
-        try:
-            words = len((repository / name).read_text(encoding="utf-8").split())
-        except (OSError, UnicodeError):
-            if name != declaration_name:
-                raise
-            continue
-        if words > most:
-            problems.append(f"{name}: {words} words, at most {most} here")
     agent_config = None
     if settings.log_agent is not None:
         path = settings.log_agent.config
-        if str(path) not in tracked or not (repository / path).is_file():
-            raise Refused(f"log_agent.config: {path} is missing or not tracked")
-        try:
-            document = json.loads((repository / path).read_text(encoding="utf-8"))
-        except json.JSONDecodeError as failure:
-            raise Refused(f"log_agent.config: {path} is not valid JSON at line {failure.lineno}") from None
-        agent_config = _validated(_AgentConfig, document, str(path))
+        if settings.healthchecks is None or path != settings.healthchecks:
+            if str(path) not in tracked or not (repository / path).is_file():
+                raise Refused(f"log_agent.config: {path} is missing or not tracked")
+            try:
+                document = json.loads((repository / path).read_text(encoding="utf-8"))
+            except json.JSONDecodeError as failure:
+                raise Refused(f"log_agent.config: {path} is not valid JSON at line {failure.lineno}") from None
+            agent_config = _validated(_AgentConfig, document, str(path))
     if settings.artifact_registry is not None:
-        try:
-            document = safe_load_unique((repository / settings.artifact_registry).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            problems.append(f"{settings.artifact_registry}: the artifact registry is missing")
-        except yaml.YAMLError as failure:
-            mark = failure.problem_mark if isinstance(failure, yaml.MarkedYAMLError) else None
-            problems.append(
-                f"{settings.artifact_registry}: the configuration is not valid YAML"
-                + (f" at line {mark.line + 1}" if mark else "")
-            )
-        else:
-            problems.extend(
-                f"{settings.artifact_registry}: {problem}"
-                for problem in registry_problems(document, settings.artifact_registry_extra_keys)
-            )
+        if settings.healthchecks is None or settings.artifact_registry != settings.healthchecks:
+            try:
+                document = safe_load_unique((repository / settings.artifact_registry).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                problems.append(f"{settings.artifact_registry}: the artifact registry is missing")
+            except yaml.YAMLError as failure:
+                mark = failure.problem_mark if isinstance(failure, yaml.MarkedYAMLError) else None
+                problems.append(
+                    f"{settings.artifact_registry}: the configuration is not valid YAML"
+                    + (f" at line {mark.line + 1}" if mark else "")
+                )
+            else:
+                problems.extend(
+                    f"{settings.artifact_registry}: {problem}"
+                    for problem in registry_problems(document, settings.artifact_registry_extra_keys)
+                )
     used: set[str] = set()
     product_uses: set[str] = set()
-    if settings.retired_repositories:
-        itself = settings_file.resolve().relative_to(repository).as_posix()
-        for name in tracked:
-            if (
-                name == declaration_name
-                or name.endswith(".md")
-                or _is_lock(name)
-                or "observability.d" in Path(name).parts
-                or name == itself
-            ):
-                continue
-            try:
-                text = (repository / name).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                if name != declaration_name:
-                    raise
-                continue
-            for line, repo in retired_names_in(text, settings.retired_repositories):
-                key = _covering_key(name, settings.retired_uses)
-                if key is None:
-                    problems.append(f"{name}:{line}: uses {repo}, which is retired")
-                else:
-                    used.add(key)
     interpreters: dict[Path, Path] = {}
     with tempfile.TemporaryDirectory(prefix="check-repository-") as temporary:
         # `Deployer` keeps its checkout in `source`. A file that was not added to Git is missing here too.
@@ -1095,10 +1059,45 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     raise
                 (tree / name).unlink(missing_ok=True)
         declared_checks: set[str] | None = None
+        declaration_text: str | None = None
         if settings.healthchecks is not None:
-            declared_checks, declaration_problem = _declared_checks(tree, settings.healthchecks, tracked)
+            declared_checks, declaration_text, declaration_problem = _declared_checks(
+                tree, settings.healthchecks, tracked
+            )
             if declaration_problem is not None:
                 problems.append(declaration_problem)
+        for name in tracked:
+            most = next(
+                (most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None
+            )
+            if most is None:
+                continue
+            if name == declaration_name:
+                if declaration_text is None:
+                    continue
+                text = declaration_text
+            else:
+                text = (repository / name).read_text(encoding="utf-8")
+            words = len(text.split())
+            if words > most:
+                problems.append(f"{name}: {words} words, at most {most} here")
+        if settings.retired_repositories:
+            itself = settings_file.resolve().relative_to(repository).as_posix()
+            for name in tracked:
+                if name.endswith(".md") or _is_lock(name) or "observability.d" in Path(name).parts or name == itself:
+                    continue
+                if name == declaration_name:
+                    if declaration_text is None:
+                        continue
+                    text = declaration_text
+                else:
+                    text = (repository / name).read_text(encoding="utf-8", errors="replace")
+                for line, repo in retired_names_in(text, settings.retired_repositories):
+                    key = _covering_key(name, settings.retired_uses)
+                    if key is None:
+                        problems.append(f"{name}:{line}: uses {repo}, which is retired")
+                    else:
+                        used.add(key)
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
@@ -1107,6 +1106,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         run = partial(run_command, show_failure=True)
         lists: dict[str, tuple[Path, list[Path]]] = {}
         for listed, installer in settings.product_lists.items():
+            if settings.healthchecks is not None and Path(listed) == settings.healthchecks:
+                continue
             try:
                 document = _document(tree / listed)
             except FileNotFoundError:

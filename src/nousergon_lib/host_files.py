@@ -170,7 +170,10 @@ def _started(units: Mapping[str, Sequence[str]], enabled: Sequence[str]) -> list
                     started.append(target)
                     pending.append(target)
     for unit, lines in units.items():  # a template timer, path or socket that no enabled instance names
-        if _template_prefix(unit) is None:
+        if (prefix := _template_prefix(unit)) is None:
+            continue
+        suffix = unit[len(_stem(unit)) :]
+        if any(name.endswith(suffix) and _instance_of(name, prefix) is not None for name in seen):
             continue
         if setting := _STARTS.get(Path(unit).suffix):
             for value in _directive(lines, setting):
