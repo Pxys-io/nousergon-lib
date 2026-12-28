@@ -194,7 +194,7 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
             except ValueError as error:
                 blind[name] = str(error)
                 continue
-        if age > timedelta(hours=source.hours):
+        if age >= timedelta(hours=source.hours):
             blind[name] = f"the record is {age.total_seconds() / 3600:.0f} hours old"
         elif age < -CLOCKS:
             blind[name] = "the record says that it was made in the future"
