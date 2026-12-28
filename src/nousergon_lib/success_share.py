@@ -43,8 +43,9 @@ Counting starts with a component's first run. The day a schedule changes, only t
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
 with more. A day the journal does not reach back to is not stored. The day it begins in, such as a new
-disk's first, counts from the unit's first run in it. That never replaces a stored day, which may have
-been read whole before the journal lost its first hours.
+disk's first, counts from the unit's first run that day, or from the journal's beginning if it has
+none. That never replaces a stored day, which may have been read whole before the journal lost
+its first hours.
 
 Needs ``DATABASE_URL`` and, with a workflow declared, ``GH_TOKEN`` with read access to Actions and
 contents. A timer needs read access to the system journal. Without ``--publish`` nothing is stored or
@@ -457,8 +458,9 @@ def timer_days(
     since = start - DAY  # a run from the day before may still have been going
     runs = unit_runs(_journal(f"UNIT={unit[1]}", f"--since={_stamp(since)}", f"--until={_stamp(now)}"), check, _boot())
     first, cut = begins, None
-    if begins > start:  # a new host starts its timers some time after its journal; without any run all are missing
-        start, first, cut = begins, runs[0].start if runs else begins, begins.date()
+    if begins > start:  # a new host starts its timers some time after its journal; without a run that day all are missing
+        start, cut = begins, begins.date()
+        first = runs[0].start if runs and runs[0].start.date() == cut else begins
     if calendar:
         due = sorted({at for expression in calendar for at in _due_times(expression, start, now)})
         due = due[max(0, bisect_right(due, first) - 1):]
