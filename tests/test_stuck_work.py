@@ -118,11 +118,11 @@ def test_an_item_that_loses_its_date_keeps_its_age(s3: S3, tmp_path: Path) -> No
 
 def test_a_source_that_is_missing_or_old_is_named_and_its_items_keep_their_age(s3: S3, tmp_path: Path) -> None:
     components(s3, tmp_path, router="error")
-    assert run(s3) == ("attention", [("blind", "review-wait/rows.json", 0.0)])
+    assert run(s3) == ("attention", [("blind", "reviews", 0.0)])
     reviews(s3)
     state, rows = run(s3, later=4)
     assert state == "attention" and [(kind, item) for kind, item, _ in rows] == [
-        ("blind", "review-wait/rows.json"), ("blind", "console-copy/console.sqlite")]
+        ("blind", "reviews"), ("blind", "copy")]
     wide = config(sources={"copy": {"record": "console-copy/console.sqlite", "hours": 9},
                            "reviews": {"record": "review-wait/rows.json", "hours": 9}})
     assert run(s3, later=5, settings=wide) == ("ok", [("failing", "router", 5.0)])
@@ -132,11 +132,11 @@ def test_a_source_that_is_missing_or_old_is_named_and_its_items_keep_their_age(s
 def test_a_record_of_another_shape_is_named_and_not_read_as_an_empty_list(s3: S3, tmp_path: Path, body: bytes) -> None:
     components(s3, tmp_path, router="ok")
     put(s3, "review-wait/rows.json", body)
-    assert run(s3) == ("attention", [("blind", "review-wait/rows.json", 0.0)])
+    assert run(s3) == ("attention", [("blind", "reviews", 0.0)])
     reviews(s3)
     for broken in (b"", b"no database at all" * 99, (tmp_path / "made.sqlite").read_bytes()[:-2048]):
         put(s3, "console-copy/console.sqlite", broken)
-        assert run(s3) == ("attention", [("blind", "console-copy/console.sqlite", 0.0)])
+        assert run(s3) == ("attention", [("blind", "copy", 0.0)])
 
 
 def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_list(s3: S3, tmp_path: Path) -> None:
@@ -213,6 +213,18 @@ def test_a_field_with_an_accent_is_found(s3: S3) -> None:
     sql = f"SELECT row->>'état' AS item, 'x' AS what, '{NOW - timedelta(hours=2)}' AS since FROM reviews WHERE row->>'état' <> ''"  # noqa: S608
     _ = run(s3, settings=config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": sql}}))
     assert ("review", "ouvert") in [(row["kind"], row["item"]) for row in listed(s3)]
+
+
+def test_an_item_that_is_returned_twice_counts_once_with_its_longest_wait(s3: S3, tmp_path: Path) -> None:
+    components(s3, tmp_path)
+    reviews(s3, ("twice", 1.5), ("twice", 9), ("twice", 3))
+    assert run(s3)[1] == [("review", "twice", 9.0)]
+
+
+def test_two_lists_of_one_missing_record_are_two_rows(s3: S3) -> None:
+    sources = {name: {"record": "x.json", "hours": 1, "list": name} for name in ("first", "second")}
+    asked = {"hours": 1, "reads": ["first"], "sql": "SELECT 1"}
+    assert {row[1] for row in run(s3, settings=config(sources=sources, finders={"review": asked}))[1]} == {"first", "second"}
 
 
 def test_a_rehearsal_keeps_its_own_history(s3: S3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

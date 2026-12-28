@@ -27,6 +27,7 @@ own word: ``copy_info`` in a database, ``generated_utc`` or ``ran_at`` in JSON. 
 A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``,
 ``what`` and ``since`` for everything that waits; a row counts as stuck once ``hours`` have passed since then. Where
 ``since`` is null, it is the item's last known date, or when a run first saw it: ``seen.json`` keeps that.
+An item that a finder returns twice counts once, with its longest wait.
 ``rows.json`` holds the stuck ones, the longest wait first::
 
     {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
@@ -206,26 +207,30 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
     found = {kind: find({name: bodies[name] for name in finder.reads}, finder.sql)
              for kind, finder in config.finders.items() if not any(name in blind for name in finder.reads)}
     for name, what in blind.items():
-        found.setdefault(BLIND, []).append({"item": config.sources[name].record, "what": what, "since": None})
+        found.setdefault(BLIND, []).append(
+            {"item": name, "what": f"{config.sources[name].record}: {what}", "since": None})
 
     before = fetch(s3, config.bucket, namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/seen.json", rehearsal_token()))
     old = cast("dict[str, list[dict[str, str]]]", json.loads(before))["rows"] if before else []
     first = {(row["kind"], row["item"]): row["since"] for row in old}
-    # What a blind finder saw before stays, so that its items keep their age.
-    seen = [row for row in old if row["kind"] in config.finders and row["kind"] not in found]
-    dated: list[tuple[datetime, dict[str, object]]] = []
+    waits: dict[tuple[str, str], tuple[datetime, str, str | None]] = {}
     for kind, rows in found.items():
         for row in rows:
-            item = cast("str", row["item"])
-            since = first.get((kind, item), now.isoformat()) if row["since"] is None else row["since"]
-            seen.append({"kind": kind, "item": item, "since": since})
+            key = kind, cast("str", row["item"])
+            since = first.get(key, now.isoformat()) if row["since"] is None else row["since"]
             began = datetime.fromisoformat(since)
             if began > now + CLOCKS:
                 raise ValueError(f"the finder {kind} returned a date that is still to come")
-            hours = (now - began).total_seconds() / 3600
-            if kind == BLIND or hours >= config.finders[kind].hours:
-                dated.append((began, {"kind": kind, "item": item, "what": row["what"], "since": since, "hours": round(hours, 1)}))
-    stuck = [row for _, row in sorted(dated, key=lambda pair: pair[0])]
+            if key not in waits or began < waits[key][0]:
+                waits[key] = began, since, row["what"]
+    # What a blind finder saw before stays, so that its items keep their age.
+    seen = [row for row in old if row["kind"] in config.finders and row["kind"] not in found]
+    seen += [{"kind": kind, "item": item, "since": since} for (kind, item), (_, since, _) in waits.items()]
+    stuck: list[dict[str, object]] = []
+    for (kind, item), (began, since, what) in sorted(waits.items(), key=lambda wait: wait[1][0]):
+        hours = (now - began).total_seconds() / 3600
+        if kind == BLIND or hours >= config.finders[kind].hours:
+            stuck.append({"kind": kind, "item": item, "what": what, "since": since, "hours": round(hours, 1)})
     store_rows(config.check_id, seen, bucket=config.bucket, now=now, publish=publish, name="seen")
     store_rows(config.check_id, stuck, bucket=config.bucket, now=now, publish=publish)
 
