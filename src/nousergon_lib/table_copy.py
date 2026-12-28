@@ -1,13 +1,17 @@
 """Copy every table and view of one Postgres schema into one SQLite file on S3, for a reader who may ask it anything.
 
     python -m nousergon_lib.table_copy --schema SCHEMA --bucket BUCKET --check-id ID --cadence-minutes N
-        --grace-minutes N [--publish]
+        --grace-minutes N [--rows-sql FILE] [--publish]
 
 An agent that writes its own SQL gets this file and a sandbox with ``sqlite3``, never a login: a query that is slow or
 meant to do harm then uses up its sandbox, not the shared database. The file is of one moment, because one
 transaction reads it all, and the table ``copy_info`` says which (``copied_at``, UTC). It is stored as
 ``ops/checks/<check id>/<schema>.sqlite`` only when it is complete, so a reader never sees half a copy, and after a failed
 run the old one, which says its age.
+
+``--rows-sql`` names a YAML file whose ``sql`` is one query for the finished copy. What it returns is stored beside the copy as
+``rows.json`` (:func:`nousergon_lib.run_check.store_rows`), for a reader that wants one list and no SQL, such as a job
+that starts an agent only when the list has something new.
 
 SQLite has fewer types than Postgres. Whole numbers and text stay as they are, any other number becomes a floating-point
 one, true and false become 1 and 0, a time its ISO text with the offset, a document its JSON, and the rest its text.
@@ -36,8 +40,9 @@ from krepis.rehearsal import namespaced_key, rehearsal_token
 from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
+from nousergon_lib.yaml_strict import safe_load_unique
 
 #: The module's fixed name in ``pg_stat_activity``.
 COMPONENT = "table-copy"
@@ -100,7 +105,14 @@ def copy(database_url: str, schema: str, target: Path) -> dict[str, int]:
     return rows
 
 
-def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
+def listed(file: Path, query: str) -> list[dict[str, object]]:
+    """What the query returns from the copy, one mapping for each row."""
+    with closing(sqlite3.connect(file)) as made:
+        made.row_factory = sqlite3.Row
+        return [dict(cast("sqlite3.Row", row)) for row in made.execute(query)]
+
+
+def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetime, rows_sql: Path | None = None) -> list[Measurement]:
     run_id, database_url = uuid4().hex, required_env("DATABASE_URL")
     key = namespaced_key(f"{CHECKS_PREFIX}{check_id}/{schema}.sqlite", rehearsal_token())
     try:
@@ -110,9 +122,13 @@ def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetim
             detail = f"{len(rows)} tables, {sum(rows.values())} rows, {file.stat().st_size / 2**20:.1f} MiB"
             if publish:
                 cast("_S3", importlib.import_module("boto3").client("s3")).upload_file(str(file), bucket, key)
+            if rows_sql is not None:
+                found = listed(file, cast("dict[str, str]", safe_load_unique(rows_sql.read_text(encoding="utf-8")))["sql"])
+                store_rows(check_id, found, bucket=bucket, now=now, publish=publish)
+                detail += f", {len(found)} rows listed"
         state = "ok"
-    except Exception as exc:  # noqa: BLE001 - the old copy stays, and says its age
-        state, detail = "unknown", f"no new copy: {failure_location(exc)}"
+    except Exception as exc:  # noqa: BLE001 - what was not replaced stays, and says its age
+        state, detail = "unknown", f"not finished: {failure_location(exc)}"
     step_log(check_id, "copy", run_id, state=state, detail=detail)
     return [Measurement(key="copy", state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]
 
@@ -125,12 +141,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--check-id", required=True)
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
+    _ = parser.add_argument("--rows-sql", type=Path, help="YAML file with an sql query for the copy, stored as rows.json")
     _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
     now = datetime.now(timezone.utc)
     return run_check(
-        check_id, lambda: measure(cast(str, args.schema), bucket, check_id, publish, now),
+        check_id, lambda: measure(cast(str, args.schema), bucket, check_id, publish, now, cast("Path | None", args.rows_sql)),
         label="Copy of the tables", expected=("copy",), bucket=bucket,
         cadence_minutes=cast(int, args.cadence_minutes), grace_minutes=cast(int, args.grace_minutes), publish=publish,
     )

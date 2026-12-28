@@ -1,14 +1,17 @@
 """The open pull requests that wait for a review, and for how long.
 
     python -m nousergon_lib.review_wait --org ORG --reviewer LOGIN --hours N --bucket BUCKET --cadence-minutes N
-        --grace-minutes N [--leave-out OWNER/NAME ...] [--publish]
+        --grace-minutes N [--leave-out OWNER/NAME ...] [--asked-by LABEL] [--publish]
 
 A pull request waits when :func:`nousergon_lib.merge_policy.review_required` holds for it and its newest commit has
 neither ``--reviewer``'s approval, as the merge gate counts it, nor its request for changes. A request for changes is an
 answer: that change waits for its author. A dismissed vote is none. Drafts, changes from a fork and
 those of an App named by ``--without-review`` (a dependency updater, say) are left out.
 
-The wait starts when GitHub got the commit or when the draft was marked ready, whichever came last. The measurement
+With ``--asked-by`` only a change that carries this label counts, whatever its size: where a label asks for the review,
+one without it is held back by its author, not forgotten.
+
+The wait starts when GitHub got the commit, when the draft was marked ready or when that label was set, whichever came last. The measurement
 ``oldest_hours`` is ``attention`` once one has waited longer than ``--hours``: the program that reviews has stopped, or
 can't keep up. Each run writes ``rows.json`` next to the verdict, one row for each waiting change, longest wait first.
 
@@ -66,7 +69,7 @@ def _pages(get: Get, path: str) -> Iterator[Json]:
         more = 'rel="next"' in link
 
 
-def needs_review(pull: Json, without_review: Sequence[str]) -> bool:
+def needs_review(pull: Json, without_review: Sequence[str], asked_by: str | None) -> bool:
     """By what the pull request says of itself. A red line that it does not declare is the merge gate's to find."""
     head, base = _obj(pull["head"]), _obj(pull["base"])
     if pull["draft"] or _obj(head.get("repo")).get("full_name") != _obj(base["repo"])["full_name"]:
@@ -74,10 +77,12 @@ def needs_review(pull: Json, without_review: Sequence[str]) -> bool:
     if _obj(pull.get("user")).get("login") in without_review:
         return False
     labels = [cast("str", label["name"]) for label in cast("list[Json]", pull["labels"])]
+    if asked_by is not None:
+        return asked_by in labels
     return review_required(complexity_of(labels), red_line=bool(declared(cast("str | None", pull["body"]) or "")))
 
 
-def waits_since(get: Get, repo: str, pull: Json, reviewer: str) -> datetime | None:
+def waits_since(get: Get, repo: str, pull: Json, reviewer: str, asked_by: str | None) -> datetime | None:
     """When its wait for a review began, or None: ``reviewer`` has answered for this commit."""
     number, branch = cast("int", pull["number"]), _obj(pull["head"])
     head = cast("str", branch["sha"])
@@ -91,18 +96,19 @@ def waits_since(get: Get, repo: str, pull: Json, reviewer: str) -> datetime | No
     pushed = [cast("str", push["timestamp"]) for push in cast("list[Json]", pushes) if push["after"] == head]
     if not pushed:
         raise LookupError(f"{repo}#{number}: GitHub names no push of its newest commit")
-    ready = [cast("str", event["created_at"]) for event in _pages(get, f"/repos/{repo}/issues/{number}/events")
-             if event.get("event") == "ready_for_review"]
-    return max(map(datetime.fromisoformat, [cast("str", pull["created_at"]), pushed[0], *ready]))
+    asked = [cast("str", event["created_at"]) for event in _pages(get, f"/repos/{repo}/issues/{number}/events")
+             if event.get("event") == "ready_for_review"
+             or (event.get("event") == "labeled" and _obj(event.get("label")).get("name") == asked_by)]
+    return max(map(datetime.fromisoformat, [cast("str", pull["created_at"]), pushed[0], *asked]))
 
 
-def waiting(get: Get, repos: Sequence[str], reviewer: str, without_review: Sequence[str]) -> list[Wait]:
+def waiting(get: Get, repos: Sequence[str], reviewer: str, without_review: Sequence[str], asked_by: str | None) -> list[Wait]:
     def pulls(repo: str) -> list[tuple[str, Json]]:
-        return [(repo, pull) for pull in _pages(get, f"/repos/{repo}/pulls?state=open") if needs_review(pull, without_review)]
+        return [(repo, pull) for pull in _pages(get, f"/repos/{repo}/pulls?state=open") if needs_review(pull, without_review, asked_by)]
 
     def one(found: tuple[str, Json]) -> Wait | None:
         repo, pull = found
-        since = waits_since(get, repo, pull, reviewer)
+        since = waits_since(get, repo, pull, reviewer, asked_by)
         return Wait(since, repo, cast("int", pull["number"]), cast("str", pull["title"]), cast("str", pull["html_url"])) if since else None
 
     with ThreadPoolExecutor(READERS) as pool:
@@ -110,9 +116,9 @@ def waiting(get: Get, repos: Sequence[str], reviewer: str, without_review: Seque
         return sorted(wait for wait in pool.map(one, found) if wait)
 
 
-def measure(get: Get, repos: Sequence[str], reviewer: str, without_review: Sequence[str], hours: int, check_id: str, bucket: str,
-            publish: bool, now: datetime) -> list[Measurement]:
-    waits = waiting(get, repos, reviewer, without_review)
+def measure(get: Get, repos: Sequence[str], reviewer: str, without_review: Sequence[str], asked_by: str | None, hours: int,
+            check_id: str, bucket: str, publish: bool, now: datetime) -> list[Measurement]:
+    waits = waiting(get, repos, reviewer, without_review, asked_by)
     aged = [(wait, (now - wait.since).total_seconds() / 3600) for wait in waits]
     store_rows(check_id, [{"repo": wait.repo, "number": wait.number, "title": wait.title, "url": wait.url,
                            "since": wait.since.isoformat(), "hours": round(age, 1)} for wait, age in aged],
@@ -136,6 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--hours", type=int, required=True, help="the longest wait that is fine")
     _ = parser.add_argument("--leave-out", nargs="*", default=[], metavar="OWNER/NAME", help="repositories that are not read")
     _ = parser.add_argument("--without-review", nargs="*", default=[], metavar="LOGIN", help="authors whose changes need none")
+    _ = parser.add_argument("--asked-by", metavar="LABEL", help="only changes with this label wait")
     args = parser.parse_args(argv)
     now, check_id, bucket, publish = datetime.now(timezone.utc), cast("str", args.check_id), cast("str", args.bucket), cast("bool", args.publish)
 
@@ -144,7 +151,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         repos = [name for name, archived in list_org_repos_archived_flags(cast("str", args.org), token).items()
                  if not archived and name not in cast("list[str]", args.leave_out)]
         return measure(lambda path: api_json("GET", path, token), repos, cast("str", args.reviewer),
-                       cast("list[str]", args.without_review), cast("int", args.hours), check_id, bucket, publish, now)
+                       cast("list[str]", args.without_review), cast("str | None", args.asked_by), cast("int", args.hours),
+                       check_id, bucket, publish, now)
 
     return run_check(check_id, work, label="Changes waiting for a review", expected=EXPECTED, bucket=bucket,
                      cadence_minutes=cast("int", args.cadence_minutes), grace_minutes=cast("int", args.grace_minutes), publish=publish)

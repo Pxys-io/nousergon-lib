@@ -11,7 +11,8 @@ The commands run where the App's credentials are, inside the operator's own work
 
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``push``,
 ``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
-minted for that one repository. What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
+minted for that one repository. Each issue command likewise uses the mode of its own name, with issues write access.
+What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is GitHub's own review by one of the Apps
 in ``AGENT_PR_REVIEWERS``, or a comment on the pull request whose
@@ -53,7 +54,7 @@ import urllib.error
 from collections.abc import Iterable, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Literal, cast, get_args
+from typing import Literal, Protocol, cast, get_args
 
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
@@ -394,6 +395,51 @@ def run_check_again(repo: Repository, head: str, *, passed: bool) -> str:
     return "started"
 
 
+# ── issues ──────────────────────────────────────────────────────────────────
+
+
+def _check_labels(repo: Repository, labels: Sequence[str]) -> None:
+    missing = set(labels)
+    path = f"/repos/{repo.full_name}/labels?per_page=100"
+    while missing and path:
+        page, link = repo.call("GET", path)
+        missing.difference_update(row.get("name") for row in _rows(page))
+        path = _next(link)
+    if missing:
+        raise Stopped("refused", "unknown_label")
+
+
+def _issue(repo: Repository, number: int) -> Json:
+    # GitHub also accepts a pull request number on the issues endpoints.
+    issue = _obj(repo.repo(f"issues/{number}"))
+    if "pull_request" in issue:
+        raise Stopped("refused", "not_an_issue")
+    return issue
+
+
+def _issue_id(issue: Json, field: str) -> int:
+    value = issue.get(field)
+    if type(value) is not int or value <= 0:
+        raise Stopped("failed", "github_answer_malformed")
+    return value
+
+
+def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[str]) -> Json:
+    """PATCH replaces all labels, so keep those outside the requested change."""
+    changes: Json = {}
+    if body is not None:
+        changes["body"] = body
+    if add or remove:
+        kept = [row["name"] for row in _rows(issue.get("labels")) if row["name"] not in remove]
+        labels = list(dict.fromkeys([*kept, *add]))
+        if len(labels) > 10:
+            raise Stopped("refused", "input")
+        changes["labels"] = labels
+    if not changes:
+        raise Stopped("refused", "input")
+    return changes
+
+
 # ── in the workflow ──────────────────────────────────────────────────────────
 
 
@@ -406,6 +452,37 @@ class Log:
 
     def step(self, name: str, **fields: object) -> None:
         print(json.dumps({**self.run, "step": name, "outcome": "ok", **fields}), flush=True)
+
+
+def _write_issue(args: argparse.Namespace, log: Log) -> None:
+    file: Path | None = getattr(args, "body_file", None)
+    body = file.read_text(encoding="utf-8") if file else None
+    labels: list[str] = getattr(args, "labels", [])
+    add: list[str] = getattr(args, "labels_add", [])
+    remove: list[str] = getattr(args, "labels_remove", [])
+    if len(getattr(args, "title", "")) > 256 or len(body or "") > 60_000 or len(labels + add + remove) > 10:
+        raise Stopped("refused", "input")
+    if getattr(args, "number", 1) <= 0 or getattr(args, "by", 1) <= 0:
+        raise Stopped("refused", "input")
+    config = CredentialConfig.load(args.config)
+    repo = Repository(config.owner, args.repo, mode_token(config, args.command, args.repo))
+    _check_labels(repo, labels + add + remove)
+    path = f"/repos/{repo.full_name}/issues"
+    if args.command == "issue-create":
+        result = repo.call("POST", path, {"title": args.title, "body": body, "labels": labels})[0]
+        number = _issue_id(_obj(result), "number")
+    else:
+        number = args.number
+        issue = _issue(repo, number)
+        path = f"{path}/{number}"
+        if args.command == "issue-edit":
+            repo.call("PATCH", path, _issue_changes(issue, body, add, remove))
+        elif args.command == "issue-comment":
+            repo.call("POST", f"{path}/comments", {"body": body})
+        else:
+            blocking_id = _issue_id(_issue(repo, args.by), "id")
+            repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+    log.step(args.command, number=number)
 
 
 def _open(args: argparse.Namespace, log: Log) -> None:
@@ -497,6 +574,27 @@ def review_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--body-file", required=True, type=Path)
 
 
+class _Commands(Protocol):
+    def add_parser(self, name: str, *, help: str) -> argparse.ArgumentParser: ...
+
+
+def issue_arguments(commands: _Commands) -> list[argparse.ArgumentParser]:
+    creating = commands.add_parser("issue-create", help="create an issue")
+    creating.add_argument("--title", required=True)
+    creating.add_argument("--label", dest="labels", action="append", default=[])
+    editing = commands.add_parser("issue-edit", help="change an issue's body or labels")
+    editing.add_argument("--label-add", dest="labels_add", action="append", default=[])
+    editing.add_argument("--label-remove", dest="labels_remove", action="append", default=[])
+    commenting = commands.add_parser("issue-comment", help="comment on an issue")
+    blocking = commands.add_parser("issue-blocked-by", help="add a blocking issue in the same repository")
+    blocking.add_argument("--by", required=True, type=int, help="blocking issue number")
+    for command in (editing, commenting, blocking):
+        command.add_argument("--number", required=True, type=int)
+    for command in (creating, editing, commenting):
+        command.add_argument("--body-file", required=command is not editing, type=Path)
+    return [creating, editing, commenting, blocking]
+
+
 def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="nousergon-agent-pr", description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -510,18 +608,23 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     pushing.add_argument("--bundle", required=True, help="a Git bundle that holds one branch")
     reviewing = commands.add_parser("review", help="write the review of one exact commit")
     review_arguments(reviewing)
-    for command in (pushing, opening, merging, reviewing):
-        command.add_argument("--repo", required=True, help="repository name, without its owner")
+    pulls = (pushing, opening, merging, reviewing)
+    for command in pulls:
         command.add_argument("--head", required=True, help="push and open: the branch; merge and review: the full commit SHA")
+    for command in (*pulls, *issue_arguments(commands)):
+        command.add_argument("--repo", required=True, help="repository name, without its owner")
         command.add_argument("--config", required=True)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _arguments(argv)
-    log = Log(command=args.command, repo=args.repo, head=args.head, pull=getattr(args, "pull", None))
+    issue = args.command.startswith("issue-")
+    target = {"number": getattr(args, "number", None)} if issue else {"head": args.head, "pull": getattr(args, "pull", None)}
+    log = Log(command=args.command, repo=args.repo, **target)
     try:
-        {"push": _push, "open": _open, "merge": _merge, "review": _review}[args.command](args, log)
+        run = _write_issue if issue else {"push": _push, "open": _open, "merge": _merge, "review": _review}[args.command]
+        run(args, log)
         return 0
     except Stopped as exc:
         log.step("stopped", outcome=exc.outcome, reason=exc.reason, **exc.fields)
