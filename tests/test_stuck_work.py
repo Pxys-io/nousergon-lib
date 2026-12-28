@@ -200,11 +200,11 @@ def test_a_record_from_the_future_is_not_believed_for_ever(s3: S3, tmp_path: Pat
     assert run(s3)[0] == "attention"
 
 
-def test_an_item_dated_in_the_future_waits_from_the_first_time_it_was_seen(s3: S3, tmp_path: Path) -> None:
-    reviews(s3, ("misdated", -9000))
+def test_a_date_still_to_come_is_no_quiet_way_off_the_list(s3: S3, tmp_path: Path) -> None:
     components(s3, tmp_path)
-    assert run(s3)[1] == []
-    assert run(s3, later=1.5)[1] == [("review", "misdated", 1.5)]
+    reviews(s3, ("misdated", -9000))
+    with pytest.raises(ValueError, match="still to come"):
+        _ = run(s3)
 
 
 def test_a_field_with_an_accent_is_found(s3: S3) -> None:

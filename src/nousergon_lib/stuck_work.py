@@ -26,14 +26,15 @@ own word: ``copy_info`` in a database, ``generated_utc`` or ``ran_at`` in JSON. 
 
 A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``,
 ``what`` and ``since`` for everything that waits; a row counts as stuck once ``hours`` have passed since then. Where
-``since`` is null or still to come, it is the item's last known date, or when a run first saw it: ``seen.json`` keeps that.
+``since`` is null, it is the item's last known date, or when a run first saw it: ``seen.json`` keeps that.
 ``rows.json`` holds the stuck ones, the longest wait first::
 
     {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
 
 A source that is missing, too old or of another shape is itself a row, of the kind ``blind``, and the measurement ``sources`` is
 ``attention``: a list that can't see must not look short. A finder that reads such a source is left out of that run. A query that
-is wrong fails the run and changes nothing. A rehearsal reads the real sources and keeps a history of its own.
+is wrong, or returns a date that is no date or still to come, fails the run and changes nothing. A rehearsal reads the real
+sources and keeps a history of its own.
 
 Standard considered: alerting rules, such as Prometheus's ``for:``. They tell of a value that a metric holds; this lists
 work items, each with its own age, from tables, and adds no server.
@@ -113,16 +114,19 @@ class _Body(Protocol):
 
 
 class S3(Protocol):
-    def list_objects_v2(self, *, Bucket: str, Prefix: str) -> Mapping[str, object]: ...  # noqa: N803 - boto3's spelling
-    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...  # noqa: N803
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...  # noqa: N803 - boto3's spelling
 
 
 def fetch(s3: S3, bucket: str, key: str) -> bytes | None:
     """The object, or None where there is none."""
-    listed = cast("list[Mapping[str, object]]", s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", []))
-    if not any(entry["Key"] == key for entry in listed):
+    try:
+        return cast("_Body", s3.get_object(Bucket=bucket, Key=key)["Body"]).read()
+    except Exception as error:
+        # Read off the exception, because boto3 is not a dependency of this package's base install.
+        response = cast("dict[str, dict[str, str]]", getattr(error, "response", {}))
+        if response.get("Error", {}).get("Code") != "NoSuchKey":
+            raise
         return None
-    return cast("_Body", s3.get_object(Bucket=bucket, Key=key)["Body"]).read()
 
 
 def moment(value: object) -> datetime:
@@ -212,11 +216,11 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
     for kind, rows in found.items():
         for row in rows:
             item = cast("str", row["item"])
-            since = row["since"]
-            if not since or datetime.fromisoformat(since) > now:
-                since = first.get((kind, item), now.isoformat())
+            since = row["since"] or first.get((kind, item), now.isoformat())
             seen.append({"kind": kind, "item": item, "since": since})
             began = datetime.fromisoformat(since)
+            if began > now + CLOCKS:
+                raise ValueError(f"the finder {kind} returned a date that is still to come")
             hours = (now - began).total_seconds() / 3600
             if kind == BLIND or hours >= config.finders[kind].hours:
                 dated.append((began, {"kind": kind, "item": item, "what": row["what"], "since": since, "hours": round(hours, 1)}))
