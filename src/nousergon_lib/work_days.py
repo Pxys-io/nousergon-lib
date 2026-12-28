@@ -531,8 +531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors())
         parser.error(f"the settings are not valid: {places}")
     except (OSError, UnreadableError) as exc:
-        # Its text gives the error's type and line, never the file's content.
-        parser.error(f"the settings cannot be read: {exc if isinstance(exc, UnreadableError) else type(exc).__name__}")
+        parser.error(f"the settings cannot be read ({type(exc).__name__})")
     try:
         _ = ZoneInfo(settings.zone)
     except (KeyError, ValueError):
