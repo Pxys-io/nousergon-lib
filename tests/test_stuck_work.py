@@ -123,8 +123,9 @@ def test_a_record_of_another_shape_is_named_and_not_read_as_an_empty_list(s3: S3
     put(s3, "review-wait/rows.json", body)
     assert run(s3) == ("attention", [("blind", "review-wait/rows.json", 0.0)])
     reviews(s3)
-    put(s3, "console-copy/console.sqlite", b"no database at all" * 99)
-    assert run(s3) == ("attention", [("blind", "console-copy/console.sqlite", 0.0)])
+    for broken in (b"", b"no database at all" * 99, (tmp_path / "made.sqlite").read_bytes()[:-2048]):
+        put(s3, "console-copy/console.sqlite", broken)
+        assert run(s3) == ("attention", [("blind", "console-copy/console.sqlite", 0.0)])
 
 
 def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_list(s3: S3, tmp_path: Path) -> None:
@@ -138,15 +139,22 @@ def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_lis
 
 
 @pytest.mark.parametrize("sql", [
-    "DELETE FROM reviews RETURNING row AS item, row AS what, NULL AS since",
-    "SELECT name AS item, state AS what, NULL AS since FROM Copy.Component",
-    "SELECT row AS item, (SELECT count(*) FROM copy.component) AS what, NULL AS since FROM reviews",
+    "SELECT name AS item, state AS what, NULL AS since FROM component",
+    "SELECT 'x' AS item, count(*) AS what, NULL AS since FROM Copy.component",
 ])
-def test_a_finder_can_neither_write_nor_read_a_source_it_does_not_name(s3: S3, tmp_path: Path, sql: str) -> None:
+def test_a_finder_can_not_read_a_source_it_does_not_name(s3: S3, tmp_path: Path, sql: str) -> None:
     reviews(s3, ("old", 1.5))
     components(s3, tmp_path, router="error")
     with pytest.raises(sqlite3.DatabaseError):
         _ = run(s3, settings=config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": sql}}))
+
+
+def test_what_one_finder_writes_the_next_does_not_see(s3: S3, tmp_path: Path) -> None:
+    reviews(s3, ("old", 1.5))
+    components(s3, tmp_path)
+    asked = {"hours": 1, "reads": ["reviews"], "sql": "SELECT row AS item, 'x' AS what, row->>'since' AS since FROM reviews"}
+    emptied = {**asked, "sql": "DELETE FROM reviews RETURNING row AS item, row AS what, NULL AS since"}
+    assert len(run(s3, settings=config(finders={"first": emptied, "second": asked}))[1]) == 1
 
 
 @pytest.mark.parametrize(("name", "reads"), [("blind", "reviews"), ("review", "other")])

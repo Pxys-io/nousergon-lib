@@ -23,7 +23,7 @@ A source that ends in ``.sqlite`` (:mod:`nousergon_lib.table_copy` makes one) is
 Any other is JSON, and its list ``rows`` (or the one that ``list`` names) becomes a table of that name with one column,
 ``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed.
 
-A finder is a query, which can only read, and only the sources it names in ``reads``. It returns ``item``, ``what`` and ``since`` for
+A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``, ``what`` and ``since`` for
 everything that waits; a row counts as stuck once ``hours`` have passed since then. Where ``since`` is null, it is when a run first saw the item, which ``seen.json`` keeps.
 ``rows.json`` holds the stuck ones, the longest wait first::
 
@@ -62,8 +62,6 @@ from nousergon_lib.run_check import Measurement, run_check, store_rows
 COLUMNS = {"item", "what", "since"}
 #: The kind of a row that names a source the run could not use.
 BLIND = "blind"
-#: What a finder's statement may do. SQLite asks for each step while it prepares the statement.
-READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]*$")]
 Hours = Annotated[int, Field(gt=0)]
@@ -82,8 +80,8 @@ class Finder(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     hours: Hours
-    #: The names of its sources.
-    reads: list[Name] = Field(min_length=1)
+    #: The names of its sources. SQLite attaches at most ten databases.
+    reads: list[Name] = Field(min_length=1, max_length=10)
     sql: Annotated[str, StringConstraints(min_length=1)]
 
 
@@ -123,59 +121,62 @@ def fetch(s3: S3, bucket: str, key: str) -> tuple[bytes, datetime] | None:
     return cast("_Body", got["Body"]).read(), cast("datetime", got["LastModified"])
 
 
-def load(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder: Path) -> None:
+def attach(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder: Path) -> None:
     """Attaches the source as a database of its own name; ValueError when it doesn't hold what the config says."""
     if source.record.endswith(".sqlite"):
         file = folder / f"{name}.sqlite"
         _ = file.write_bytes(body)
         try:
-            _ = db.execute(f"ATTACH DATABASE ? AS {name}", (str(file),))
+            _ = db.execute(f'ATTACH DATABASE ? AS "{name}"', (str(file),))
+            sound = body and db.execute(f'PRAGMA "{name}".quick_check(1)').fetchone() == ("ok",)
         except sqlite3.DatabaseError:
-            raise ValueError("the record is not a database") from None
+            sound = False
+        if not sound:
+            raise ValueError("the record is not a whole database")
         return
-    document = cast("object", json.loads(body))
+    try:
+        document = cast("object", json.loads(body))
+    except ValueError:
+        raise ValueError("the record is not JSON") from None
     rows = cast("dict[str, object]", document).get(source.list) if isinstance(document, dict) else None
     if not isinstance(rows, list):
         raise ValueError(f"the record has no list {source.list}")  # noqa: TRY004 - the record is wrong, not a caller
-    _ = db.execute(f"ATTACH DATABASE ':memory:' AS {name}")
-    _ = db.execute(f"CREATE TABLE {name}.{name} (row TEXT)")
-    _ = db.executemany(f"INSERT INTO {name}.{name} VALUES (?)",  # noqa: S608 - a checked name
+    _ = db.execute(f"""ATTACH DATABASE ':memory:' AS "{name}" """)
+    _ = db.execute(f'CREATE TABLE "{name}"."{name}" (row TEXT)')
+    _ = db.executemany(f'INSERT INTO "{name}"."{name}" VALUES (?)',  # noqa: S608 - a checked name
                        [(json.dumps(row),) for row in cast("list[object]", rows)])
 
 
-def find(db: sqlite3.Connection, finder: Finder, sources: Mapping[str, Source]) -> list[dict[str, str | None]]:
-    def allow(action: int, _table: str | None, _column: str | None, schema: str | None, _trigger: str | None) -> int:
-        foreign = action == sqlite3.SQLITE_READ and schema in sources and schema not in finder.reads
-        return sqlite3.SQLITE_OK if action in READING and not foreign else sqlite3.SQLITE_DENY
-
-    db.set_authorizer(allow)
-    cursor = db.execute(finder.sql)
-    names = [cast("str", column[0]) for column in cursor.description]
-    if set(names) != COLUMNS:
-        raise ValueError("a finder must return item, what and since")
-    return [dict(zip(names, cast("tuple[str | None, ...]", row), strict=True)) for row in cursor]
+def find(sources: Mapping[str, tuple[Source, bytes]], sql: str) -> list[dict[str, str | None]]:
+    """What the query returns from copies of these sources alone, so that no query meets another's sources or writes."""
+    with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
+        for name, (source, body) in sources.items():
+            attach(db, name, source, body, Path(folder))
+        cursor = db.execute(sql)
+        names = [cast("str", column[0]) for column in cursor.description or ()]
+        if set(names) != COLUMNS:
+            raise ValueError("a finder must return item, what and since")
+        return [dict(zip(names, cast("tuple[str | None, ...]", row), strict=True)) for row in cursor]
 
 
 def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measurement]:
     blind: dict[str, str] = {}
-    found: dict[str, list[dict[str, str | None]]] = {}
-    with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
-        for name, source in config.sources.items():
-            got = fetch(s3, config.bucket, f"{CHECKS_PREFIX}{source.record}")
-            if got is None:
-                blind[name] = "the record is missing"
-            elif now - got[1] > timedelta(hours=source.hours):
-                blind[name] = f"the record is {(now - got[1]).total_seconds() / 3600:.0f} hours old"
-            else:
+    bodies: dict[str, tuple[Source, bytes]] = {}
+    for name, source in config.sources.items():
+        got = fetch(s3, config.bucket, f"{CHECKS_PREFIX}{source.record}")
+        if got is None:
+            blind[name] = "the record is missing"
+        elif now - got[1] > timedelta(hours=source.hours):
+            blind[name] = f"the record is {(now - got[1]).total_seconds() / 3600:.0f} hours old"
+        else:
+            bodies[name] = source, got[0]
+            with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
                 try:
-                    load(db, name, source, got[0], Path(folder))
-                except json.JSONDecodeError:
-                    blind[name] = "the record is not JSON"
+                    attach(db, name, source, got[0], Path(folder))
                 except ValueError as error:
                     blind[name] = str(error)
-        for kind, finder in config.finders.items():
-            if not any(name in blind for name in finder.reads):
-                found[kind] = find(db, finder, config.sources)
+    found = {kind: find({name: bodies[name] for name in finder.reads}, finder.sql)
+             for kind, finder in config.finders.items() if not any(name in blind for name in finder.reads)}
     for name, what in blind.items():
         found.setdefault(BLIND, []).append({"item": config.sources[name].record, "what": what, "since": None})
 
