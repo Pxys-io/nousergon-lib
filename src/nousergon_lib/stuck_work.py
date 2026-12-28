@@ -165,7 +165,7 @@ def attach(db: sqlite3.Connection, name: str, source: Source, body: bytes, folde
     _ = db.execute(f'CREATE TABLE main."{name}" (row TEXT)')
     _ = db.executemany(f'INSERT INTO main."{name}" VALUES (?)',  # noqa: S608 - a checked name
                        [(json.dumps(row, ensure_ascii=False),) for row in cast("list[object]", rows)])
-    return moment(fields.get("generated_utc") or fields.get("ran_at"))
+    return moment(fields.get("generated_utc", fields.get("ran_at")))
 
 
 def find(sources: Mapping[str, tuple[Source, bytes]], sql: str) -> list[dict[str, str | None]]:
@@ -178,7 +178,8 @@ def find(sources: Mapping[str, tuple[Source, bytes]], sql: str) -> list[dict[str
         if sorted(names) != COLUMNS:
             raise ValueError("a finder must return item, what and since")
         rows = [dict(zip(names, cast("tuple[object, ...]", row), strict=True)) for row in cursor]
-    if any(not isinstance(value, str) and (value is not None or name == "item") for row in rows for name, value in row.items()):
+    if any(not isinstance(value, str) and value is not None for row in rows for value in row.values()) or not all(
+            row["item"] for row in rows):
         raise ValueError("a finder must return text, and an item in every row")
     return cast("list[dict[str, str | None]]", rows)
 
@@ -216,7 +217,7 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
     for kind, rows in found.items():
         for row in rows:
             item = cast("str", row["item"])
-            since = row["since"] or first.get((kind, item), now.isoformat())
+            since = first.get((kind, item), now.isoformat()) if row["since"] is None else row["since"]
             seen.append({"kind": kind, "item": item, "since": since})
             began = datetime.fromisoformat(since)
             if began > now + CLOCKS:

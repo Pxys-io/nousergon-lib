@@ -200,11 +200,12 @@ def test_a_record_from_the_future_is_not_believed_for_ever(s3: S3, tmp_path: Pat
     assert run(s3)[0] == "attention"
 
 
-def test_a_date_still_to_come_is_no_quiet_way_off_the_list(s3: S3, tmp_path: Path) -> None:
-    components(s3, tmp_path)
-    reviews(s3, ("misdated", -9000))
-    with pytest.raises(ValueError, match="still to come"):
-        _ = run(s3)
+@pytest.mark.parametrize("since", ["2999-01-01T00:00:00+00:00", "", "soon"])
+def test_a_wrong_date_is_no_quiet_way_off_the_list(s3: S3, since: str) -> None:
+    reviews(s3, ("old", 1.5))
+    sql = f"SELECT row->>'url' AS item, 'x' AS what, '{since}' AS since FROM reviews"  # noqa: S608
+    with pytest.raises(ValueError, match="still to come|Invalid isoformat"):
+        _ = run(s3, settings=config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": sql}}))
 
 
 def test_a_field_with_an_accent_is_found(s3: S3) -> None:
