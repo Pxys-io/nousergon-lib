@@ -117,6 +117,16 @@ def test_a_source_that_is_missing_or_old_is_named_and_its_items_keep_their_age(s
     assert run(s3, later=5, settings=wide) == ("ok", [("failing", "router", 5.0)])
 
 
+@pytest.mark.parametrize("body", [b'{"rows": {}}', b'{"rows": ""}', b"[]", b"{", b""])
+def test_a_record_of_another_shape_is_named_and_not_read_as_an_empty_list(s3: S3, tmp_path: Path, body: bytes) -> None:
+    components(s3, tmp_path, router="ok")
+    put(s3, "review-wait/rows.json", body)
+    assert run(s3) == ("attention", [("blind", "review-wait/rows.json", 0.0)])
+    reviews(s3)
+    put(s3, "console-copy/console.sqlite", b"no database at all" * 99)
+    assert run(s3) == ("attention", [("blind", "console-copy/console.sqlite", 0.0)])
+
+
 def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_list(s3: S3, tmp_path: Path) -> None:
     reviews(s3, ("old", 1.5))
     components(s3, tmp_path)
@@ -143,6 +153,12 @@ def test_a_finder_can_neither_write_nor_read_a_source_it_does_not_name(s3: S3, t
 def test_a_finder_can_not_pass_for_a_missing_source_or_name_one_that_is_not_there(name: str, reads: str) -> None:
     with pytest.raises(ValueError, match="finder"):
         _ = config(finders={name: {"hours": 1, "reads": [reads], "sql": "SELECT 1"}})
+
+
+def test_a_source_can_not_take_the_name_of_a_database_that_sqlite_has() -> None:
+    with pytest.raises(ValueError, match="main or temp"):
+        _ = config(sources={"main": {"record": "x.json", "hours": 1}},
+                   finders={"review": {"hours": 1, "reads": ["main"], "sql": "SELECT 1"}})
 
 
 def test_a_rehearsal_keeps_its_own_history(s3: S3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

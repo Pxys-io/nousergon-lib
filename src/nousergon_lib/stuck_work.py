@@ -29,7 +29,7 @@ everything that waits; a row counts as stuck once ``hours`` have passed since th
 
     {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
 
-A source that is missing or too old is itself a row, of the kind ``blind``, and the measurement ``sources`` is
+A source that is missing, too old or of another shape is itself a row, of the kind ``blind``, and the measurement ``sources`` is
 ``attention``: a list that can't see must not look short. A finder that reads such a source is left out of that run. A query that
 is wrong fails the run and changes nothing. A rehearsal reads the real sources and keeps a history of its own.
 
@@ -98,6 +98,8 @@ class Config(CheckSettings):
     def _names(self) -> Config:
         if BLIND in self.finders:
             raise ValueError("no finder may be named blind: that is the kind of a source that can't be read")
+        if {"main", "temp"} & set(self.sources):
+            raise ValueError("no source may be named main or temp: SQLite has databases of these names")
         if any(name not in self.sources for finder in self.finders.values() for name in finder.reads):
             raise ValueError("a finder reads a source that is not in sources")
         return self
@@ -122,20 +124,28 @@ def fetch(s3: S3, bucket: str, key: str) -> tuple[bytes, datetime] | None:
 
 
 def load(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder: Path) -> None:
+    """Attaches the source as a database of its own name; ValueError when it doesn't hold what the config says."""
     if source.record.endswith(".sqlite"):
         file = folder / f"{name}.sqlite"
         _ = file.write_bytes(body)
-        _ = db.execute(f"ATTACH DATABASE ? AS {name}", (str(file),))
+        try:
+            _ = db.execute(f"ATTACH DATABASE ? AS {name}", (str(file),))
+        except sqlite3.DatabaseError:
+            raise ValueError("the record is not a database") from None
         return
-    rows = cast("dict[str, list[object]]", json.loads(body))[source.list]
-    _ = db.execute(f"CREATE TABLE {name} (row TEXT)")
-    _ = db.executemany(f"INSERT INTO {name} VALUES (?)", [(json.dumps(row),) for row in rows])  # noqa: S608 - a checked name
+    document = cast("object", json.loads(body))
+    rows = cast("dict[str, object]", document).get(source.list) if isinstance(document, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError(f"the record has no list {source.list}")  # noqa: TRY004 - the record is wrong, not a caller
+    _ = db.execute(f"ATTACH DATABASE ':memory:' AS {name}")
+    _ = db.execute(f"CREATE TABLE {name}.{name} (row TEXT)")
+    _ = db.executemany(f"INSERT INTO {name}.{name} VALUES (?)",  # noqa: S608 - a checked name
+                       [(json.dumps(row),) for row in cast("list[object]", rows)])
 
 
 def find(db: sqlite3.Connection, finder: Finder, sources: Mapping[str, Source]) -> list[dict[str, str | None]]:
-    def allow(action: int, table: str | None, _column: str | None, schema: str | None, _trigger: str | None) -> int:
-        source = schema if schema in sources else table
-        foreign = action == sqlite3.SQLITE_READ and source in sources and source not in finder.reads
+    def allow(action: int, _table: str | None, _column: str | None, schema: str | None, _trigger: str | None) -> int:
+        foreign = action == sqlite3.SQLITE_READ and schema in sources and schema not in finder.reads
         return sqlite3.SQLITE_OK if action in READING and not foreign else sqlite3.SQLITE_DENY
 
     db.set_authorizer(allow)
@@ -157,7 +167,12 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
             elif now - got[1] > timedelta(hours=source.hours):
                 blind[name] = f"the record is {(now - got[1]).total_seconds() / 3600:.0f} hours old"
             else:
-                load(db, name, source, got[0], Path(folder))
+                try:
+                    load(db, name, source, got[0], Path(folder))
+                except json.JSONDecodeError:
+                    blind[name] = "the record is not JSON"
+                except ValueError as error:
+                    blind[name] = str(error)
         for kind, finder in config.finders.items():
             if not any(name in blind for name in finder.reads):
                 found[kind] = find(db, finder, config.sources)
