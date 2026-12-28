@@ -24,6 +24,7 @@ from nousergon_lib.costs.ledger.config import AwsSpec, UsageSpec
 from nousergon_lib.costs.ledger.cur import CUR_COLUMNS, CurExport, publish_closed_period, read_current
 from nousergon_lib.costs.ledger.lines import (
     Line,
+    aws_export_through,
     credit_split,
     fell_from,
     line_forecast,
@@ -2183,6 +2184,73 @@ def test_a_budget_page_that_reached_no_channel_is_sent_again_next_run(world: tup
     alerts = FakeAlerts()
     assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
     assert len(alerts.budget_pages()) == 1
+
+
+def _aws_days(line_id: str, through: int, mtd: float) -> list[tuple[object, ...]]:
+    return [
+        (
+            line_id,
+            "aws",
+            line_id.removeprefix("aws:"),
+            date(2026, 3, n + 1),
+            None,
+            mtd,
+            mtd,
+            n,
+            "reading",
+            datetime(2026, 3, n + 1, 23, tzinfo=UTC),
+            date(2026, 3, n),
+            0.0,
+            mtd,
+        )
+        for n in range(1, through + 1)
+    ]
+
+
+def _stale_and_through(rows: list[dict[str, object]]) -> dict[str, tuple[bool, object]]:
+    return {
+        str(r["line_id"]): (r["status"] == "stale", r["data_through"])
+        for r in rows
+        if str(r["line_id"]).startswith("aws:")
+    }
+
+
+def test_an_aws_service_that_left_a_fresh_billing_export_is_not_stale() -> None:
+    """The incident: a service renamed in the export kept its old line, stale for weeks at $0."""
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10), aws_through=date(2026, 3, 9))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (False, "2026-03-09"),
+        "aws:Example Compute": (False, "2026-03-09"),
+    }
+
+
+def test_aws_lines_take_an_old_export_cutoff_even_when_their_own_rows_run_later() -> None:
+    """A replacement export through day 4: no line may keep the day 9 an earlier export gave it."""
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10), aws_through=date(2026, 3, 4))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (True, "2026-03-04"),
+        "aws:Example Compute": (True, "2026-03-04"),
+    }
+
+
+def test_without_an_export_cutoff_each_aws_line_keeps_its_own() -> None:
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    rows = page_rows(stored, "2026-03", today=date(2026, 3, 10))
+    assert _stale_and_through(rows) == {
+        "aws:Example Stream": (True, "2026-03-03"),
+        "aws:Example Compute": (False, "2026-03-09"),
+    }
+
+
+def test_the_cutoff_is_the_current_documents_not_the_stored_rows() -> None:
+    """Rows equal but for their read time are not rewritten, so the stored rows cannot tell which export
+    is newest: the cutoff comes from the document this run read."""
+    doc = {"totals": {"through": "2026-03-04"}}
+    assert aws_export_through(doc) == date(2026, 3, 4)
+    assert aws_export_through({"totals": {}}) is None
+    assert aws_export_through({}) is None
 
 
 def test_a_fallen_line_carries_its_last_good_forecast_so_the_total_has_one() -> None:
