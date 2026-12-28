@@ -41,6 +41,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_args import read_config
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_app import installation_token
@@ -69,16 +70,10 @@ class Target(BaseModel):
         return f"{self.repo}:{self.workflow}"
 
 
-class Config(BaseModel):
+class Config(CheckSettings):
     """The operator's config file."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    check_id: str
-    bucket: str
-    #: How often the caller really runs this, and how late a run may be before its record is stale.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
+    bucket: Annotated[str, StringConstraints(min_length=1)]
     targets: list[Target] = Field(min_length=1)
 
     @field_validator("targets")

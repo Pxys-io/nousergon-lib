@@ -707,9 +707,16 @@ def _track(item: Thing, settings: Settings) -> str | None:
 
 def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], since: datetime | None,
              opened: datetime, claims: Iterable[Claim], settings: Settings, now: datetime,
-             pool: ThreadPoolExecutor, frozen: Iterable[Key] = ()) -> tuple[Reading, list[Move]]:
-    """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read."""
+             pool: ThreadPoolExecutor, frozen: Iterable[Key] = (),
+             archived: Iterable[str] = ()) -> tuple[Reading, list[Move]]:
+    """Read GitHub and give the moves that bring ``rows`` up to date. ``opened`` is when the first run read.
+
+    ``archived`` names the repositories (owner/name) that GitHub has made read-only. Nobody can finish an item that is
+    still there, so one that has not ended is dropped, with the repository as its evidence; one moved out before the
+    archive is followed to its new place as usual. Nothing in an archived repository starts.
+    """
     reading = read_lists(github, repos, since, settings, pool)
+    shut = {repo.lower() for repo in archived}
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
         by_key.setdefault(claim.key, []).append(claim)
@@ -787,6 +794,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             row = rows[item_id]
             gone = Stand(WAITING, now, f"missing@{now.isoformat()}", MISSING)
             return moves(row, item_id, row.key, row.kind, row.track, row.pulls, Event("", row.at, None), gone)
+        # Judged where it is now, so a transfer out of the repository before its archive is followed.
+        archived_now = item.key.repo in shut
+        if archived_now and (row is None or row.state in ENDED):
+            return []
         item_claims = by_key.get(item.key, [])
         past = history(github.pages(f"/repos/{item.key.repo}/issues/{item.key.number}/timeline?per_page=100"), settings)
         naming = {pull.key: pull for pull in past.pulls if item.key in pull.names}
@@ -819,6 +830,9 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
             to = stand(item, past, named, item_claims, begun, proof, settings, now)
+        if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
+            to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
+                       evidence=f"https://github.com/{item.key.repo}")
         return moves(row, item_id, item.key, item.kind, _track(item, settings),
                      tuple(sorted(str(pull.key) for pull in named)), begun[0], to)
 
@@ -895,11 +909,14 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
     return made
 
 
-def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings) -> list[str]:
-    """The items on which the ledger and GitHub's lists differ, each with how."""
+def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings, archived: Iterable[str] = ()) -> list[str]:
+    """The items on which the ledger and GitHub's lists differ, each with how. One in an ``archived`` repository can't."""
     wrong: list[str] = []
     places = {row.key: row for row in rows.values()}
+    shut = {repo.lower() for repo in archived}
     for key, one in reading.things.items():
+        if key.repo in shut:
+            continue
         row = rows.get(one.id) or places.get(key)
         if row is None:
             held = bool(one.assignees or one.labels & set(settings.start_labels) or any(
@@ -1041,8 +1058,10 @@ def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
 def measure(settings: Settings, check_id: str, console_schema: str, bucket: str, publish: bool,
             now: datetime) -> list[Measurement]:
     token, run_id = required_env("GITHUB_TOKEN"), uuid4().hex
-    covered = [cast("str", repo["full_name"]) for repo in org_repos(settings.org, token)
+    repos = org_repos(settings.org, token)
+    covered = [cast("str", repo["full_name"]) for repo in repos
                if not repo.get("archived") and cast("str", repo["name"]) not in settings.left_out]
+    archived = [cast("str", repo["full_name"]) for repo in repos if repo.get("archived")]
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
     since, opened, claims, last_run = None, now, [], None
@@ -1067,7 +1086,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     github = GitHub(token)
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
-        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen)
+        reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
+                                 archived=archived)
         tracks = read_tracks(github, settings, now, pool)
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
@@ -1080,7 +1100,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
     else:
         rows = {move.row.item: move.row for move in made}
-    wrong = (record_problems + broken + disagreements(reading, rows, settings)
+    wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "first": since is None,

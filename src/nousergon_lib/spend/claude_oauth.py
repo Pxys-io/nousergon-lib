@@ -59,6 +59,8 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from nousergon_lib.spend.models import ClaudeOAuthSource, SpendError
+from nousergon_lib.spend.values import iso_time
+from nousergon_lib.spend.values import number as _number
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"  # noqa: S105 - an endpoint URL, not a credential
@@ -219,16 +221,6 @@ def _object(value: object) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
-def _number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
-
-
 def _read_json(path: Path) -> dict[str, object]:
     """A JSON object from ``path``, or ``{}`` when it is absent, unreadable or not an object."""
     try:
@@ -387,13 +379,7 @@ def backoff_seconds(failures: int, retry_after: float | None = None) -> float:
 
 
 def _aware(raw: object) -> datetime | None:
-    if not isinstance(raw, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return iso_time(raw, assume_utc=True)
 
 
 class _RefreshFailed(Exception):
