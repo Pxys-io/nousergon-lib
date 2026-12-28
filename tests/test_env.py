@@ -160,9 +160,6 @@ def _mutated(mutate) -> dict:
 @pytest.mark.parametrize(
     "mutate, needle",
     [
-        (lambda d: d.update(surprise=1), "<key>: extra_forbidden"),
-        (lambda d: d["environments"]["prod"].update(colour="blue"), "environments.<key>.<key>: extra_forbidden"),
-        (lambda d: d["environments"]["prod"]["state_store"].update(extra="x"), "state_store.<key>: extra_forbidden"),
         (lambda d: d["environments"]["prod"].pop("region"), "region"),
         (lambda d: d["environments"]["prod"]["state_store"].pop("neon_branch"), "neon_branch"),
         (lambda d: d["environments"]["prod"].update(account="12345"), "account"),
@@ -186,7 +183,6 @@ def _mutated(mutate) -> dict:
         (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["IB-Paper"]), "routing_allowed.<key>: string_pattern_mismatch"),
         (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed=["ib_paper", "ib_paper"]), "trader: repeated_route"),
         (lambda d: d["environments"]["prod"]["trader"].update(routing_allowed="ib_paper"), "routing_allowed"),
-        (lambda d: d["environments"]["prod"]["trader"].update(extra="x"), "trader.<key>: extra_forbidden"),
         (lambda d: d.update(default="qa"), "unknown_default_environment"),
         (lambda d: d.update(schema_version=2), "unsupported_schema_version"),
         (lambda d: d.update(environments={}), "environments"),
@@ -197,6 +193,17 @@ def test_schema_rejects(mutate, needle, tmp_path):
     path = _write(tmp_path, _mutated(mutate))
     with pytest.raises(env.RegistrySchemaError, match=re.escape(needle)):
         env.load_registry(path)
+
+
+def test_a_key_added_for_another_reader_does_not_stop_a_pinned_release(tmp_path):
+    """2026-12-28: a new key for one product stopped the weekly reading list, whose release was older than the key."""
+    def newer(doc):
+        doc["owner"] = "example"
+        prod = doc["environments"]["prod"]
+        prod["job_types"] = ["small"]
+        for section in (prod["state_store"], prod["trader"], prod["stores"]["crucible"]):
+            section["added"] = "later"
+    assert env.resolve("prod", registry=_write(tmp_path, _mutated(newer))).as_dict() == env.resolve("prod").as_dict()
 
 
 def test_non_mapping_registry_is_rejected(tmp_path):
@@ -218,7 +225,6 @@ def test_invalid_yaml_and_missing_file_raise(tmp_path):
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda d: d.update({"secret-key": 1}),
         lambda d: d.update(default="secret"),
         lambda d: d["environments"].update({"Secret": d["environments"]["prod"]}),
         lambda d: d["environments"].update({"secret-env": {}}),
