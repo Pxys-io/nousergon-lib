@@ -46,14 +46,16 @@ A selection is a ``collect_list`` entry whose ``include`` filters match on the u
 ``"(_SYSTEMD_)?UNIT":"(example-|other)``. An entry with ``units`` is none: journalctl settles those patterns when the agent
 starts, and a unit whose first line comes later is left out. Nor is one with ``matches``, which sends chosen lines only.
 
-With ``cpu``, a fourth, ``unit-cpu``, is ``attention`` when one service used more CPU in the last hour than the config
-allows, unless ``exempt`` names it::
+With ``cpu``, a fourth, ``unit-cpu``, is ``attention`` when one service used more CPU than the config allows, unless
+``exempt`` names it::
 
     cpu: {seconds_per_hour: 1800, exempt: ["example-builder*"]}
 
-Each run compares systemd's ``CPUUsageNSec`` with the last ``units.json`` and keeps the readings of one hour there, with
-the five highest in ``cpu_last_hour``. The counter starts again with each start of a unit, so of a unit that ran several
-times between two readings only the last run counts: the figure can be too low, never too high.
+``units.json`` keeps the counters (``CPUUsageNSec``) of about an hour, and each run adds up how much each grew between
+its own readings there, as Prometheus' ``increase()`` does. ``cpu_since`` is the oldest reading and ``cpu_last_hour``
+the five highest services from then on; the limit grows with a span over an hour. What can't be placed in the span isn't
+counted: a service first read in it counts from there, unless its run began in it. The counter starts again with each
+start, so of several runs between two readings only the last counts. The figure can be too low, never too high.
 
 Command lines, environments and unit text are never printed or stored: one JSON line per
 step names only a count and a state.
@@ -72,7 +74,6 @@ import re
 import shlex
 import stat
 import sys
-from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
@@ -91,7 +92,7 @@ from nousergon_lib.run_check import Measurement, run_check
 #: The properties read for every unit, in one call.
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
-    "ActiveEnterTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
+    "ActiveEnterTimestamp", "InactiveExitTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
     "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup",
     "Environment", "EnvironmentFiles", "User",
 )
@@ -179,6 +180,7 @@ class Row(BaseModel):
     memory_peak_bytes: int | None
     tasks: int | None
     restarts: int | None
+    #: When the unit last left the inactive state, so when its CPU counter began.
     started: str | None = None
 
 
@@ -192,17 +194,32 @@ class Host(BaseModel):
     mem_available_bytes: int | None
 
 
-class Reading(BaseModel):
-    """The CPU seconds each service used from the reading before, at ``since``, to this one; those under one are left out."""
+class Counter(BaseModel):
+    """systemd's CPU counter of one service: the seconds since ``started``, in the run that ``run`` names."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    since: Annotated[AwareDatetime, Field(strict=False)]
-    seconds: dict[str, float]
+    seconds: float
+    run: str | None
+    started: Annotated[AwareDatetime, Field(strict=False)] | None
+
+    def continues(self, last: Counter) -> bool:
+        """Whether both belong to one run. systemd names no run of some finished units; their start then tells them apart."""
+        same = self.run == last.run if self.run and last.run else self.started == last.started
+        return same and self.seconds >= last.seconds
+
+
+class Reading(BaseModel):
+    """The CPU counters of the services that systemd answered for at one moment."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    at: Annotated[AwareDatetime, Field(strict=False)]
+    counters: dict[str, Counter]
 
 
 class Used(BaseModel):
-    """One service's CPU seconds in the last hour."""
+    """One service's CPU seconds since ``Document.cpu_since``."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -218,6 +235,7 @@ class Document(BaseModel):
     generated_utc: str
     host: Host
     rows: list[Row]
+    cpu_since: Annotated[AwareDatetime, Field(strict=False)] | None = None
     cpu_last_hour: list[Used] = Field(default_factory=list)
     cpu_readings: list[Reading] = Field(default_factory=list)
 
@@ -324,7 +342,7 @@ def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None, 
         last_run_seconds=ran.total_seconds() if ran is not None else None,
         memory_current_bytes=_number(values.get("MemoryCurrent")),
         memory_peak_bytes=_peak(_value(values.get("ControlGroup"))), tasks=_number(values.get("TasksCurrent")),
-        restarts=_number(values.get("NRestarts")), started=_iso(start),
+        restarts=_number(values.get("NRestarts")), started=_iso(_timestamp(values.get("InactiveExitTimestamp"))),
     )
 
 
@@ -521,48 +539,48 @@ def _logs_measurement(agent_config: Path, document: Document, complete: bool, no
                        condition="unit_logs" if state == "attention" else None)
 
 
-def _same_run(old: Row, row: Row) -> bool:
-    """Whether both read one run of a unit. systemd names no run of some finished units; their start then tells them apart."""
-    if old.invocation_id and row.invocation_id:
-        return old.invocation_id == row.invocation_id
-    return old.started == row.started
-
-
-def _cpu_reading(document: Document, last: Document) -> Reading:
-    """What each service used since the last document. A run that is not in that one began after it, so it counts whole."""
-    before = {row.unit: row for row in last.rows}
-    seconds: dict[str, float] = {}
-    for row in document.rows:
-        if row.kind != "service" or row.cpu_seconds is None:
-            continue
-        old = before.get(row.unit)
-        used = row.cpu_seconds - (old.cpu_seconds or 0) if old is not None and _same_run(old, row) else row.cpu_seconds
-        if used >= 1:
-            seconds[row.unit] = round(used, 1)
-    return Reading(since=datetime.fromisoformat(last.generated_utc), seconds=seconds)
+def _cpu_used(readings: Sequence[Reading]) -> dict[str, float]:
+    """The CPU seconds of each service from the first of ``readings`` to the last. Pure."""
+    used: dict[str, float] = {}
+    last: dict[str, Counter] = {}
+    for reading in readings:
+        for unit, counter in reading.counters.items():
+            before = last.get(unit)
+            if before is not None and counter.continues(before):
+                grown = counter.seconds - before.seconds
+            elif before is not None or (counter.started is not None and counter.started >= readings[0].at):
+                grown = counter.seconds  # a run that began after the first reading
+            else:
+                grown = 0  # how much of it is older can't be known
+            used[unit], last[unit] = used.get(unit, 0) + grown, counter
+    return used
 
 
 def _cpu_measurement(limit: CpuLimit, document: Document, last: Document | None, complete: bool, now: datetime,
                      max_age: timedelta) -> Measurement:
-    """Add this reading to ``document`` and judge the last hour. ``last`` is None on a host's first run."""
+    """Add this reading's counters to ``document`` and judge the last hour. ``last`` is None on a host's first run."""
+    counters = {row.unit: Counter(seconds=row.cpu_seconds, run=row.invocation_id,
+                                  started=datetime.fromisoformat(row.started) if row.started else None)
+                for row in document.rows if row.kind == "service" and row.cpu_seconds is not None}
+    # Half a cadence more than an hour, because a timer runs a little early or late.
+    kept = [reading for reading in (last.cpu_readings if last else []) if now - reading.at <= HOUR + max_age / 2]
+    document.cpu_readings = [*kept, Reading(at=now, counters=counters)]
+    since = document.cpu_since = document.cpu_readings[0].at
+    used = sorted(_cpu_used(document.cpu_readings).items(), key=lambda item: -item[1])
+    document.cpu_last_hour = [Used(unit=unit, seconds=round(seconds, 1)) for unit, seconds in used[:TOP] if seconds >= 1]
+    allowed = limit.seconds_per_hour * max(1, (now - since) / HOUR)
+    over = [f"{unit} used {seconds:.0f} s" for unit, seconds in used
+            if seconds > allowed and not any(fnmatchcase(unit, pattern) for pattern in limit.exempt)]
     state: Literal["ok", "attention", "unknown"] = "ok" if complete else "unknown"
-    detail = "the first reading: nothing to compare with yet" if complete else "systemd did not answer every unit"
-    if last is not None:
-        # Only what lies in the last hour counts, give or take half a cadence, because a timer runs a little early or late.
-        # After a longer outage that leaves out the new reading too: when its CPU was used can't be known.
-        document.cpu_readings = [reading for reading in (*last.cpu_readings, _cpu_reading(document, last))
-                                 if now - reading.since <= HOUR + max_age / 2]
-        used: Counter[str] = Counter()
-        for reading in document.cpu_readings:
-            used.update(reading.seconds)
-        document.cpu_last_hour = [Used(unit=unit, seconds=round(seconds, 1)) for unit, seconds in used.most_common(TOP)]
-        over = [f"{unit} used {seconds:.0f} s of CPU in the last hour" for unit, seconds in used.most_common()
-                if seconds > limit.seconds_per_hour and not any(fnmatchcase(unit, pattern) for pattern in limit.exempt)]
-        if over:
-            state, detail = "attention", f"{'; '.join(over)}; the limit is {limit.seconds_per_hour:g} s"
-        elif complete:
-            detail = (f"no service used over {limit.seconds_per_hour:g} s of CPU in the last hour" if document.cpu_readings
-                      else "the first reading after an outage: nothing to compare with yet")
+    if over:
+        state = "attention"
+        detail = f"CPU since {since:%H:%M} UTC: {', '.join(over)}; the limit is {allowed:.0f} s"
+    elif not complete:
+        detail = "systemd did not answer every unit"
+    elif kept:
+        detail = f"no service used over {allowed:.0f} s of CPU since {since:%H:%M} UTC"
+    else:
+        detail = "no reading of the last hour to compare with yet"
     return Measurement(key="unit-cpu", state=state, detail=detail, observed_at=now, max_age=max_age, final_at=now,
                        condition="unit_cpu" if state == "attention" else None)
 

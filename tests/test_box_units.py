@@ -31,6 +31,7 @@ UnitFileState=enabled
 InvocationID=0123456789abcdef0123456789abcdef
 TriggeredBy=example-worker.timer
 ActiveEnterTimestamp=@1700000000
+InactiveExitTimestamp=@1700000000
 StateChangeTimestamp=@1700000001
 ExecMainStartTimestamp=@1700000000
 ExecMainExitTimestamp=@0
@@ -48,6 +49,7 @@ UnitFileState=static
 InvocationID=
 TriggeredBy=example-job.timer
 ActiveEnterTimestamp=
+InactiveExitTimestamp=@1700000000
 StateChangeTimestamp=@1700000005
 ExecMainStartTimestamp=@1700000000
 ExecMainExitTimestamp=@1700000005
@@ -116,7 +118,7 @@ def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.
              "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "tasks": 3, "restarts": 0,
              "started": "2023-11-14T22:13:20+00:00"},
         ],
-        "cpu_last_hour": [], "cpu_readings": [],
+        "cpu_since": None, "cpu_last_hour": [], "cpu_readings": [],
     }
     assert calls == [
         ["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--type=service,timer,slice"],
@@ -486,11 +488,12 @@ class CpuHost:
     def put_object(self, *, Body: bytes, **_: object) -> None:
         self.held = Body
 
-    def read(self, minute: int, job_run: str, job_seconds: int, worker_seconds: int = 20, started: int = 0) -> box_units.Measurement:
+    def read(self, minute: int, job_run: str, job_seconds: int, worker_seconds: int = 20, started: int = 0,
+             answered: bool = True) -> box_units.Measurement:
         job = FINISHED.replace("InvocationID=", f"InvocationID={job_run}").replace("CPUUsageNSec=1", f"CPUUsageNSec={job_seconds}")
-        job = job.replace("ExecMainStartTimestamp=@1700000000", f"ExecMainStartTimestamp=@{1700000000 + 60 * started}")
+        job = job.replace("InactiveExitTimestamp=@1700000000", f"InactiveExitTimestamp=@{1700000000 + 60 * started}")
         worker = RUNNING.replace("CPUUsageNSec=20", f"CPUUsageNSec={worker_seconds}")
-        recorded(self.monkeypatch, "example-worker@one.service\nexample-job.service", "", worker + "\n\n" + job)
+        recorded(self.monkeypatch, "example-worker@one.service\nexample-job.service", "", worker + ("\n\n" + job if answered else ""))
         *_, cpu = box_units.measure(self.config, NOW + timedelta(minutes=minute), publish=True)
         return cpu
 
@@ -505,8 +508,8 @@ def test_a_job_that_burns_a_cpu_in_every_run_is_found_and_not_only_seen_by_hand(
     assert "example-job.service used 1900 s" in states[3].detail
     assert "worker" not in states[3].detail
     document = json.loads(box.held or b"")
+    assert document["cpu_since"] == "2023-11-14T22:30:00Z"
     assert document["cpu_last_hour"] == [{"unit": "example-worker@one.service", "seconds": 7200.0}, {"unit": "example-job.service", "seconds": 1000.0}]
-    assert len(document["cpu_readings"]) == 4
 
 
 def test_a_storage_failure_does_not_wipe_the_hour_already_read(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -515,7 +518,7 @@ def test_a_storage_failure_does_not_wipe_the_hour_already_read(host: None, monke
     box.down = True
     assert box.read(30, "a", 1900).state == "unknown"
     box.down = False
-    assert box.read(45, "a", 2000).detail.startswith("example-job.service used 1900 s")
+    assert box.read(45, "a", 2000).detail.startswith("CPU since 22:15 UTC: example-job.service used 1900 s")
     box.held = b"{"  # but a broken document is replaced, or the check would never recover
     assert box.read(60, "a", 2000).state == "unknown"
     assert box.read(75, "a", 2000).state == "ok"
@@ -527,8 +530,26 @@ def test_runs_that_systemd_gives_no_id_are_told_apart_by_their_start(host: None,
         "ok", "ok", "attention"]
 
 
-def test_what_was_used_during_an_outage_is_not_taken_for_the_last_hour(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cpu_that_can_not_be_placed_in_the_hour_is_not_taken_for_it(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
     box = CpuHost(monkeypatch)
     _ = box.read(0, "a", 100)
-    assert box.read(180, "a", 3700).state == "ok"
+    assert box.read(180, "a", 3700).state == "ok"  # an outage
     assert box.read(195, "a", 5600).state == "attention"
+
+
+def test_a_service_that_one_answer_leaves_out_is_not_charged_for_its_whole_life(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = CpuHost(monkeypatch)
+    _ = box.read(0, "a", 9000)
+    assert box.read(15, "a", 9000, answered=False).state == "unknown"
+    assert box.read(30, "a", 9000).state == "ok"
+    assert box.read(45, "a", 11000).state == "attention"
+    for minute in range(60, 135, 15):
+        _ = box.read(minute, "a", 11000, answered=False)
+    assert box.read(135, "a", 11000).state == "ok"  # no reading of it is left in the hour
+
+
+def test_a_span_over_an_hour_allows_as_much_more(host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = CpuHost(monkeypatch)
+    _ = box.read(0, "a", 100)
+    late = box.read(65, "a", 2000)
+    assert (late.state, late.detail) == ("ok", "no service used over 1950 s of CPU since 22:15 UTC")
