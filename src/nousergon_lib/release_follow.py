@@ -66,7 +66,7 @@ PYPI_JSON: Final = "https://pypi.org/pypi/{package}/json"
 #: A backstop on release pages read to find when a pin fell behind: 1,000 releases.
 MAX_RELEASE_PAGES: Final = 10
 RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
-NUMERIC: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+NUMERIC: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?")
 
 #: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
 REPLACED: Final = "replaced by: "
@@ -154,7 +154,8 @@ class Newest:
 def version_key(version: str) -> tuple[int, ...]:
     if not NUMERIC.fullmatch(version):
         raise Failed("version_not_numeric")
-    return tuple(int(part) for part in version.split("."))
+    base, _, post = version.partition(".post")
+    return (*tuple(int(part) for part in base.split(".")), -1, int(post) if post else 0)
 
 
 def _obj(value: object) -> Json:

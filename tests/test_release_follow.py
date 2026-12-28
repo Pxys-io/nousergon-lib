@@ -9,7 +9,17 @@ from typing import Any
 import pytest
 
 from nousergon_lib import agent_pr_lambda
-from nousergon_lib.release_follow import Follower, Function, Json, Settings, request_merge, request_open, run
+from nousergon_lib.release_follow import (
+    Failed,
+    Follower,
+    Function,
+    Json,
+    Settings,
+    request_merge,
+    request_open,
+    run,
+    version_key,
+)
 
 OLD, NEW = b"old-lock", b"new-lock"
 CONFIG = ("product/config.yaml",)
@@ -58,10 +68,11 @@ class FakeGitHub:
     patch = post
 
 
-def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: tuple[str, ...] = ()) -> Follower:
+def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: tuple[str, ...] = (),
+             version: str = "1.0.0") -> Follower:
     config = tmp_path / "product" / "config.yaml"
     config.parent.mkdir()
-    release = json.dumps({"version": "1.0.0", "lock_sha256": hashlib.sha256(OLD).hexdigest(), "staged": False},
+    release = json.dumps({"version": version, "lock_sha256": hashlib.sha256(OLD).hexdigest(), "staged": False},
                          separators=(", ", ": "))
     _ = config.write_text(f"""deploy:
   product: example
@@ -98,12 +109,40 @@ def proposal(state: str, message: str, *, mergeable: bool | None = True, opened:
 
 
 def outcome(tmp_path: Path, github: FakeGitHub, capsys: pytest.CaptureFixture[str],
-            merge: tuple[str, ...] = ()) -> tuple[Json, list[object]]:
+            merge: tuple[str, ...] = (), pinned_version: str = "1.0.0") -> tuple[Json, list[object]]:
     asked: list[object] = []
-    status = run(follower(tmp_path, github, asked, merge=merge), "test")
+    status = run(follower(tmp_path, github, asked, merge=merge, version=pinned_version), "test")
     line = json.loads(capsys.readouterr().out)
     assert status == (line["outcome"] == "failed")
     return line, asked
+
+
+def test_post_releases_order_after_their_base_and_before_the_next_release() -> None:
+    assert (version_key("0.0.1") < version_key("0.0.1.post9") < version_key("0.0.1.post45")
+            < version_key("0.0.2"))
+
+
+def test_a_post_release_is_still_not_a_prerelease() -> None:
+    with pytest.raises(Failed, match="^version_not_numeric$"):
+        _ = version_key("0.0.1rc1")
+
+
+def test_a_post_release_pin_follows_a_newer_post_release(tmp_path: Path, capsys) -> None:
+    class PostReleaseGitHub(FakeGitHub):
+        def get(self, path: str) -> object:
+            if path.startswith("/repos/example/product/releases"):
+                return [] if "page=1" not in path else [
+                    {"tag_name": "v0.0.1.post45", "draft": False, "prerelease": False,
+                     "published_at": "2026-12-23T00:00:00Z",
+                     "assets": [{"name": "host.lock", "digest": f"sha256:{hashlib.sha256(NEW).hexdigest()}"}]},
+                    {"tag_name": "v0.0.1.post9", "draft": False, "prerelease": False,
+                     "published_at": "2026-12-01T00:00:00Z", "assets": [{"name": "host.lock"}]},
+                ]
+            return super().get(path)
+
+    line, asked = outcome(tmp_path, PostReleaseGitHub(), capsys, pinned_version="0.0.1.post9")
+    assert (line["outcome"], line["newest"], asked) == (
+        "opened", "0.0.1.post45", ["chore(example): follow release 0.0.1.post45"])
 
 
 def test_a_release_without_its_lock_is_a_failure_not_up_to_date(tmp_path: Path, capsys) -> None:
