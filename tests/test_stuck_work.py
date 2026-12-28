@@ -59,7 +59,7 @@ def put(s3: S3, record: str, body: bytes) -> None:
 
 
 def reviews(s3: S3, *waits: tuple[str, float]) -> None:
-    put(s3, "review-wait/rows.json", json.dumps({"rows": [
+    put(s3, "review-wait/rows.json", json.dumps({"generated_utc": NOW.isoformat(), "rows": [
         {"url": url, "title": "a change", "since": (NOW - timedelta(hours=hours)).isoformat()} for url, hours in waits]}).encode())
 
 
@@ -67,6 +67,8 @@ def components(s3: S3, folder: Path, **states: str) -> None:
     file = folder / "made.sqlite"
     file.unlink(missing_ok=True)
     with closing(sqlite3.connect(file)) as db, db:
+        _ = db.execute("CREATE TABLE copy_info (copied_at)")
+        _ = db.execute("INSERT INTO copy_info VALUES (?)", (NOW.isoformat(),))
         _ = db.execute("CREATE TABLE component (name, state)")
         _ = db.executemany("INSERT INTO component VALUES (?, ?)", states.items())
     put(s3, "console-copy/console.sqlite", file.read_bytes())
@@ -75,7 +77,7 @@ def components(s3: S3, folder: Path, **states: str) -> None:
 def listed(s3: S3) -> list[dict[str, object]]:
     got = stuck_work.fetch(s3, BUCKET, "ops/checks/stuck-work/rows.json")
     assert got
-    return cast("dict[str, list[dict[str, object]]]", json.loads(got[0]))["rows"]
+    return cast("dict[str, list[dict[str, object]]]", json.loads(got))["rows"]
 
 
 def run(s3: S3, later: float = 0, settings: stuck_work.Config | None = None) -> tuple[str, list[tuple[object, ...]]]:
@@ -109,7 +111,8 @@ def test_an_item_that_loses_its_date_keeps_its_age(s3: S3, tmp_path: Path) -> No
     components(s3, tmp_path, router="ok")
     reviews(s3, ("old", 5))
     assert run(s3) == ("ok", [("review", "old", 5.0)])
-    put(s3, "review-wait/rows.json", b'{"rows": [{"url": "old", "title": "a change"}]}')
+    put(s3, "review-wait/rows.json", json.dumps(
+        {"generated_utc": NOW.isoformat(), "rows": [{"url": "old", "title": "a change"}]}).encode())
     assert run(s3, later=1) == ("ok", [("review", "old", 6.0)])
 
 
@@ -125,7 +128,7 @@ def test_a_source_that_is_missing_or_old_is_named_and_its_items_keep_their_age(s
     assert run(s3, later=5, settings=wide) == ("ok", [("failing", "router", 5.0)])
 
 
-@pytest.mark.parametrize("body", [b'{"rows": {}}', b'{"rows": ""}', b"[]", b"{", b""])
+@pytest.mark.parametrize("body", [b'{"rows": {}}', b'{"rows": ""}', b'{"rows": []}', b'{"rows": [], "ran_at": "2026-12-28"}', b"[]", b"{", b""])
 def test_a_record_of_another_shape_is_named_and_not_read_as_an_empty_list(s3: S3, tmp_path: Path, body: bytes) -> None:
     components(s3, tmp_path, router="ok")
     put(s3, "review-wait/rows.json", body)

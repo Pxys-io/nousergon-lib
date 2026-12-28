@@ -21,7 +21,8 @@ watches. The config file is YAML (:class:`Config`)::
 
 A source that ends in ``.sqlite`` (:mod:`nousergon_lib.table_copy` makes one) is attached under its name: ``copy.issues``.
 Any other is JSON, and its list ``rows`` (or the one that ``list`` names) becomes a table of that name with one column,
-``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed.
+``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed, by its
+own word: ``copy_info`` in a database, ``generated_utc`` or ``ran_at`` in JSON.
 
 A finder is a query over copies of the sources that it names in ``reads``, and of no others. It returns ``item``,
 ``what`` and ``since`` for everything that waits; a row counts as stuck once ``hours`` have passed since then. Where
@@ -113,46 +114,58 @@ class S3(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...  # noqa: N803
 
 
-def fetch(s3: S3, bucket: str, key: str) -> tuple[bytes, datetime] | None:
-    """The object and when it was written, or None where there is none."""
+def fetch(s3: S3, bucket: str, key: str) -> bytes | None:
+    """The object, or None where there is none."""
     listed = cast("list[Mapping[str, object]]", s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", []))
     if not any(entry["Key"] == key for entry in listed):
         return None
-    got = s3.get_object(Bucket=bucket, Key=key)
-    return cast("_Body", got["Body"]).read(), cast("datetime", got["LastModified"])
+    return cast("_Body", s3.get_object(Bucket=bucket, Key=key)["Body"]).read()
 
 
-def attach(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder: Path) -> None:
-    """Attaches the source as a database of its own name; ValueError when it doesn't hold what the config says."""
+def moment(value: object) -> datetime:
+    try:
+        made = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        made = None
+    if made is None or made.tzinfo is None:
+        raise ValueError("the record does not say when it was made")
+    return made
+
+
+def attach(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder: Path) -> datetime:
+    """Attaches the source as a database of its own name and returns when it was made; ValueError when it is not whole."""
     if source.record.endswith(".sqlite"):
         file = folder / f"{name}.sqlite"
         _ = file.write_bytes(body)
         try:
             _ = db.execute(f'ATTACH DATABASE ? AS "{name}"', (str(file),))
-            sound = body and db.execute(f'PRAGMA "{name}".quick_check(1)').fetchone() == ("ok",)
+            sound = db.execute(f'PRAGMA "{name}".quick_check(1)').fetchone() == ("ok",)
+            made = db.execute(f'SELECT copied_at FROM "{name}".copy_info').fetchone()  # noqa: S608 - a checked name
         except sqlite3.DatabaseError:
-            sound = False
-        if not sound:
-            raise ValueError("the record is not a whole database")
-        return
+            sound, made = False, None
+        if not sound or not made:
+            raise ValueError("the record is not a whole copy")
+        return moment(cast("object", made[0]))
     try:
         document = cast("object", json.loads(body))
     except ValueError:
         raise ValueError("the record is not JSON") from None
-    rows = cast("dict[str, object]", document).get(source.list) if isinstance(document, dict) else None
+    fields = cast("dict[str, object]", document) if isinstance(document, dict) else {}
+    rows = fields.get(source.list)
     if not isinstance(rows, list):
         raise ValueError(f"the record has no list {source.list}")  # noqa: TRY004 - the record is wrong, not a caller
     _ = db.execute(f"""ATTACH DATABASE ':memory:' AS "{name}" """)
     _ = db.execute(f'CREATE TABLE "{name}"."{name}" (row TEXT)')
     _ = db.executemany(f'INSERT INTO "{name}"."{name}" VALUES (?)',  # noqa: S608 - a checked name
                        [(json.dumps(row),) for row in cast("list[object]", rows)])
+    return moment(fields.get("generated_utc") or fields.get("ran_at"))
 
 
 def find(sources: Mapping[str, tuple[Source, bytes]], sql: str) -> list[dict[str, str | None]]:
     """What the query returns from copies of these sources alone, so that no query meets another's sources or writes."""
     with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
         for name, (source, body) in sources.items():
-            attach(db, name, source, body, Path(folder))
+            _ = attach(db, name, source, body, Path(folder))
         cursor = db.execute(sql)
         names = [cast("str", column[0]) for column in cursor.description or ()]
         if sorted(names) != COLUMNS:
@@ -167,25 +180,26 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
     blind: dict[str, str] = {}
     bodies: dict[str, tuple[Source, bytes]] = {}
     for name, source in config.sources.items():
-        got = fetch(s3, config.bucket, f"{CHECKS_PREFIX}{source.record}")
-        if got is None:
+        body = fetch(s3, config.bucket, f"{CHECKS_PREFIX}{source.record}")
+        if body is None:
             blind[name] = "the record is missing"
-        elif now - got[1] > timedelta(hours=source.hours):
-            blind[name] = f"the record is {(now - got[1]).total_seconds() / 3600:.0f} hours old"
-        else:
-            bodies[name] = source, got[0]
-            with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
-                try:
-                    attach(db, name, source, got[0], Path(folder))
-                except ValueError as error:
-                    blind[name] = str(error)
+            continue
+        bodies[name] = source, body
+        with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
+            try:
+                age = now - attach(db, name, source, body, Path(folder))
+            except ValueError as error:
+                blind[name] = str(error)
+                continue
+        if age > timedelta(hours=source.hours):
+            blind[name] = f"the record is {age.total_seconds() / 3600:.0f} hours old"
     found = {kind: find({name: bodies[name] for name in finder.reads}, finder.sql)
              for kind, finder in config.finders.items() if not any(name in blind for name in finder.reads)}
     for name, what in blind.items():
         found.setdefault(BLIND, []).append({"item": config.sources[name].record, "what": what, "since": None})
 
     before = fetch(s3, config.bucket, namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/seen.json", rehearsal_token()))
-    old = cast("dict[str, list[dict[str, str]]]", json.loads(before[0]))["rows"] if before else []
+    old = cast("dict[str, list[dict[str, str]]]", json.loads(before))["rows"] if before else []
     first = {(row["kind"], row["item"]): row["since"] for row in old}
     # What a blind finder saw before stays, so that its items keep their age.
     seen = [row for row in old if row["kind"] in config.finders and row["kind"] not in found]
