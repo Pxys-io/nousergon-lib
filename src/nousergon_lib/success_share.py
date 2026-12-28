@@ -42,7 +42,8 @@ A run that the end of its boot cut off failed.
 Counting starts with a component's first run. The day a schedule changes, only the runs found are
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
-with more. A day the journal does not reach back to is not stored.
+with more. A day the journal does not reach back to is not stored. The day it begins in, such as a new
+disk's first, counts from the unit's first run in it, and never replaces a stored day that counted more.
 
 Needs ``DATABASE_URL`` and, with a workflow declared, ``GH_TOKEN`` with read access to Actions and
 contents. A timer needs read access to the system journal. Without ``--publish`` nothing is stored or
@@ -60,7 +61,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -439,8 +440,8 @@ def timer_days(
 ) -> tuple[str, Days]:
     """The schedule of a timer, and its service's counts for the days in ``[start, end)``."""
     begins = _journal_begins()
-    if begins is None or begins > start:
-        raise ValueError("the journal does not reach back that far, or may not be read")
+    if begins is None or begins >= end:
+        raise ValueError("the journal holds none of these days, or may not be read")
     shown = _command("systemctl", "show", timer, "--property=LoadState,Unit,TimersCalendar,TimersMonotonic,AccuracyUSec,RandomizedDelayUSec")
     unit = re.search(r"^Unit=(\S+)$", shown, re.M)
     if "LoadState=loaded\n" not in shown or unit is None:
@@ -452,8 +453,12 @@ def timer_days(
         raise ValueError("the timer has no repeating schedule, or both kinds")
     since = start - DAY  # a run from the day before may still have been going
     runs = unit_runs(_journal(f"UNIT={unit[1]}", f"--since={_stamp(since)}", f"--until={_stamp(now)}"), check, _boot())
+    first = begins
+    if begins > start:  # a new host starts its timers some time after its journal; without any run all are missing
+        start, first = begins, runs[0].start if runs else begins
     if calendar:
         due = sorted({at for expression in calendar for at in _due_times(expression, start, now)})
+        due = due[max(0, bisect_right(due, first) - 1):]
         schedule, occasions = "; ".join(sorted(calendar)), calendar_occasions(due, runs)
     else:
         delays = re.findall(r"^(?:Accuracy|RandomizedDelay)USec=(.+)$", shown, re.M)
@@ -463,7 +468,7 @@ def timer_days(
         interval = Interval(_span(text), kind == "OnUnitInactive", _span(delays[0]) + _span(delays[1]))
         if not timedelta(0) < interval.every <= MAX_INTERVAL:
             raise ValueError("an interval of zero or over 12 hours")
-        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, max(since, begins), now)
+        schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, max(since, first), now)
     days: Days = {day: Counts() for day in _days(start, end)}
     for occasion in occasions:
         if start <= occasion.at < end:
@@ -563,7 +568,8 @@ def merge(stored: Mapping[date, Row], schedule: str, read: Days) -> dict[date, R
     rows = dict(stored)
     for day, counts in sorted(read.items()):
         held, finished = rows.get(day), counts.good + counts.bad
-        if held is not None and held.schedule != schedule:
+        # Finished runs only ever grow, so a smaller count means that the record has lost some.
+        if held is not None and (held.schedule != schedule or finished < held.counts.good + held.counts.bad):
             continue
         earlier = [other for other in rows if other < day]
         if not earlier and not finished:
