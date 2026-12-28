@@ -616,7 +616,9 @@ class GitHub:
             self.reads += 1
             if isinstance(page, dict):  # a search, and all of it
                 found = cast("Json", page)
-                total = found.get("total_count", total)
+                # The largest count any page gave: matches that vanish mid-read must not hide a cut.
+                count = found.get("total_count")
+                total = max(total, count) if isinstance(total, int) and isinstance(count, int) else count or total
                 page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
@@ -873,19 +875,25 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
-def _starts(description: str) -> datetime | None:
-    """The start that a plan's description gives on its own ``starts: <ISO time with zone>`` line, or ``None``.
+#: An RFC 3339 time, as GitHub writes them: seconds, and a zone that is Z or a real offset.
+_RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 
-    Read line by line, as people write it in any line ending; a line that is not a full time with its zone gives none.
+
+def _starts(description: str) -> datetime | None:
+    """The start that a plan's description gives on its own ``starts: <RFC 3339 time>`` line, or ``None``.
+
+    Read line by line, as people write it in any line ending; a value that is not exactly an RFC 3339 time gives none.
     """
     for line in description.splitlines():
         name, colon, value = line.partition(":")
         if colon and name.strip().lower() == "starts":
-            try:
-                at = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-            except ValueError:
+            value = value.strip()
+            if not _RFC3339.fullmatch(value):
                 return None
-            return at if at.tzinfo is not None else None
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:  # a date that does not exist, such as 30 February
+                return None
     return None
 
 

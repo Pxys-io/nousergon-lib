@@ -747,7 +747,7 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
     week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\r\nstarts: 2026-12-01T13:00:00Z\r\n"}
     # A start without its zone is not a time to compare with: the plan starts when it was made.
     old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)),
-           "description": "starts: 2026-12-21T09:00:00\nstarts:\n2026-12-01T00:00:00Z"}
+           "description": "starts: 2026-12-21T09:00:00+01:99\nstarts:\n2026-12-01T00:00:00Z"}
     other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
 
     def issue(repo: str, number: int, milestone: dict[str, Any], *, state: str = "open", reason: str | None = None,
@@ -818,7 +818,23 @@ def test_a_plan_whose_title_github_search_cannot_quote_fails_the_run_rather_than
 
 
 def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:
-    answer = {"total_count": 1001, "incomplete_results": False, "items": [{"number": 1}] * 1000}
-    github = issue_ledger.GitHub("t", read=lambda path: (answer, ""))
+    # The first page counts 1,001; a match vanishes before the last page, which counts 1,000.
+    first = {"total_count": 1001, "incomplete_results": False, "items": [{"number": 1}] * 100}
+    rest = {"total_count": 1000, "incomplete_results": False, "items": [{"number": 1}] * 100}
+    pages = iter([(first, '<https://x/2>; rel="next"')] + [(rest, f'<https://x/{n}>; rel="next"') for n in range(3, 11)]
+                 + [(rest, "")])
+    github = issue_ledger.GitHub("t", read=lambda path: next(pages))
     with pytest.raises(ValueError, match="1000 of its 1001"):
         list(github.pages("/search/issues?q=x"))
+
+
+@pytest.mark.parametrize("description", [
+    "starts: 2026-12-21T09:00:00", "starts: 2026-12-21T09:00:00+01:99", "starts:\n2026-12-01T00:00:00Z",
+    "starts: 2026-02-30T09:00:00Z", "starts: soon"])
+def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
+    assert issue_ledger._starts(description) is None  # noqa: SLF001
+
+
+def test_a_plan_start_is_read_in_any_line_ending() -> None:
+    assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
+        2026, 12, 28, 17, tzinfo=timezone.utc)
