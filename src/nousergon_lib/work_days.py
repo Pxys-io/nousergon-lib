@@ -102,9 +102,9 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
     source, date, date_trunc('week', date)::date AS week, date_trunc('month', date)::date AS month, 'all'::text AS all_time,
     caller, model, role, complexity, kind, repository, payment, plan,
     {counts}, paid_usd, api_usd,
-    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, 1) WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0)
+    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, 0) WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0)
          ELSE 0 END AS sessions_without_paid_usd,
-    CASE WHEN api_usd IS NULL THEN coalesce(sessions, 1) ELSE 0 END AS sessions_without_api_usd
+    CASE WHEN api_usd IS NULL THEN coalesce(sessions, 0) ELSE 0 END AS sessions_without_api_usd
 FROM {schema}.work_day"""
 
 #: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
@@ -134,9 +134,12 @@ KEPT = "SELECT DISTINCT date FROM {schema}.work_day WHERE source = %s AND NOT da
 #: Each date from the source's first stored date to yesterday that the source does not list now. A date kept from an
 #: earlier run is still missing from the source.
 MISSING = """SELECT d::date FROM generate_series(
-    (SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date, interval '1 day') d
+    least((SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
 MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
+#: The router's rows of a caller that another source has a row for on that date, kept rows included: counted there.
+COUNTED_ELSEWHERE = """DELETE FROM {schema}.work_day r WHERE r.source = ANY(%s) AND EXISTS (
+    SELECT 1 FROM {schema}.work_day o WHERE NOT o.source = ANY(%s) AND o.date = r.date AND o.caller = r.caller)"""
 #: A row's payment as the settings now give it. One that is paid by API is paid its own cost.
 PAYMENT = """UPDATE {schema}.work_day SET payment = %(payment)s, plan = %(plan)s,
     plan_day_usd = CASE WHEN %(payment)s = 'api' THEN NULL ELSE plan_day_usd END,
@@ -424,13 +427,13 @@ def praxis_rows(lines: Iterable[str], zone: ZoneInfo) -> list[DayRow]:
         item = cast("object", json.loads(line))
         history = cast("Mapping[str, object]", item).get("history") if isinstance(item, dict) else None
         if not isinstance(history, list):
-            continue
+            raise RefusedError("a history line that is not an object with a list history")
         given_repo = cast("Mapping[str, object]", item).get("repo")
         repo = given_repo if isinstance(given_repo, str) and given_repo else NONE
         family: str | None = None
         for event in cast("list[object]", history):
             if not isinstance(event, dict):
-                continue
+                raise RefusedError("a history event that is not an object")
             step = cast("Mapping[str, object]", event)
             stage, at = step.get("stage"), step.get("at")
             if stage == "drafted":
@@ -483,7 +486,10 @@ def read_source(s3: _S3, bucket: str, settings: Settings, source: Source) -> tup
     elif source.kind == "router_export":
         document = cast("object", json.loads(gzip.decompress(_body(s3, bucket, newest_export(s3, bucket, source.key)))))
         rows = router_rows(document, zone, settings.own_source_callers)
-        return rows, {row.date for row in rows} | export_dates(document, zone)
+        covered = {row.date for row in rows} | export_dates(document, zone)
+        if covered and max(covered) > datetime.now(zone).date():
+            raise RefusedError(f"{source.name}: a call after today")
+        return rows, covered
     else:
         rows = praxis_rows(_body(s3, bucket, source.key).decode().splitlines(), zone)
     return rows, {row.date for row in rows}
@@ -522,6 +528,8 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
                                     row.plan_day_usd, row.paid_usd, row.api_usd, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
+    routers = [source.name for source in settings.sources if source.kind == "router_export"]
+    cursor.execute(COUNTED_ELSEWHERE.format(schema=schema), (routers, routers))
     # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
     cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
     for model, day in cursor.fetchall():
@@ -537,7 +545,8 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     for source in settings.sources:
         if not source.daily:
             continue
-        cursor.execute(MISSING.format(schema=schema), (source.name, yesterday, listed.get(source.name, [])))
+        dates = listed.get(source.name, [])
+        cursor.execute(MISSING.format(schema=schema), (source.name, min(dates, default=None), yesterday, dates))
         result.missing[source.name] = [cast("date", found) for (found,) in cursor.fetchall()]
     return result
 

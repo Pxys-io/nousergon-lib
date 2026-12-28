@@ -198,7 +198,7 @@ def test_an_empty_record_stores_nothing_and_names_each_date_missing(db: Connecti
 
 
 def test_repaired_is_null_when_unknown_and_zero_when_zero(db: Connection) -> None:
-    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24"), row("2026-12-25", repaired_7d=0)]})})
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", sessions=1), row("2026-12-25", repaired_7d=0)]})})
     assert [r for (r,) in table(db, "repaired_7d")] == [None, 0]
     with db, db.cursor() as cursor:
         cursor.execute("SELECT sum(repaired_7d), sum(sessions_without_api_usd) FROM console.work_period "
@@ -420,3 +420,33 @@ def test_the_router_leaves_out_a_caller_that_another_sources_rows_name(capsys: p
     work_days.measure(settings(SHIPRU, ROUTER, own_source_callers=[]), BUCKET, "work-days", False, NOW)
     printed = json.loads(_json_block(capsys))
     assert [r["caller"] for r in printed["router"]] == ["neo"]
+
+
+def test_a_router_row_of_a_caller_kept_by_another_source_goes(db: Connection) -> None:
+    given = settings(SHIPRU, ROUTER, own_source_callers=[])
+    store(db, given, {"shipru": rows({"days": [row("2026-12-24", caller="kit")]})})
+    router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 24), caller="kit", model="model-a",
+                                                     sessions=1)], TODAY)
+    store(db, given, {"shipru": rows({"days": []}), "router": router})
+    assert [s for s, *_ in table(db)] == ["shipru"]
+
+
+def test_a_date_the_router_covers_without_rows_still_starts_the_missing_range(db: Connection) -> None:
+    given = settings(ROUTER)
+    router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 26), caller="neo", model="model-a")], TODAY)
+    stored = store(db, given, {"router": router}, covered={"router": {date(2026, 12, 24), date(2026, 12, 26)}})
+    assert stored.missing["router"] == [date(2026, 12, 25), date(2026, 12, 27)]
+
+
+@pytest.mark.parametrize("line", ['{"repo": "o/r"}', '{"repo": "o/r", "history": ["drafted"]}'])
+def test_a_damaged_history_line_is_refused(line: str) -> None:
+    with pytest.raises(RefusedError):
+        work_days.praxis_rows([line], ZONE)
+
+
+def test_rows_without_a_session_count_add_no_unpriced_sessions(db: Connection) -> None:
+    store(db, settings(PRAXIS), {"praxis": work_days.priced(settings(PRAXIS), PRAXIS, [
+        DayRow(date=date(2026, 12, 24), model="deepseek", role="writer", attempts=3, merged=1)], TODAY)})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sessions_without_paid_usd, sessions_without_api_usd FROM console.work_period")
+        assert cursor.fetchone() == (0, 0)
