@@ -1211,31 +1211,9 @@ quant = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-quant-stats = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pandas" },
-]
-rag = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pgvector" },
-    { name = "psycopg2-binary" },
-]
-rag-local-ann = [
-    { name = "pandas" },
-    { name = "pyarrow" },
-]
-rag-parquet = [
-    { name = "pandas" },
-    { name = "pyarrow" },
-]
 repo-lines = [
     { name = "psycopg2-binary" },
     { name = "pygount" },
-]
-series-contract = [
-    { name = "pandas" },
 ]
 type-check = [
     { name = "mypy-boto3-stepfunctions" },
@@ -1255,23 +1233,13 @@ requires-dist = [
     { name = "mypy-boto3-stepfunctions", marker = "extra == 'type-check'", specifier = ">=1.43" },
     { name = "nousergon-lib", extras = ["pr-body"], marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'quant'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'quant-stats'", specifier = ">=1.24" },
-    { name = "numpy", marker = "extra == 'rag'", specifier = ">=1.24" },
     { name = "pandas", marker = "extra == 'arcticdb'", specifier = ">=2.0,<3" },
-    { name = "pandas", marker = "extra == 'quant-stats'", specifier = ">=2.0" },
-    { name = "pandas", marker = "extra == 'rag-local-ann'", specifier = ">=2.0" },
-    { name = "pandas", marker = "extra == 'rag-parquet'", specifier = ">=2.0" },
-    { name = "pandas", marker = "extra == 'series-contract'", specifier = ">=2.0" },
-    { name = "pgvector", marker = "extra == 'rag'", specifier = ">=0.2" },
     { name = "psycopg2-binary", marker = "extra == 'console-metrics'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'costs-ledger'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'postgres'", specifier = ">=2.9" },
-    { name = "psycopg2-binary", marker = "extra == 'rag'", specifier = ">=2.9" },
     { name = "psycopg2-binary", marker = "extra == 'repo-lines'", specifier = ">=2.9" },
     { name = "pyarrow", marker = "extra == 'costs-ledger'", specifier = ">=14.0" },
     { name = "pyarrow", marker = "extra == 'dev'", specifier = ">=14.0" },
-    { name = "pyarrow", marker = "extra == 'rag-local-ann'", specifier = ">=14.0" },
-    { name = "pyarrow", marker = "extra == 'rag-parquet'", specifier = ">=14.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pygount", marker = "extra == 'dev'", specifier = ">=3.2,<4" },
     { name = "pygount", marker = "extra == 'repo-lines'", specifier = ">=3.2,<4" },
@@ -1286,7 +1254,7 @@ requires-dist = [
     { name = "semgrep", marker = "extra == 'dev'", specifier = "==1.190.0" },
     { name = "typing-extensions", specifier = ">=4.4" },
 ]
-provides-extras = ["arcticdb", "quant", "series-contract", "quant-stats", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "rag", "rag-parquet", "rag-local-ann", "pr-body", "dev", "type-check"]
+provides-extras = ["arcticdb", "quant", "github-app", "contracts", "gates", "postgres", "costs-ledger", "repo-lines", "console-metrics", "pr-body", "dev", "type-check"]
 
 [[package]]
 name = "numpy"
@@ -1702,15 +1670,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/88/b0/79462b42e89764998756e0557f2b58a15610a5b4512fbbcccae58fba7237/peewee-3.19.0.tar.gz", hash = "sha256:f88292a6f0d7b906cb26bca9c8599b8f4d8920ebd36124400d0cbaaaf915511f", size = 974035, upload-time = "2026-01-07T17:24:59.597Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1a/41/19c65578ef9a54b3083253c68a607f099642747168fe00f3a2bceb7c3a34/peewee-3.19.0-py3-none-any.whl", hash = "sha256:de220b94766e6008c466e00ce4ba5299b9a832117d9eb36d45d0062f3cfd7417", size = 411885, upload-time = "2026-01-07T17:24:58.33Z" },
-]
-
-[[package]]
-name = "pgvector"
-version = "0.5.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f8/23/96aa38899fbf8e103766db608d6e42acac269a96e08f3003fe9da3396fed/pgvector-0.5.1.tar.gz", hash = "sha256:94998a54b801b1075d623b8fa677fcb8210a7977b88f8e2203ab115c155af2e4", size = 35714, upload-time = "2026-10-09T01:50:22.779Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a2/8d/a9c2a531da0ebb54b4a7174450e8534a39db112a141ae3a437de28420111/pgvector-0.5.1-py3-none-any.whl", hash = "sha256:ec5bcd5ffaefe6ecb2dcc9564ca921d284564b969183bc837a144604773af8ea", size = 31056, upload-time = "2026-10-09T01:50:21.614Z" },
 ]
 
 [[package]]

@@ -6,9 +6,9 @@
   "totals": {
     "account_hits": 1,
     "account_files": 1,
-    "bucket_hits": 18,
-    "bucket_files": 10,
-    "files": 11
+    "bucket_hits": 13,
+    "bucket_files": 6,
+    "files": 7
   },
   "files": {
     ".github/workflows/changelog.yml": {
@@ -31,18 +31,6 @@
     },
     "src/nousergon_lib/pipeline_status/registry.py": {
       "bucket": 3
-    },
-    "src/nousergon_lib/rag/parquet_mirror.py": {
-      "bucket": 1
-    },
-    "src/nousergon_lib/sources/__init__.py": {
-      "bucket": 2
-    },
-    "src/nousergon_lib/sources/protocols.py": {
-      "bucket": 1
-    },
-    "tests/test_rag.py": {
-      "bucket": 1
     }
   }
 }
