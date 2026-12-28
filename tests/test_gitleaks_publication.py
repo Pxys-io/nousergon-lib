@@ -41,6 +41,8 @@ def _found(line: str) -> set[str]:
         (f"docker pull {ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/x", "aws-account-id"),
         (f"s3://logs-{ACCOUNT}/x", "aws-account-id"),
         ("host = i-" + "0a1b2c3d4e5f60718", "ec2-instance-id"),
+        ("listens on 172.31" + ".9.14.", "private-address"),
+        ("http://10" + ".4.7.21:8080/", "private-address"),
         ("moved from U" + "7654321 today", "account-number"),
         ('"account_id": "' + '76543210"', "account-number"),
         ("Account number: X" + "76543210", "account-number"),
@@ -61,6 +63,7 @@ def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) ->
      "210987654321", "987654321098", "111122223333", "444455556666", "777788889999",
      "202612250844", "volume: 134047000000", "00000000-0000-4000-8000-000000000001",
      "0.712345678901", "/runs/1/job/712345678901", "i-0123456789abcdef0",
+     "http://10.0.0.5:80", "172.16.0.0/12", "192.0.2.7", "172.32.4.7", "version 3.10.4.7.1",
      # Invented accounts, and long numbers that are something else
      "U1234567", "account: 12345678", "ACCOUNT=000000000", "memory: 104857600", "CIK 1067983", "accounts for 2027",
      # Invented and small amounts, a company's size, and a variable

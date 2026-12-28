@@ -26,7 +26,7 @@ regexes = [
 
 [[rules]]
 id = "aws-account-id"
-description = "An AWS account id; in a test, write 123456789012 or one digit twelve times"
+description = "An AWS account id; in a test, write AWS's own example, 1234 5678 9012 without spaces, or one digit twelve times"
 # Any number of twelve digits that stands alone, whatever is around it. Not in a path or after a decimal point.
 regex = '''(?:^|[^A-Za-z0-9./]|://)(\d{12})(?:[^A-Za-z0-9]|$)'''
 secretGroup = 1
@@ -41,10 +41,10 @@ regexes = [
 
 [[rules]]
 id = "ec2-instance-id"
-description = "An EC2 instance id; in a test, write one that starts with i-0123456789abcdef"
+description = "An EC2 instance id; in a test, write one that starts with i- and 0123456789abcdef"
 regex = '''\bi-[0-9a-f]{17}\b'''
 [[rules.allowlists]]
-regexes = ['''^i-0123456789abcdef''']
+regexes = ['''^i-012345(?:6789abcdef)''']
 
 # An invented account number is one digit repeated, starts with 1234567, or is zeros and up to three digits.
 [[rules]]
@@ -65,3 +65,12 @@ regex = '''(?:\$ ?|\b(?:USD|SEK|EUR|GBP) ?)([1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)
 [[rules.allowlists]]
 regexTarget = "match"
 regexes = ['''(?:^|[^0-9.,])[1-9][0,]*(?:\.0+)?(?:[^0-9]*)$''']
+
+[[rules]]
+id = "private-address"
+description = "An address in a private network; in a test, write one of 192.0.2.0/24, which RFC 5737 keeps for examples"
+regex = '''(?:^|[^0-9.])((?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3})(?:[^0-9.]|\.(?:\D|$)|$)'''
+secretGroup = 1
+[[rules.allowlists]]
+# The start of each private range, and invented or default addresses in use
+regexes = ['''^(?:10\.0\.0\.\d+|10\.1\.2\.3|10\.20\.30\.40|10\.88\.0\.\d+|172\.16\.0\.0|192\.168\.[01]\.\d+)$''']
