@@ -2131,3 +2131,24 @@ def test_aws_lines_are_stale_when_the_billing_export_itself_is_old() -> None:
     rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
     assert rows["aws:Example Stream"]["status"] == "stale"
     assert rows["aws:Example Compute"]["status"] == "stale"
+
+
+def test_a_replacement_export_that_moves_the_cutoff_back_leaves_older_lines_stale() -> None:
+    """An export through day 9 is replaced by one through day 4: no line may borrow the old day 9."""
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    later = list(stored[-1])
+    later[3], later[10] = date(2026, 3, 11), date(2026, 3, 4)  # read on the 11th, through the 4th
+    stored.append(tuple(later))
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 11))}
+    assert rows["aws:Example Stream"]["status"] == "stale"
+    assert rows["aws:Example Stream"]["data_through"] == "2026-03-04"
+    assert rows["aws:Example Compute"]["status"] == "stale"
+
+
+def test_an_aws_reading_without_a_cutoff_extends_no_line() -> None:
+    stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 4, 12.0)
+    newest = list(stored[-1])
+    newest[3], newest[10] = date(2026, 3, 10), None  # the export had no complete day
+    stored.append(tuple(newest))
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    assert rows["aws:Example Stream"]["status"] == "stale"
