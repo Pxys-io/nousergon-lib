@@ -184,8 +184,13 @@ runs:
           --report-format sarif --report-path gitleaks-results.sarif \
           --redact
         if [[ "$PUBLICATION" == true && "$GITHUB_EVENT_NAME" =~ ^pull_request(_target)?$ ]]; then
-          gitleaks detect --source . --config "$GITHUB_ACTION_PATH/../../../src/nousergon_lib/publication.toml" "${SCOPE[@]}" --redact --verbose ||
-            { echo "::error::This change adds something that a public repository may not hold; the lines are named above"; exit 1; }
+          gitleaks detect --source . --config "$GITHUB_ACTION_PATH/../../../src/nousergon_lib/publication.toml" "${SCOPE[@]}" --redact \
+            --report-format json --report-path "$RUNNER_TEMP/publication.json" || {
+            # Only the place: gitleaks hides one match and prints the rest of its line, which may hold another.
+            jq -c '.[] | [.File, .StartLine, .Commit[:9], .Description]' "$RUNNER_TEMP/publication.json" || true
+            echo "::error::This change adds something that a public repository may not hold; the lines are named above"
+            exit 1
+          }
         fi
 
     # The findings signal is the `detect` step's exit status, NOT this upload.

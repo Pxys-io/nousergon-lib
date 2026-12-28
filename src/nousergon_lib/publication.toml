@@ -1,5 +1,7 @@
 title = "What a public repository may not hold"
 
+# No rule consumes the character after its match: the next private value may need it as its own start.
+
 # A line that is right although it matches ends in `gitleaks:allow`, with the reason beside it.
 
 # Everything is private that is not listed under `allowlists` below. Add a new public repository there.
@@ -28,7 +30,7 @@ regexes = [
 id = "aws-account-id"
 description = "An AWS account id; in a test, write AWS's own example, 1234 5678 9012 without spaces, or one digit twelve times"
 # Any number of twelve digits that stands alone, whatever is around it. Not in a path or after a decimal point.
-regex = '''(?:^|[^A-Za-z0-9./]|://)(\d{12})(?:[^A-Za-z0-9]|$)'''
+regex = '''(?:^|[^A-Za-z0-9./]|://)(\d{12})(?:\b|_)'''
 secretGroup = 1
 [[rules.allowlists]]
 regexes = [
@@ -52,24 +54,23 @@ id = "account-number"
 description = "An account number; in a test, write one that starts with 1234567, such as U1234567"
 # The form that Interactive Brokers uses, or any number of 7 to 11 digits that follows the word account.
 # Any other long number is ordinary text: a size in bytes, a time, a number that a public register gave.
-regex = '''(?:^|[^A-Za-z0-9])(DU\d{6,8}|U\d{7,8})(?:[^A-Za-z0-9]|$)|(?i:account|acct)s?(?i:[ _-]?(?:number|num|no|nr|id))?[\s"'`:=(\[#.]{1,6}(?:is )?([A-Za-z]{0,3}\d{7,11}|\d{3,4}-\d{4,8})(?:[^A-Za-z0-9.-]|[.-](?:\s|$)|$)'''
+regex = '''(?:\b|_)(DU\d{6,8}|U\d{7,8})(?:\b|_)|(?i:account|acct)s?(?i:[ _-]?(?:number|num|no|nr|id))?[\s"'`:=(\[#.]{1,6}(?:is )?([A-Za-z]{0,3}\d{7,11}|\d{3,4}-\d{4,8})(?:\b|_)'''
 [[rules.allowlists]]
-regexTarget = "match"
-regexes = ['''(?:^|[^0-9])(?:0+\d{0,3}|1+|2+|3+|4+|5+|6+|7+|8+|9+|1234567\d*|1234-5678)[^0-9]*$''']
+regexes = ['''^[A-Za-z]{0,3}(?:0+\d{0,3}|1+|2+|3+|4+|5+|6+|7+|8+|9+|1234567\d*|1234-5678)$''']
 
 [[rules]]
 id = "money-amount"
 description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as $5,000"
-# Not in thousands, millions or billions written with a letter, which is how a company's size is given.
-regex = '''(?:\$ ?|\b(?:USD|SEK|EUR|GBP) ?)([1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:[^A-Za-z0-9,.]|[,.](?:\D|$)|$)|(?:^|[^A-Za-z0-9.,$-])([1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)? ?(?:USD|SEK|EUR|GBP)\b'''
+# The whole amount is captured, cents included, because --redact hides only what is captured.
+regex = '''(?:\$ ?|\b(?:USD|SEK|EUR|GBP) ?)((?:[1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:[kKmMbBtT]|bn)?)\b|(?:^|[^A-Za-z0-9.,$-])((?:[1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?) ?(?:USD|SEK|EUR|GBP)\b'''
 [[rules.allowlists]]
-regexTarget = "match"
-regexes = ['''(?:^|[^0-9.,])[1-9][0,]*(?:\.0+)?(?:[^0-9]*)$''']
+# One digit and zeros, or a company's size, which is written in thousands, millions or billions
+regexes = ['''^[1-9][0,]*(?:\.0+)?$''', '''[A-Za-z]$''']
 
 [[rules]]
 id = "private-address"
 description = "An address in a private network; in a test, write one of 192.0.2.0/24, which RFC 5737 keeps for examples"
-regex = '''(?:^|[^0-9.])((?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3})(?:[^0-9.]|\.(?:\D|$)|$)'''
+regex = '''(?:^|[^0-9.])((?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3})(?:\b|_)'''
 secretGroup = 1
 [[rules.allowlists]]
 # The start of each private range, and invented or default addresses in use

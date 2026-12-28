@@ -13,13 +13,13 @@ ACCOUNT = "71234567" + "8901"
 
 
 def _found(line: str) -> set[str]:
-    """As gitleaks judges it: a match counts unless an allowlist matches its secret, or the whole match if it says so."""
+    """As gitleaks judges it: a match counts unless an allowlist matches its secret, the first group that took part."""
     return {
         rule["id"]
         for rule in CONFIG["rules"]
         for match in re.finditer(rule["regex"], line)
         if not any(
-            re.search(allowed, match[0 if allowlist.get("regexTarget") == "match" else rule.get("secretGroup", 0)])
+            re.search(allowed, next(filter(None, match.groups()), match[0]))
             for allowlist in [*rule.get("allowlists", []),
                               *(one for one in CONFIG["allowlists"] if rule["id"] in one["targetRules"])]
             for allowed in allowlist["regexes"]
@@ -44,6 +44,12 @@ def _found(line: str) -> set[str]:
         ("listens on 172.31" + ".9.14.", "private-address"),
         ("http://10" + ".4.7.21:8080/", "private-address"),
         ("moved from U" + "7654321 today", "account-number"),
+        ("U1111111 U" + "7654321", "account-number"),
+        ("account: 7654" + "-1111", "account-number"),
+        ("account: 7654" + "-0001", "account-number"),
+        ("10.0.0.1 10" + ".4.7.21", "private-address"),
+        (f"111111111111 {ACCOUNT}", "aws-account-id"),
+        ("from $5,000 to $" + "4,741", "money-amount"),
         ('"account_id": "' + '76543210"', "account-number"),
         ("Account number: X" + "76543210", "account-number"),
         ("ib_account=" + "7654-3210", "account-number"),
@@ -67,8 +73,15 @@ def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) ->
      # Invented accounts, and long numbers that are something else
      "U1234567", "account: 12345678", "ACCOUNT=000000000", "memory: 104857600", "CIK 1067983", "accounts for 2027",
      # Invented and small amounts, a company's size, and a variable
-     "$5,000", "$100.00 a month", "1,000 USD", "$19 a month", "a market value of $250B", "echo $HOME",
+     "$5,000", "$100.00 a month", "1,000 USD", "$19 a month", "a market value of $250B", "$187.5M", "$3.25bn", "echo $HOME",
      "width: 640", "SPY closed on 2026-12-24"],
 )
 def test_a_public_reference_and_a_sample_id_are_not(line: str) -> None:
     assert _found(line) == set()
+
+
+def test_a_refused_amount_is_captured_whole_so_that_redaction_hides_its_cents() -> None:
+    rule = next(rule for rule in CONFIG["rules"] if rule["id"] == "money-amount")
+    for line, amount in (("was $474" + ".19 in May", "474" + ".19"), ("fee 1,234" + ".56 SEK", "1,234" + ".56")):
+        match = re.search(rule["regex"], line)
+        assert match and next(filter(None, match.groups())) == amount
