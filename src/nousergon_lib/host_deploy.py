@@ -948,9 +948,19 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
+    # A declaration that cannot be read is one problem of its own, reported below; it stops no other check.
+    declaration_name = settings.healthchecks.as_posix() if settings.healthchecks else None
     for name in tracked:
         most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
-        if most is not None and (words := len((repository / name).read_text(encoding="utf-8").split())) > most:
+        if most is None:
+            continue
+        try:
+            words = len((repository / name).read_text(encoding="utf-8").split())
+        except (OSError, UnicodeError):
+            if name != declaration_name:
+                raise
+            continue
+        if words > most:
             problems.append(f"{name}: {words} words, at most {most} here")
     agent_config = None
     if settings.log_agent is not None:
@@ -985,7 +995,12 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for name in tracked:
             if name.endswith(".md") or _is_lock(name) or "observability.d" in Path(name).parts or name == itself:
                 continue
-            text = (repository / name).read_text(encoding="utf-8", errors="replace")
+            try:
+                text = (repository / name).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                if name != declaration_name:
+                    raise
+                continue
             for line, repo in retired_names_in(text, settings.retired_repositories):
                 key = _covering_key(name, settings.retired_uses)
                 if key is None:
@@ -999,15 +1014,22 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         tree = root / "source"
         for name in tracked:
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
-            _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
+            try:
+                _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
+            except OSError:
+                if name != declaration_name:
+                    raise
+                (tree / name).unlink(missing_ok=True)
         declared_checks: set[str] | None = None
         if settings.healthchecks is not None:
             declaration = settings.healthchecks
-            relative = declaration.as_posix()
-            if (
+            # A link would let a file that is not tracked, or is only on this machine, declare a check.
+            if any((tree / part).is_symlink() for part in (declaration, *declaration.parents)):
+                problems.append(f"{declaration}: the healthcheck declaration is a symbolic link or is below one")
+            elif (
                 declaration.is_absolute()
                 or ".." in declaration.parts
-                or relative not in tracked
+                or declaration_name not in tracked
                 or not (tree / declaration).is_file()
             ):
                 problems.append(f"{declaration}: the healthcheck declaration is missing or not tracked")
@@ -1304,7 +1326,7 @@ def _check_product(
         _check_deploy_home(block, rendered)
         if declared_checks is not None and healthchecks_path is not None:
             try:
-                pinged = host_files.pinged_checks(rendered, block.enable)
+                pinged = host_files.pinged_checks(rendered, [*block.workers, *block.enable])
             except ValueError as failure:
                 raise Refused(str(failure)) from None
             undeclared = [

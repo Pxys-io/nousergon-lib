@@ -1093,6 +1093,12 @@ def test_an_enabled_unit_without_a_component_row_is_refused_once_the_product_is_
         "malformed",
         "wrong-shape",
         "since",
+        "continued",
+        "template-worker",
+        "other-instance",
+        "unsupported-timer",
+        "symlink",
+        "deleted",
     ],
 )
 def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
@@ -1132,8 +1138,13 @@ def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
         _ = host.write(repository.root / "example")
         component("added", f"systemd:{origin}")
 
-    if case in {"explicit", "percent-N", "multiple", "absent", "staged", "unsupported", "since"}:
+    if case in {
+        "explicit", "percent-N", "multiple", "absent", "staged", "unsupported", "since", "continued", "symlink", "deleted"
+    }:
         on_success = {
+            "continued": "OnSuccess=healthchecks-ok@alpha.service \\\n  healthchecks-ok@beta.service",
+            "symlink": "OnSuccess=healthchecks-ok@alpha.service",
+            "deleted": "OnSuccess=healthchecks-ok@alpha.service",
             "explicit": "OnSuccess=healthchecks-ok@alpha.service",
             "percent-N": "OnSuccess=healthchecks-ok@%N.service",
             "multiple": (
@@ -1158,6 +1169,21 @@ def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
         host.block["enable"] = [*host.block["enable"], "runner.timer"]
         _ = host.write(repository.root / "example")
         component("added", "systemd:runner.timer")
+    elif case in {"template-worker", "other-instance", "unsupported-timer"}:
+        host.unit_content["job@.service"] = (
+            "[Service]\nExecStart=/usr/bin/sleep infinity\nOnSuccess=healthchecks-ok@%i.service\n"
+        )
+        if case == "template-worker":
+            host.unit_content["job@.service"] += INSTALL
+            started = "job@one.service"
+            host.block["workers"] = [*host.block["workers"], started]
+        else:
+            started = "job@day.timer"
+            target = "job@night.service" if case == "other-instance" else "job@%H.service"
+            host.unit_content["job@.timer"] = f"[Timer]\nOnCalendar=hourly\nUnit={target}\n{INSTALL}"
+            host.block["enable"] = [*host.block["enable"], started]
+        _ = host.write(repository.root / "example")
+        component("added", f"systemd:{started}")
     elif case == "staged":
         host.block["release"]["staged"] = True
         _ = host.write(repository.root / "example")
@@ -1166,6 +1192,42 @@ def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
     if case == "absent":
         assert repository.check() == 0
         assert capsys.readouterr().err == ""
+        return
+    if case == "other-instance":
+        configure(["night"])
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
+        return
+    if case == "unsupported-timer":
+        configure([])
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        assert len(err.splitlines()) == 1
+        assert "job@.timer: unsupported percent specifier %H" in err
+        return
+    if case == "symlink":
+        outside = repository.root.parent / "outside.json"
+        _ = outside.write_text(json.dumps([{"slug": "alpha"}]))
+        configure(None)
+        (repository.root / declaration).parent.mkdir()
+        (repository.root / declaration).symlink_to(outside)
+        assert repository.check() == 1
+        out, err = capsys.readouterr()
+        assert err.splitlines() == [f"{declaration}: the healthcheck declaration is a symbolic link or is below one"]
+        assert '"product": "example"' in out
+        return
+    if case == "deleted":
+        configure(["alpha"])
+        settings = yaml.safe_load((repository.root / "repository.yaml").read_text())
+        repository.put("repository.yaml", settings | {"max_words": {"*.json": 1000}, "retired_repositories": ["gone"]})
+        assert repository.check() == 0
+        _ = capsys.readouterr()
+        (repository.root / declaration).unlink()
+        config = str(repository.root / "repository.yaml")
+        assert host_deploy.main(["--config", config, "check-repository"]) == 1
+        out, err = capsys.readouterr()
+        assert err.splitlines() == [f"{declaration}: the healthcheck declaration is missing or not tracked"]
+        assert '"product": "example"' in out
         return
     if case == "missing":
         configure(None)
@@ -1186,8 +1248,11 @@ def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
         assert declaration in err and "hunter2" not in err
         return
 
-    if case in {"explicit", "percent-N", "percent-p", "template-enable", "template-timer", "multiple"}:
-        configure(["alpha"] if case == "multiple" else [])
+    if case in {
+        "explicit", "percent-N", "percent-p", "template-enable", "template-timer", "multiple", "continued",
+        "template-worker",
+    }:
+        configure(["alpha"] if case in {"multiple", "continued"} else [])
         assert repository.check() == 1
         err = capsys.readouterr().err
         if case == "explicit":
@@ -1200,6 +1265,10 @@ def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
             expected = [f"example: job@.service pings one, which {declaration} does not declare"]
         elif case == "template-timer":
             expected = [f"example: job@.service pings two, which {declaration} does not declare"]
+        elif case == "continued":
+            expected = [f"example: {WORKER} pings beta, which {declaration} does not declare"]
+        elif case == "template-worker":
+            expected = [f"example: job@.service pings one, which {declaration} does not declare"]
         else:
             expected = [
                 f"example: {WORKER} pings {slug}, which {declaration} does not declare" for slug in ("beta", "gamma")
@@ -1212,6 +1281,8 @@ def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
             "template-enable": ["one"],
             "template-timer": ["two"],
             "multiple": ["alpha", "beta", "gamma"],
+            "continued": ["alpha", "beta"],
+            "template-worker": ["one"],
         }[case]
         configure(declared)
         _ = capsys.readouterr()

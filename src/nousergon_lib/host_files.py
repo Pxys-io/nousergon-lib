@@ -13,13 +13,15 @@ import shutil
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
-from nousergon_lib.host_release import Refused
+from nousergon_lib.host_release import Refused, template
 
 __all__ = ["check_first_boot", "check_sites", "missing_program", "pinged_checks"]
 
 Run = Callable[[Sequence[str]], str]
 _CERTIFICATE = r"\w*ssl_\w*certificate(?:_key)?"
 _PATHS = ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")
+#: The setting by which a unit of a kind names what it starts, when that is not the service of its own name.
+_STARTS = {".timer": "Unit", ".path": "Unit", ".socket": "Service"}
 
 
 def missing_program(name: str) -> bool:
@@ -70,9 +72,22 @@ def check_first_boot(files: Sequence[Path], scratch: Path, run: Run) -> None:
             raise Refused(f"cloud-init did not check {file.name}")
 
 
+def _joined(lines: Sequence[str]) -> list[str]:
+    """The lines as systemd reads them: one that ends in an odd number of backslashes goes on in the next."""
+    joined: list[str] = []
+    begun = ""
+    for line in lines:
+        if (len(line) - len(line.rstrip("\\"))) % 2:
+            begun += line[:-1] + " "
+        else:
+            joined.append(begun + line)
+            begun = ""
+    return [*joined, begun] if begun else joined
+
+
 def _directive(lines: Sequence[str], name: str) -> list[str]:
     found: list[str] = []
-    for line in lines:
+    for line in _joined(lines):
         key, separator, value = line.strip().partition("=")
         if separator and key.strip() == name:
             found.extend(value.split())
@@ -134,35 +149,25 @@ def _validate_specifiers(target: str, origin: str) -> None:
         at += 2
 
 
-def _timer_targets(units: Mapping[str, Sequence[str]], enabled: Sequence[str]) -> list[str]:
-    targets: list[str] = []
-    for unit, lines in units.items():
-        if not unit.endswith(".timer"):
-            continue
-        values = _directive(lines, "Unit")
-        prefix = _template_prefix(unit)
-        if prefix is None:
-            for value in values:
-                try:
-                    targets.append(_expand(value, unit, ""))
-                except ValueError:
-                    continue
-            continue
-        instances = {instance for name in enabled if (instance := _instance_of(name, prefix)) is not None}
-        for instance in instances:
-            origin = unit.replace("@.", f"@{instance}.", 1)
-            for value in values:
-                try:
-                    targets.append(_expand(value, origin, instance))
-                except ValueError:
-                    continue
-    return targets
+def _started(units: Mapping[str, Sequence[str]], enabled: Sequence[str]) -> list[str]:
+    """The enabled units, the unit files that are no templates, and what the timers, paths and sockets among them start."""
+    for unit, lines in units.items():  # also of a template that nothing enables
+        if setting := _STARTS.get(Path(unit).suffix):
+            for value in _directive(lines, setting):
+                _validate_specifiers(value, unit)
+    names = dict.fromkeys([*enabled, *(unit for unit in units if _template_prefix(unit) is None)])
+    started = list(names)
+    for name in names:
+        if setting := _STARTS.get(Path(name).suffix):
+            values = _directive(units.get(name, units.get(template(name), ())), setting)
+            instance = _stem(name).partition("@")[2]
+            started += [_expand(value, name, instance) for value in values] or [f"{_stem(name)}.service"]
+    return started
 
 
 def pinged_checks(units: Mapping[str, Sequence[str]], enabled: Iterable[str]) -> dict[str, set[str]]:
     """The healthcheck slugs each unit file pings through `OnSuccess=`, by originating unit file."""
-    enabled_names = list(enabled)
-    timer_targets = _timer_targets(units, enabled_names)
+    started = _started(units, list(enabled))
     found: dict[str, set[str]] = {}
     for unit, lines in units.items():
         targets = _directive(lines, "OnSuccess")
@@ -172,10 +177,11 @@ def pinged_checks(units: Mapping[str, Sequence[str]], enabled: Iterable[str]) ->
         origins: list[tuple[str, str]] = []
         if prefix is not None:
             suffix = unit[len(_stem(unit)) :]
-            instances = {instance for name in enabled_names if (instance := _instance_of(name, prefix)) is not None}
-            instances.update(
-                instance for target in timer_targets if (instance := _instance_of(target, prefix)) is not None
-            )
+            instances = {
+                instance
+                for name in started
+                if name.endswith(suffix) and (instance := _instance_of(name, prefix)) is not None
+            }
             origins.extend((f"{prefix}@{instance}{suffix}", instance) for instance in sorted(instances))
         else:
             stem = _stem(unit)
