@@ -515,6 +515,8 @@ class ReviewStand:
     head: str
     url: str
     author: str
+    #: When the review was asked for on this commit, which may be before the verdict's ``at``.
+    requested: datetime | None = None
 
 
 def _claims(claim: Claim | Sequence[Claim] | None) -> list[Claim]:
@@ -610,7 +612,7 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     chosen = min(opened, key=lambda found: (found[1].at, str(found[0].key))) if opened else (
         max(known, key=lambda found: (found[1].at, found[0].created, str(found[0].key))) if known else None)
     review = chosen[1] if chosen else None
-    requested = review.at if review else begun[-1].at
+    requested = (review.requested if review and review.requested is not None else review.at) if review else begun[-1].at
     for comment in reversed(past.comments):
         if waits := WAITS.search(comment.body):
             if comment.at > requested:
@@ -684,12 +686,11 @@ def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | No
         made.append(Move(before, "pool", first.id))
         if to.state == IN_PROGRESS:
             if to.event_id.startswith("review@"):
-                after = replace(before, owner=to.owner, evidence=to.evidence, at=max(before.at, to.at),
-                                event_id=to.event_id)
+                after = replace(before, owner=to.owner, evidence=to.evidence, event_id=to.event_id)
                 return [Move(after, "pool", to.event_id)]
             return [Move(replace(before, owner=to.owner, evidence=to.evidence), "pool", first.id)]
     after = Row(item_id, before.seq + 1, key, kind, track, to.state, to.waits_for, to.owner, to.until, to.evidence,
-                pulls, max(before.at, to.at), before.started, to.event_id)
+                pulls, to.at, before.started, to.event_id)
     if after.place() != before.place() or (
             to.event_id.startswith("review@") and to.event_id != before.event_id):
         made.append(Move(after, before.state, to.event_id))
@@ -856,7 +857,9 @@ def read_reviews(github: GitHub, repos: Sequence[str], settings: Settings,
 
     def one(found_pull: tuple[str, Json]) -> tuple[Key, ReviewStand] | None:
         repo, pull = found_pull
-        if pull.get("draft"):
+        head, base = _json(pull.get("head")), _json(pull.get("base"))
+        if (pull.get("draft")
+                or _json(head.get("repo")).get("full_name") != _json(base.get("repo")).get("full_name")):
             return None
         labels = [cast("str", _json(label).get("name")) for label in cast("list[object]", pull.get("labels") or [])]
         if label not in labels:
@@ -864,19 +867,20 @@ def read_reviews(github: GitHub, repos: Sequence[str], settings: Settings,
         author = cast("str", _json(pull.get("user")).get("login") or "")
         if author in settings.ignored_authors:
             return None
-        head = _json(pull.get("head"))
         sha, ref = head.get("sha"), head.get("ref")
         if not isinstance(sha, str) or not isinstance(ref, str):
             return None
         number = cast("int", pull["number"])
         state, last = _review_state(reviews_of(github.get, repo, number), sha, reviewer)
+        requested = _review_requested(github, repo, pull, label)
         if state == REVIEW_OPEN:
-            at = _review_requested(github, repo, pull, label)
+            at = requested
         else:
             submitted = getattr(last, "submitted_at", None) if last is not None else None
             at = (_time(submitted) or _time(pull.get("updated_at")) or _time(pull.get("created_at"))
                   or datetime.now(timezone.utc))
-        return Key(repo.lower(), number), ReviewStand(state, at, sha, cast("str", pull.get("html_url") or ""), author)
+        return Key(repo.lower(), number), ReviewStand(state, at, sha, cast("str", pull.get("html_url") or ""), author,
+                                                      requested)
 
     return {key: review for result in pool.map(one, found) if result is not None for key, review in (result,)}
 

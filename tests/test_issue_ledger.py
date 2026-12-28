@@ -943,3 +943,64 @@ def test_a_second_pull_request_hides_the_oldest_review_or_a_members_newer_wait(w
     world.push(first, "fourth")
     row = review_moves(world)[-1]
     assert (row.waits_for, row.evidence) == ("a review", second["html_url"])
+
+
+def test_a_fork_pull_request_without_a_verdict_does_not_fail_the_run(world: World) -> None:
+    world.add("a", 1)
+    pull = world.add("a", 2, pull=True, body="Closes #1")
+    world.push(pull, "first")
+    pull["head"]["repo"] = {"full_name": "someone/a"}
+    pull["base"] = {"repo": {"full_name": "example/a"}}
+    world.label(pull, "review")
+    row = review_moves(world)[-1]
+    assert (row.state, row.waits_for) == ("in progress", None)
+
+
+def test_a_waiting_comment_after_the_request_but_before_the_verdict_wins(world: World) -> None:
+    issue = world.add("a", 1)
+    pull = world.add("a", 2, pull=True, body="Closes #1")
+    world.push(pull, "first")
+    world.now += timedelta(hours=1)
+    world.label(pull, "review")
+    world.now += timedelta(hours=1)
+    world.say(issue, "Waiting for: the vendor")
+    world.now += timedelta(hours=1)
+    world.reviews["a", 2] = [{"user": {"login": "sam"}, "state": "APPROVED", "commit_id": "first",
+                              "submitted_at": iso(world.now)}]
+    row = review_moves(world)[-1]
+    assert (row.state, row.waits_for) == ("waiting", "the vendor")
+
+
+def test_a_first_failed_review_keeps_the_start_time_not_the_verdict_time(world: World) -> None:
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    started = world.now
+    world.now += timedelta(hours=1)
+    pull = world.add("a", 2, pull=True, body="Closes #1")
+    world.push(pull, "first")
+    world.now += timedelta(hours=1)
+    world.label(pull, "review")
+    world.now += timedelta(hours=1)
+    world.reviews["a", 2] = [{"user": {"login": "sam"}, "state": "CHANGES_REQUESTED", "commit_id": "first",
+                              "submitted_at": iso(world.now)}]
+    row, = review_moves(world)
+    assert (row.state, row.owner, row.at, row.started) == ("in progress", "ann", started, started)
+
+
+def test_a_late_link_to_an_older_review_keeps_the_reviews_own_time(world: World) -> None:
+    issue = world.add("a", 1)
+    pull = world.add("a", 2, pull=True)
+    world.push(pull, "first")
+    world.now += timedelta(hours=1)
+    world.label(pull, "review")
+    asked = world.now
+    world.now += timedelta(hours=4)
+    world.label(issue, "started")
+    previous = next(row for row in review_moves(world) if row.key.number == 1)
+    world.now += timedelta(hours=1)
+    pull["body"] = "Closes #1"
+    world.events[issue["node_id"]].append(
+        {"event": "cross-referenced", "created_at": iso(world.now), "source": {"type": "issue", "issue": pull}})
+    row = next(row for row in review_moves(world, previous) if row.key.number == 1)
+    assert (row.waits_for, row.evidence, row.at, row.event_id) == (
+        "a review", pull["html_url"], asked, "review@first")
