@@ -1022,14 +1022,17 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     except ValueError:
                         problems.append(f"{declaration}: the healthcheck declaration is not valid JSON")
                     else:
-                        if not isinstance(document, list) or not all(
-                            isinstance(entry, dict) and isinstance(entry.get("slug"), str) for entry in document
-                        ):
+                        entries = cast(list[object], document) if isinstance(document, list) else None
+                        slugs = [
+                            cast(dict[str, object], entry).get("slug") if isinstance(entry, dict) else None
+                            for entry in entries or []
+                        ]
+                        if entries is None or not all(isinstance(slug, str) for slug in slugs):
                             problems.append(
                                 f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
                             )
                         else:
-                            declared_checks = {cast(dict[str, str], entry)["slug"] for entry in document}
+                            declared_checks = set(cast(list[str], slugs))
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
