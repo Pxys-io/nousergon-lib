@@ -29,7 +29,8 @@ row the source no longer lists goes. A date the table has that the source lists 
 and named in the record, so a damaged record can't wipe the history.
 
 The record has a key ``load``, ``ok`` when every source was read and stored and ``unknown`` when one could not be
-(nothing is written then), and a key ``missing_<source>`` for each daily source. That one names each date from the
+(nothing is written then); a key ``kept``, ``attention`` when a source no longer lists a date it listed before; and
+a key ``missing_<source>`` for each daily source. That one names each date from the
 source's first stored date to yesterday that the source does not list now, and is ``attention`` when there is one.
 
 Dates are calendar days in ``zone`` (Shipru uses the machine's local day; set the same zone). A null in a sum means
@@ -46,7 +47,7 @@ import calendar
 import gzip
 import importlib
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -135,7 +136,7 @@ KEPT = "SELECT DISTINCT date FROM {schema}.work_day WHERE source = %s AND NOT da
 MISSING = """SELECT d::date FROM generate_series(
     (SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
-MODELS = "SELECT DISTINCT model FROM {schema}.work_day WHERE date = ANY(%s)"
+MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
 #: A row's payment as the settings now give it. One that is paid by API is paid its own cost.
 PAYMENT = """UPDATE {schema}.work_day SET payment = %(payment)s, plan = %(plan)s,
     plan_day_usd = CASE WHEN %(payment)s = 'api' THEN NULL ELSE plan_day_usd END,
@@ -306,6 +307,14 @@ def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int 
     return ((tokens_in - cached) * price.input + cached * price.cached + tokens_out * price.output) / MILLION
 
 
+def plan_for(settings: Settings, model: str, day: date) -> Plan | None:
+    """The plan of the longest prefix that has a price on ``day``: a plan that starts later changes no earlier day."""
+    if model == NONE:
+        return None
+    return _longest_prefix({prefix: plan for prefix, plan in settings.plans.items()
+                            if _in_force(plan.prices, day) is not None}, model)
+
+
 def plan_day_usd(plan: Plan, day: date) -> Decimal | None:
     price = _in_force(plan.prices, day)
     return None if price is None else price.usd_per_month / calendar.monthrange(day.year, day.month)[1]
@@ -323,7 +332,7 @@ def priced(settings: Settings, source: Source, rows: Iterable[DayRow], today: da
         if key in out:
             raise RefusedError(f"{source.name}: one key twice, on {given.date.isoformat()}")
         counts = {name: cast("int | None", getattr(given, name)) for name in COUNTS}
-        plan = _longest_prefix(settings.plans, model) if given.model else None
+        plan = plan_for(settings, model, given.date)
         cost = counts["cost_microusd"]
         out[key] = Row(
             key=key, counts=counts, payment="plan" if plan else "api", plan=plan.name if plan else NONE,
@@ -465,17 +474,25 @@ class _Paginator(Protocol):
     def paginate(self, **kwargs: str) -> object: ...
 
 
-def read_source(s3: _S3, bucket: str, settings: Settings, source: Source) -> list[DayRow]:
+def read_source(s3: _S3, bucket: str, settings: Settings, source: Source) -> tuple[list[DayRow], set[date]]:
+    """The source's rows, and the dates it covers: those of its rows, and for the router every date it has a call on,
+    so a date whose calls all belong to callers left out still replaces what was stored for it."""
     zone = ZoneInfo(settings.zone)
     if source.kind == "shipru_record":
-        return shipru_rows(json.loads(_body(s3, bucket, source.key)))
-    if source.kind == "router_export":
-        raw = _body(s3, bucket, newest_export(s3, bucket, source.key))
-        # A caller that another source names is left out of the router's rows, so its calls count once.
-        own = settings.own_source_callers | {other.caller for other in settings.sources
-                                              if other.kind != "router_export" and other.caller}
-        return router_rows(json.loads(gzip.decompress(raw)), zone, frozenset(own))
-    return praxis_rows(_body(s3, bucket, source.key).decode().splitlines(), zone)
+        rows = shipru_rows(json.loads(_body(s3, bucket, source.key)))
+    elif source.kind == "router_export":
+        document = cast("object", json.loads(gzip.decompress(_body(s3, bucket, newest_export(s3, bucket, source.key)))))
+        rows = router_rows(document, zone, settings.own_source_callers)
+        return rows, {row.date for row in rows} | export_dates(document, zone)
+    else:
+        rows = praxis_rows(_body(s3, bucket, source.key).decode().splitlines(), zone)
+    return rows, {row.date for row in rows}
+
+
+def export_dates(document: object, zone: ZoneInfo) -> set[date]:
+    records = cast("Mapping[str, object]", document).get("spend_records") if isinstance(document, dict) else None
+    return {_day(cast("Mapping[str, object]", record).get("started_at"), zone)
+            for record in cast("list[object]", records or []) if isinstance(record, dict)}
 
 
 @dataclass
@@ -485,7 +502,7 @@ class Stored:
 
 
 def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]], yesterday: date,
-          now: datetime) -> Stored:
+          now: datetime, covered: Mapping[str, Collection[date]] | None = None) -> Stored:
     """Replace each source's rows of the dates it lists, share out the plans' prices, and find kept and missing dates."""
     schema = settings.schema_name
     counts_ddl = ", ".join(f"{name} bigint" for name in COUNTS)
@@ -497,7 +514,7 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     listed: dict[str, list[date]] = {}
     result = Stored()
     for name, rows in loaded.items():
-        dates = listed[name] = sorted({row.key[1] for row in rows})
+        dates = listed[name] = sorted({row.key[1] for row in rows} | set((covered or {}).get(name, ())))
         touched.update(dates)
         cursor.execute(DELETE.format(schema=schema), (name, dates))
         for row in rows:
@@ -507,11 +524,11 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
     # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
     cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
-    for (model,) in cursor.fetchall():
-        plan = _longest_prefix(settings.plans, cast("str", model)) if model != NONE else None
+    for model, day in cursor.fetchall():
+        plan = plan_for(settings, cast("str", model), cast("date", day))
         cursor.execute(PAYMENT.format(schema=schema), {"payment": "plan" if plan else "api",
                                                        "plan": plan.name if plan else NONE, "model": model,
-                                                       "dates": sorted(touched)})
+                                                       "dates": [day]})
     plans = {plan.name: plan for plan in settings.plans.values()}
     for day in sorted(touched):
         for plan in plans.values():
@@ -538,31 +555,45 @@ def _dates(found: Sequence[date]) -> str:
 
 
 def expected(settings: Settings) -> tuple[str, ...]:
-    """The record's keys: ``load``, and ``missing_<source>`` for each daily source."""
-    return ("load", *(f"missing_{source.name}" for source in settings.sources if source.daily))
+    """The record's keys: ``load``, ``kept``, and ``missing_<source>`` for each daily source."""
+    return ("load", "kept", *(f"missing_{source.name}" for source in settings.sources if source.daily))
 
 
 def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
     run_id = uuid4().hex
     today = now.astimezone(ZoneInfo(settings.zone)).date()
-    missing_keys = expected(settings)[1:]
+    missing_keys = expected(settings)[2:]
 
     def stated(key: str, state: Literal["ok", "attention", "unknown"], detail: str) -> Measurement:
         step_log(check_id, key, run_id, state=state, detail=detail)
         return Measurement(key=key, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)
 
     def failed(load: Literal["ok", "unknown"], detail: str, why: str) -> list[Measurement]:
-        return [stated("load", load, detail), *(stated(key, "unknown", why) for key in missing_keys)]
+        return [stated("load", load, detail), stated("kept", "unknown", why),
+                *(stated(key, "unknown", why) for key in missing_keys)]
 
     s3 = cast("_S3", importlib.import_module("boto3").client("s3"))
-    loaded: dict[str, list[Row]] = {}
+    read: dict[str, list[DayRow]] = {}
+    covered: dict[str, set[date]] = {}
     for source in settings.sources:
         try:
-            loaded[source.name] = priced(settings, source, read_source(s3, bucket, settings, source), today)
+            read[source.name], covered[source.name] = read_source(s3, bucket, settings, source)
         except RefusedError as exc:
             return failed("unknown", f"nothing stored: {exc}", "not read")
         except Exception as exc:  # noqa: BLE001 - say which source, by the error's type only
             return failed("unknown", f"nothing stored: {source.name} not read ({type(exc).__name__})", "not read")
+    # A caller that another source's rows name is left out of the router's rows, so its calls count once.
+    elsewhere = {row.caller or source.caller for source in settings.sources if source.kind != "router_export"
+                 for row in read[source.name]} - {None}
+    loaded: dict[str, list[Row]] = {}
+    for source in settings.sources:
+        rows = read[source.name]
+        if source.kind == "router_export":
+            rows = [row for row in rows if row.caller not in elsewhere]
+        try:
+            loaded[source.name] = priced(settings, source, rows, today)
+        except RefusedError as exc:
+            return failed("unknown", f"nothing stored: {exc}", "not read")
     sizes = ", ".join(f"{name} {len(rows)} rows" for name, rows in loaded.items())
     if not publish:
         print(json.dumps({name: [row.as_dict() for row in rows] for name, rows in loaded.items()}, default=str,
@@ -572,7 +603,7 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
 
     try:
         with transaction(required_env("DATABASE_URL"), check_id, statement_seconds=120) as cursor:
-            result = store(cursor, settings, loaded, today - timedelta(days=1), now)
+            result = store(cursor, settings, loaded, today - timedelta(days=1), now, covered)
     except psycopg2.Error as exc:
         why = exc.pgcode or type(exc).__name__
         return failed("unknown", f"nothing stored: {why}", f"not read: {why}")
@@ -582,7 +613,9 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
             if days:
                 step_log(check_id, step, run_id, source=name, dates=[day.isoformat() for day in days])
     kept = "; ".join(f"{name} kept {_dates(days)} it no longer lists" for name, days in result.kept.items() if days)
-    measured = [stated("load", "ok", f"stored {sizes}" + (f"; {kept}" if kept else ""))]
+    # A source that stops listing a date it listed before is damaged or cut short: the rows stay, and it is a finding.
+    measured = [stated("load", "ok", f"stored {sizes}"),
+                stated("kept", "attention", kept) if kept else stated("kept", "ok", "every source lists every date")]
     for source in settings.sources:
         if not source.daily:
             continue

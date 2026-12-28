@@ -57,9 +57,9 @@ def db(server: str) -> Iterator[Connection]:
 
 
 def store(conn: Connection, given: Settings, loaded: Mapping[str, list[work_days.Row]],
-          yesterday: date = date(2026, 12, 27)) -> work_days.Stored:
+          yesterday: date = date(2026, 12, 27), covered: Mapping[str, set[date]] | None = None) -> work_days.Stored:
     with conn, conn.cursor() as cursor:
-        return work_days.store(cursor, given, loaded, yesterday, NOW)
+        return work_days.store(cursor, given, loaded, yesterday, NOW, covered)
 
 
 def table(conn: Connection, columns: str = "source, date, model, paid_usd, api_usd") -> list[tuple[object, ...]]:
@@ -294,7 +294,8 @@ def test_a_dry_run_reads_every_source_and_writes_nothing(tmp_path: Path, capsys:
                       Body=gzip.compress(json.dumps(export if day == "27" else {"spend_records": []}).encode()))
     s3.put_object(Bucket=BUCKET, Key=PRAXIS.key, Body=b"")
     found = work_days.measure(settings(SHIPRU, ROUTER, PRAXIS), BUCKET, "work-days", False, NOW)
-    assert [(m.key, m.state) for m in found] == [("load", "ok"), ("missing_shipru", "unknown"), ("missing_router", "unknown")]
+    assert [(m.key, m.state) for m in found] == [("load", "ok"), ("kept", "unknown"), ("missing_shipru", "unknown"),
+                                                  ("missing_router", "unknown")]
     printed = json.loads(_json_block(capsys))
     assert {name: len(v) for name, v in printed.items()} == {"shipru": 1, "router": 1, "praxis": 0}
 
@@ -388,28 +389,34 @@ def test_a_narrower_price_added_later_leaves_past_days_their_price() -> None:
     assert found.api_usd == Decimal(2)
 
 
-def test_the_router_leaves_out_a_caller_another_source_names() -> None:
-    given = settings(SHIPRU, ROUTER, own_source_callers=[])
-    s3 = _OneExport({"spend_records": [_call(consumer="shipru"), _call(consumer="neo")]})
-    found = work_days.read_source(s3, BUCKET, given, ROUTER)
-    assert [r.caller for r in found] == ["neo"]
-
-
 def test_every_missing_date_is_named_in_ranges() -> None:
     days = [date(2026, 12, d) for d in (1, 2, 3, 5, 9, 10)] + [date(2026, 11, 30)]
     assert work_days._dates(days) == "2026-11-30 to 2026-12-03, 2026-12-05, 2026-12-09 to 2026-12-10"
 
 
-class _OneExport:
-    def __init__(self, document: object) -> None:
-        self.body = gzip.compress(json.dumps(document).encode())
+def test_a_plan_that_starts_later_changes_no_earlier_day() -> None:
+    given = settings(plans={"model-a": {"name": "new-plan", "prices": [{"from": "2027-01-01", "usd_per_month": "10"}]}})
+    [found] = work_days.priced(given, SHIPRU, work_days.shipru_rows({"days": [row("2026-12-24", cost_microusd=7)]}),
+                               TODAY)
+    assert (found.payment, found.paid_usd) == ("api", Decimal("0.000007"))
 
-    def get_paginator(self, name: str) -> object:
-        return self
 
-    def paginate(self, **kwargs: str) -> object:
-        return [{"Contents": [{"Key": "ops/router/spend/router-spend-1.json.gz", "LastModified": NOW}]}]
+def test_a_router_date_emptied_by_a_left_out_caller_still_replaces_its_rows(db: Connection) -> None:
+    given = settings(ROUTER, own_source_callers=[])
+    first = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 24), caller="kit", model="model-a",
+                                                    sessions=1)], TODAY)
+    store(db, given, {"router": first})
+    store(db, given, {"router": []}, covered={"router": {date(2026, 12, 24)}})
+    assert table(db) == []
 
-    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]:  # noqa: N803
-        import io
-        return {"Body": io.BytesIO(self.body)}
+
+@mock_aws
+def test_the_router_leaves_out_a_caller_that_another_sources_rows_name(capsys: pytest.CaptureFixture[str]) -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=BUCKET)
+    s3.put_object(Bucket=BUCKET, Key=SHIPRU.key, Body=json.dumps({"days": [row("2026-12-24", caller="kit")]}))
+    s3.put_object(Bucket=BUCKET, Key="ops/router/spend/router-spend-1.json.gz",
+                  Body=gzip.compress(json.dumps({"spend_records": [_call(consumer="kit"), _call(consumer="neo")]}).encode()))
+    work_days.measure(settings(SHIPRU, ROUTER, own_source_callers=[]), BUCKET, "work-days", False, NOW)
+    printed = json.loads(_json_block(capsys))
+    assert [r["caller"] for r in printed["router"]] == ["neo"]
