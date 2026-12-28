@@ -9,7 +9,7 @@ permissions:
   pull-requests: read # the last step reads the reviews and the owner's comments
 
 env:
-  HOLD: '["template-typescript"]'
+  HOLD: '["krepis", "nousergon-lib", "template-typescript"]'
 
 jobs:
   principles:
