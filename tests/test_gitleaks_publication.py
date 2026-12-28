@@ -49,12 +49,13 @@ def _found(line: str) -> set[str]:
         ("account: 7654" + "-0001", "account-number"),
         ("10.0.0.1 10" + ".4.7.21", "private-address"),
         (f"111111111111 {ACCOUNT}", "aws-account-id"),
+        ("5,000 USD " + "474.19", "money-amount"),
         ("from $5,000 to $" + "4,741", "money-amount"),
         ('"account_id": "' + '76543210"', "account-number"),
         ("Account number: X" + "76543210", "account-number"),
         ("ib_account=" + "7654-3210", "account-number"),
         ("the interest was $" + "474.19 in May", "money-amount"),
-        ("fee: 12" + ",345 SEK", "money-amount"),
+        ("fee: 12" + ",345 SEK", "money-amount-before-its-currency"),
         ("cash,USD " + "1500.25", "money-amount"),
     ],
 )
@@ -73,7 +74,7 @@ def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) ->
      # Invented accounts, and long numbers that are something else
      "U1234567", "account: 12345678", "ACCOUNT=000000000", "memory: 104857600", "CIK 1067983", "accounts for 2027",
      # Invented and small amounts, a company's size, and a variable
-     "$5,000", "$100.00 a month", "1,000 USD", "$19 a month", "a market value of $250B", "$187.5M", "$3.25bn", "echo $HOME", "run $1abc",
+     "$5,000", "$100.00 a month", "$50-100", "on 2026-12-28 USD 5,000", "account 2026-12-28", "account 1234-56", "1,000 USD", "$19 a month", "a market value of $250B", "$187.5M", "$3.25bn", "echo $HOME", "run $1abc",
      "width: 640", "SPY closed on 2026-12-24"],
 )
 def test_a_public_reference_and_a_sample_id_are_not(line: str) -> None:
@@ -83,8 +84,9 @@ def test_a_public_reference_and_a_sample_id_are_not(line: str) -> None:
 NUMBERS = {
     "aws-account-id": (["123456789012", "111111111111"], [ACCOUNT]),
     "ec2-instance-id": (["i-0123456789abcdef0"], ["i-" + "0a1b2c3d4e5f60718"]),
-    "account-number": (["U1234567", "DU0000001"], ["U" + "7654321", "DU" + "7654321"]),
-    "money-amount": (["$5,000", "$19.50", "$2.5M"], ["$" + "474.19", "$" + "100,471.19", "USD " + "1.234,56"]),
+    "account-number": (["U1234567", "DU0000001"], ["U" + "7654321", "DU" + "7654321", "account: 1111111" + "-7654", "account 7654" + "-321-0"]),
+    "money-amount": (["$5,000", "$19.50", "$2.5M"], ["$" + "474.19", "$" + "100,471.19", "$" + "100-471", "USD " + "1.234,56"]),
+    "money-amount-before-its-currency": (["5,000 USD", "50-100 SEK"], ["474" + ".19 USD", "100-471" + " SEK"]),
     "private-address": (["10.0.0.1", "172.16.0.0"], ["10" + ".4.7.21", "192.168" + ".40.7"]),
 }
 
@@ -94,5 +96,5 @@ NUMBERS = {
 def test_an_allowed_value_never_hides_the_private_one_beside_it(rule: str, joint: str) -> None:
     for sample in NUMBERS[rule][0]:
         for private in NUMBERS[rule][1]:
-            assert _found(f"x {sample}{joint}{private}") == {rule}, (sample, private)
-            assert _found(f"x {private}{joint}{sample}") == {rule}, (private, sample)
+            assert rule in _found(f"x {sample}{joint}{private}"), (sample, private)
+            assert rule in _found(f"x {private}{joint}{sample}"), (private, sample)

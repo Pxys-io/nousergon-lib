@@ -57,27 +57,42 @@ id = "account-number"
 description = "An account number; in a test, write one that starts with 1234567, such as U1234567"
 # The form that Interactive Brokers uses, or any number of 7 to 11 digits that follows the word account.
 # Any other long number is ordinary text: a size in bytes, a time, a number that a public register gave.
-regex = '''(?:^|[^A-Za-z0-9])(DU\d{6,}[A-Za-z0-9]*|U\d{7,}[A-Za-z0-9]*)|(?i:account|acct)s?(?i:[ _-]?(?:number|num|no|nr|id))?[\s"'`:=(\[#.]{1,6}(?:is )?([A-Za-z]{0,3}\d{7,}[A-Za-z0-9]*|\d{3,4}-\d{4,}(?:-\d+)*)'''
+regex = '''(?:^|[^A-Za-z0-9])(DU\d{6}[A-Za-z0-9-]*|U\d{7}[A-Za-z0-9-]*)|(?i:account|acct)s?(?i:[ _-]?(?:number|num|no|nr|id))?[\s"'`:=(\[#.]{1,6}(?:is )?([A-Za-z]{0,3}\d[A-Za-z0-9-]*)'''
 [[rules.allowlists]]
 regexes = [
-    '''^[A-Za-z]{0,3}(?:0+\d{0,3}|1+|2+|3+|4+|5+|6+|7+|8+|9+|1234567\d*|1234-5678(?:-\d+)*)$''',
-    # Longer than an account number, or a longer name
-    '''\d{12}''',
+    '''^[A-Za-z]{0,3}(?:[0-]+(?:\d-*){0,3}|[1-]+|[2-]+|[3-]+|[4-]+|[5-]+|[6-]+|[7-]+|[8-]+|[9-]+|1234567[\d-]*|1234-5678[\d-]*)$''',
+    # Too short or too long, a name, or a day
+    '''^[A-Za-z]{0,3}(?:\d-*){1,6}$''',
+    '''^[A-Za-z]{0,3}\d{12,}$''',
     '''\d[A-Za-z]''',
+    '''^(?:19|20)\d\d-\d\d-\d\d$''',
 ]
 
+# Two rules for amounts, so that a currency between two of them counts for both.
 [[rules]]
 id = "money-amount"
 description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as $5,000"
-regex = '''(?:\$ ?|(?:^|[^A-Za-z0-9])(?:USD|SEK|EUR|GBP) ?)([1-9][\d.,]*[A-Za-z]*)|(?:^|[^A-Za-z0-9.,$-])([1-9][\d.,]*) ?(?:USD|SEK|EUR|GBP)'''
+regex = '''(?:\$ ?|(?:^|[^A-Za-z0-9])(?:USD|SEK|EUR|GBP) ?)([1-9][\d.,-]*[A-Za-z]*)'''
 [[rules.allowlists]]
 regexes = [
-    # Under 100; a shell variable such as $1
-    '''^\d{1,2}(?:\.\d+)?[.,]*[A-Za-z]*$''',
-    # One digit and zeros
-    '''^[1-9][0,.]*$''',
+    # Each part under 100, or one digit and zeros; letters after it as in a shell's $1abc
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*[A-Za-z]*$''',
     # A company's size, which is written in thousands, millions or billions
-    '''^[\d.,]+(?:[kKmMbBtT]|bn|mn)$''',
+    '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
+]
+
+[[rules]]
+id = "money-amount-before-its-currency"
+description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as 5,000 USD"
+regex = '''(?:^|[^A-Za-z0-9.,$-])([1-9][\d.,-]*) ?(?:USD|SEK|EUR|GBP)'''
+[[rules.allowlists]]
+regexes = [
+    # Each part under 100, or one digit and zeros; letters after it as in a shell's $1abc
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*[A-Za-z]*$''',
+    # A company's size, which is written in thousands, millions or billions
+    '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
+    # A day
+    '''^(?:19|20)\d\d-\d\d-\d\d,?$''',
 ]
 
 [[rules]]
