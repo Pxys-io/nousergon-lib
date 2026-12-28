@@ -218,14 +218,14 @@ def test_the_first_day_of_a_new_disk_does_not_stay_unmeasured_for_the_whole_wind
     host.calendars["hourly"] = [T0 + hour * HOUR for hour in range(24 * 9)]
     host.entries = [part for hour in range(38, 48) if hour != 40 for part in run(hour * HOUR + timedelta(seconds=5), "good", f"r{hour}")]
     _, days = success_share.timer_days("a.timer", False, T0, T0 + 2 * DAY, T0 + 2 * DAY)
-    assert days == {D[1]: Counts(due=10, good=9)}
+    assert days == {D[1]: Counts(due=10, good=9, whole=False)}
 
 
 def test_a_timer_that_never_starts_on_a_new_disk_is_missing_from_the_first_hour(host: FakeHost) -> None:
     host.begins = T0 + 12 * HOUR
     host.shown = shown(calendar=("hourly",))
     host.calendars["hourly"] = [T0 + hour * HOUR for hour in range(24 * 9)]
-    assert success_share.timer_days("a.timer", False, T0, T0 + DAY, T0 + DAY)[1] == {D[0]: Counts(due=12)}
+    assert success_share.timer_days("a.timer", False, T0, T0 + DAY, T0 + DAY)[1] == {D[0]: Counts(due=12, whole=False)}
 
 
 @pytest.mark.parametrize(("load", "unit"), [("masked", "a.service"), ("loaded", None)], ids=["not-loaded", "no-unit"])

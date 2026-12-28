@@ -43,7 +43,8 @@ Counting starts with a component's first run. The day a schedule changes, only t
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
 with more. A day the journal does not reach back to is not stored. The day it begins in, such as a new
-disk's first, counts from the unit's first run in it, and never replaces a stored day that knew more runs or due times.
+disk's first, counts from the unit's first run in it. That never replaces a stored day, which may have
+been read whole before the journal lost its first hours.
 
 Needs ``DATABASE_URL`` and, with a workflow declared, ``GH_TOKEN`` with read access to Actions and
 contents. A timer needs read access to the system journal. Without ``--publish`` nothing is stored or
@@ -207,6 +208,8 @@ class Counts:
     good: int = 0
     rerun: int = 0
     bad: int = 0
+    #: Whether the record that was read covers the whole day. Not stored.
+    whole: bool = True
 
 
 Days = dict[date, Counts]
@@ -453,9 +456,9 @@ def timer_days(
         raise ValueError("the timer has no repeating schedule, or both kinds")
     since = start - DAY  # a run from the day before may still have been going
     runs = unit_runs(_journal(f"UNIT={unit[1]}", f"--since={_stamp(since)}", f"--until={_stamp(now)}"), check, _boot())
-    first = begins
+    first, cut = begins, None
     if begins > start:  # a new host starts its timers some time after its journal; without any run all are missing
-        start, first = begins, runs[0].start if runs else begins
+        start, first, cut = begins, runs[0].start if runs else begins, begins.date()
     if calendar:
         due = sorted({at for expression in calendar for at in _due_times(expression, start, now)})
         due = due[max(0, bisect_right(due, first) - 1):]
@@ -469,7 +472,7 @@ def timer_days(
         if not timedelta(0) < interval.every <= MAX_INTERVAL:
             raise ValueError("an interval of zero or over 12 hours")
         schedule, occasions = f"{kind}={text}", interval_occasions(interval, runs, max(since, first), now)
-    days: Days = {day: Counts() for day in _days(start, end)}
+    days: Days = {day: Counts(whole=day != cut) for day in _days(start, end)}
     for occasion in occasions:
         if start <= occasion.at < end:
             counts = days[occasion.at.date()]
@@ -563,15 +566,14 @@ def merge(stored: Mapping[date, Row], schedule: str, read: Days) -> dict[date, R
 
     Counting starts with the first run. On the first day of a schedule only the runs found are due: the
     schedule may have begun at any hour. A day stored under another schedule is left alone, because what
-    was due then can't be read any more.
+    was due then can't be read any more. So is a stored day that the journal now holds only a part of.
     """
     rows = dict(stored)
     for day, counts in sorted(read.items()):
         held, finished = rows.get(day), counts.good + counts.bad
         if held is not None and held.schedule != schedule:
             continue
-        # What was due and what finished only ever grow, so less of either means that the record has lost a part.
-        if held is not None and (counts.due < held.counts.due or finished < held.counts.good + held.counts.bad):
+        if held is not None and not counts.whole:
             continue
         earlier = [other for other in rows if other < day]
         if not earlier and not finished:
