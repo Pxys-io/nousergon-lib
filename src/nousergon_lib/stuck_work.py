@@ -16,21 +16,22 @@ watches. The config file is YAML (:class:`Config`)::
     finders:
       review:
         hours: 1
+        reads: [reviews]
         sql: SELECT row->>'title' AS what, row->>'url' AS item, row->>'since' AS since FROM reviews
 
 A source that ends in ``.sqlite`` (:mod:`nousergon_lib.table_copy` makes one) is attached under its name: ``copy.issues``.
 Any other is JSON, and its list ``rows`` (or the one that ``list`` names) becomes a table of that name with one column,
 ``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed.
 
-A finder is a query that returns ``item``, ``what`` and ``since`` for everything that waits; a row counts as stuck once
-``hours`` have passed since then. Where ``since`` is null, it is when a run first saw the item, which ``seen.json`` keeps.
-``rows.json`` holds the stuck ones, by finder in the config's order and the longest wait first::
+A finder is a query, which can only read, and only the sources it names in ``reads``. It returns ``item``, ``what`` and ``since`` for
+everything that waits; a row counts as stuck once ``hours`` have passed since then. Where ``since`` is null, it is when a run first saw the item, which ``seen.json`` keeps.
+``rows.json`` holds the stuck ones, the longest wait first::
 
     {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
 
 A source that is missing or too old is itself a row, of the kind ``blind``, and the measurement ``sources`` is
-``attention``: a list that can't see must not look short. A finder of such a source is left out of that run. A query that
-is wrong fails the run and changes nothing.
+``attention``: a list that can't see must not look short. A finder that reads such a source is left out of that run. A query that
+is wrong fails the run and changes nothing. A rehearsal reads the real sources and keeps a history of its own.
 
 Standard considered: alerting rules, such as Prometheus's ``for:``. They tell of a value that a metric holds; this lists
 work items, each with its own age, from tables, and adds no server.
@@ -41,7 +42,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import re
 import sqlite3
 import sys
 import tempfile
@@ -51,7 +51,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from krepis.rehearsal import namespaced_key, rehearsal_token
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_args import read_config
@@ -59,6 +60,10 @@ from nousergon_lib.fleet_check_result import CHECKS_PREFIX
 from nousergon_lib.run_check import Measurement, run_check, store_rows
 
 COLUMNS = {"item", "what", "since"}
+#: The kind of a row that names a source the run could not use.
+BLIND = "blind"
+#: What a finder's statement may do. SQLite asks for each step while it prepares the statement.
+READING = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]*$")]
 Hours = Annotated[int, Field(gt=0)]
@@ -77,6 +82,8 @@ class Finder(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     hours: Hours
+    #: The names of its sources.
+    reads: list[Name] = Field(min_length=1)
     sql: Annotated[str, StringConstraints(min_length=1)]
 
 
@@ -86,6 +93,14 @@ class Config(CheckSettings):
     bucket: Annotated[str, StringConstraints(min_length=1)]
     sources: dict[Name, Source] = Field(min_length=1)
     finders: dict[Name, Finder] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _names(self) -> Config:
+        if BLIND in self.finders:
+            raise ValueError("no finder may be named blind: that is the kind of a source that can't be read")
+        if any(name not in self.sources for finder in self.finders.values() for name in finder.reads):
+            raise ValueError("a finder reads a source that is not in sources")
+        return self
 
 
 class _Body(Protocol):
@@ -97,9 +112,8 @@ class S3(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...  # noqa: N803
 
 
-def fetch(s3: S3, bucket: str, record: str) -> tuple[bytes, datetime] | None:
-    """The record and when it was written, or None where there is none."""
-    key = f"{CHECKS_PREFIX}{record}"
+def fetch(s3: S3, bucket: str, key: str) -> tuple[bytes, datetime] | None:
+    """The object and when it was written, or None where there is none."""
     listed = cast("list[Mapping[str, object]]", s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", []))
     if not any(entry["Key"] == key for entry in listed):
         return None
@@ -118,7 +132,13 @@ def load(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder:
     _ = db.executemany(f"INSERT INTO {name} VALUES (?)", [(json.dumps(row),) for row in rows])  # noqa: S608 - a checked name
 
 
-def find(db: sqlite3.Connection, finder: Finder) -> list[dict[str, str | None]]:
+def find(db: sqlite3.Connection, finder: Finder, sources: Mapping[str, Source]) -> list[dict[str, str | None]]:
+    def allow(action: int, table: str | None, _column: str | None, schema: str | None, _trigger: str | None) -> int:
+        source = schema if schema in sources else table
+        foreign = action == sqlite3.SQLITE_READ and source in sources and source not in finder.reads
+        return sqlite3.SQLITE_OK if action in READING and not foreign else sqlite3.SQLITE_DENY
+
+    db.set_authorizer(allow)
     cursor = db.execute(finder.sql)
     names = [cast("str", column[0]) for column in cursor.description]
     if set(names) != COLUMNS:
@@ -131,7 +151,7 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
     found: dict[str, list[dict[str, str | None]]] = {}
     with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
         for name, source in config.sources.items():
-            got = fetch(s3, config.bucket, source.record)
+            got = fetch(s3, config.bucket, f"{CHECKS_PREFIX}{source.record}")
             if got is None:
                 blind[name] = "the record is missing"
             elif now - got[1] > timedelta(hours=source.hours):
@@ -139,19 +159,18 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
             else:
                 load(db, name, source, got[0], Path(folder))
         for kind, finder in config.finders.items():
-            if not any(re.search(rf"\b{name}\b", finder.sql) for name in blind):
-                found[kind] = find(db, finder)
+            if not any(name in blind for name in finder.reads):
+                found[kind] = find(db, finder, config.sources)
     for name, what in blind.items():
-        found.setdefault("blind", []).append({"item": config.sources[name].record, "what": what, "since": None})
+        found.setdefault(BLIND, []).append({"item": config.sources[name].record, "what": what, "since": None})
 
-    before = fetch(s3, config.bucket, f"{config.check_id}/seen.json")
+    before = fetch(s3, config.bucket, namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/seen.json", rehearsal_token()))
     old = cast("dict[str, list[dict[str, str]]]", json.loads(before[0]))["rows"] if before else []
     first = {(row["kind"], row["item"]): row["since"] for row in old}
     # What a blind finder saw before stays, so that its items keep their age.
     seen = [row for row in old if row["kind"] in config.finders and row["kind"] not in found]
-    stuck: list[dict[str, object]] = []
+    dated: list[tuple[datetime, dict[str, object]]] = []
     for kind, rows in found.items():
-        dated: list[tuple[datetime, dict[str, object]]] = []
         for row in rows:
             item = cast("str", row["item"])
             since = row["since"] or first.get((kind, item), now.isoformat())
@@ -159,9 +178,9 @@ def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measur
                 seen.append({"kind": kind, "item": item, "since": since})
             began = datetime.fromisoformat(since)
             hours = (now - began).total_seconds() / 3600
-            if kind not in config.finders or hours >= config.finders[kind].hours:
+            if kind == BLIND or hours >= config.finders[kind].hours:
                 dated.append((began, {"kind": kind, "item": item, "what": row["what"], "since": since, "hours": round(hours, 1)}))
-        stuck += [row for _, row in sorted(dated, key=lambda pair: pair[0])]
+    stuck = [row for _, row in sorted(dated, key=lambda pair: pair[0])]
     store_rows(config.check_id, seen, bucket=config.bucket, now=now, publish=publish, name="seen")
     store_rows(config.check_id, stuck, bucket=config.bucket, now=now, publish=publish)
 

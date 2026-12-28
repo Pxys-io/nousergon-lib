@@ -13,6 +13,7 @@ from typing import Protocol, cast
 import boto3
 import pytest
 import yaml
+from krepis.rehearsal import REHEARSAL_PREFIX, RUN_TOKEN_ENV
 from moto import mock_aws
 
 from nousergon_lib import stuck_work
@@ -35,8 +36,12 @@ def config(**changed: object) -> stuck_work.Config:
           copy: {record: console-copy/console.sqlite, hours: 3}
           reviews: {record: review-wait/rows.json, hours: 3}
         finders:
-          review: {hours: 1, sql: "SELECT row->>'url' AS item, row->>'title' AS what, row->>'since' AS since FROM reviews"}
-          failing: {hours: 2, sql: "SELECT name AS item, state AS what, NULL AS since FROM copy.component WHERE state <> 'ok'"}
+          review:
+            {hours: 1, reads: [reviews],
+             sql: "SELECT row->>'url' AS item, row->>'title' AS what, row->>'since' AS since FROM REVIEWS"}
+          failing:
+            {hours: 2, reads: [copy],
+             sql: "SELECT name AS item, state AS what, NULL AS since FROM copy.component WHERE state <> 'ok'"}
     """))
     return stuck_work.Config.model_validate({**settings, **changed})
 
@@ -68,7 +73,7 @@ def components(s3: S3, folder: Path, **states: str) -> None:
 
 
 def listed(s3: S3) -> list[dict[str, object]]:
-    got = stuck_work.fetch(s3, BUCKET, "stuck-work/rows.json")
+    got = stuck_work.fetch(s3, BUCKET, "ops/checks/stuck-work/rows.json")
     assert got
     return cast("dict[str, list[dict[str, object]]]", json.loads(got[0]))["rows"]
 
@@ -80,8 +85,12 @@ def run(s3: S3, later: float = 0, settings: stuck_work.Config | None = None) -> 
 
 def test_an_item_is_listed_from_its_limit_on_and_the_longest_wait_comes_first(s3: S3, tmp_path: Path) -> None:
     reviews(s3, ("young", 0.5), ("old", 1.5), ("older", 9))
-    components(s3, tmp_path, router="ok")
+    components(s3, tmp_path, router="error")
     assert run(s3) == ("ok", [("review", "older", 9.0), ("review", "old", 1.5)])
+    reviews(s3, ("young", 0.5), ("older", 9))
+    assert run(s3, later=2) == ("ok", [("review", "older", 11.0), ("review", "young", 2.5), ("failing", "router", 2.0)])
+    reviews(s3, ("late", -1.5))
+    assert run(s3, later=2.7) == ("ok", [("failing", "router", 2.7), ("review", "late", 1.2)])
 
 
 def test_an_item_without_a_date_counts_from_when_it_was_first_seen_and_anew_after_it_was_gone(
@@ -112,7 +121,36 @@ def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_lis
     reviews(s3, ("old", 1.5))
     components(s3, tmp_path)
     _ = run(s3)
-    wrong = config(finders={"review": {"hours": 1, "sql": "SELECT row->>'url' AS item FROM reviews"}})
+    wrong = config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": "SELECT row->>'url' AS item FROM reviews"}})
     with pytest.raises(ValueError, match="must return"):
         _ = run(s3, settings=wrong)
     assert [row["item"] for row in listed(s3)] == ["old"]
+
+
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM reviews RETURNING row AS item, row AS what, NULL AS since",
+    "SELECT name AS item, state AS what, NULL AS since FROM Copy.Component",
+    "SELECT row AS item, (SELECT count(*) FROM copy.component) AS what, NULL AS since FROM reviews",
+])
+def test_a_finder_can_neither_write_nor_read_a_source_it_does_not_name(s3: S3, tmp_path: Path, sql: str) -> None:
+    reviews(s3, ("old", 1.5))
+    components(s3, tmp_path, router="error")
+    with pytest.raises(sqlite3.DatabaseError):
+        _ = run(s3, settings=config(finders={"review": {"hours": 1, "reads": ["reviews"], "sql": sql}}))
+
+
+@pytest.mark.parametrize(("name", "reads"), [("blind", "reviews"), ("review", "other")])
+def test_a_finder_can_not_pass_for_a_missing_source_or_name_one_that_is_not_there(name: str, reads: str) -> None:
+    with pytest.raises(ValueError, match="finder"):
+        _ = config(finders={name: {"hours": 1, "reads": [reads], "sql": "SELECT 1"}})
+
+
+def test_a_rehearsal_keeps_its_own_history(s3: S3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reviews(s3)
+    components(s3, tmp_path, router="error")
+    _ = run(s3)
+    monkeypatch.setenv(RUN_TOKEN_ENV, f"{REHEARSAL_PREFIX}try")
+    _ = stuck_work.measure(config(), s3, NOW + timedelta(hours=2), publish=True)
+    sources, stuck = stuck_work.measure(config(), s3, NOW + timedelta(hours=2.5), publish=True)
+    assert (sources.state, stuck.value) == ("ok", 0)
+    assert listed(s3) == []
