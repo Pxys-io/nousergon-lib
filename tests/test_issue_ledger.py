@@ -117,7 +117,7 @@ class World:
             def within(when: str) -> bool:
                 return start <= when <= end
         repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
-        phrases = [phrase.lower() for phrase in re.findall(r'-\"([^\"]*)\" in:title', query)]
+        phrases = [phrase.lower() for phrase in re.findall(r'NOT "([^"]*)"', query)]
         author = re.search(r"\bauthor:(\S+)", query)
         found = []
         for item in self.items.values():
@@ -538,7 +538,7 @@ def test_the_share_of_a_day_counts_what_was_left_out(world: World, ledger: Ledge
     queries = [urllib.parse.unquote(path.partition("?q=")[2].partition("&")[0])
                for path in world.asked if path.startswith("/search/issues?") and path.endswith("&per_page=1")]
     span = "2026-12-01T00:00:00Z..2026-12-01T23:59:59Z"
-    base = f'org:example is:pr merged:{span} -repo:example/old -"skip me" in:title'
+    base = f'org:example is:pr merged:{span} -repo:example/old NOT "skip me" in:title'
     assert base in queries
     assert f"{base} author:app/some-bot" in queries
     rows = world.shares[-1]

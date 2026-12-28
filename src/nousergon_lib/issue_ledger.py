@@ -947,7 +947,9 @@ def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, o
     zone = ZoneInfo(spec.zone)
     today = now.astimezone(zone).date()
     left_out = "".join(f" -repo:{settings.org}/{name}" for name in spec.left_out_repos)
-    left_out += "".join(f' -"{phrase}" in:title' for phrase in spec.left_out_titles)
+    # GitHub reads a minus before a phrase as a word to find, and one ``in:title`` counts for the whole query.
+    left_out += "".join(f' NOT "{phrase}"' for phrase in spec.left_out_titles)
+    left_out += " in:title" if spec.left_out_titles else ""
     rows: list[dict[str, object]] = []
     for back in range(14):
         day = today - timedelta(days=back)
