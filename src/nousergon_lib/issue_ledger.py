@@ -279,14 +279,11 @@ class Settings(BaseModel):
     #: The author whose share of each day's merged pull requests is written, and what is left out of it.
     share: Share | None = None
     #: The label that asks for a review; without it and ``reviewer``, no review is read.
-    review_label: str | None = Field(default=None, validation_alias=AliasChoices(
-        "review_label", "asked_by", "review_asked_by", "review_request_label"))
+    review_label: str | None = None
     #: The login whose vote is the review; without it and ``review_label``, no review is read.
-    reviewer: str | None = Field(default=None, validation_alias=AliasChoices(
-        "reviewer", "review_login", "reviewer_login"))
+    reviewer: str | None = None
     #: Hours after which an open review is a finding; None: no review is ever late.
-    review_hours: int | None = Field(default=None, ge=0, validation_alias=AliasChoices(
-        "review_hours", "hours", "review_after_hours", "review_max_hours", "review_limit_hours"))
+    review_hours: int | None = Field(default=None, ge=0)
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -826,7 +823,7 @@ def read_lists(github: GitHub, repos: Sequence[str], since: datetime | None, set
     return reading
 
 
-def _review_requested(github: GitHub, repo: str, pull: Json, asked_by: str) -> datetime:
+def _review_requested(github: GitHub, repo: str, pull: Json, label: str) -> datetime:
     """When GitHub was asked for the review on the pull request's newest commit."""
     number, branch = cast("int", pull["number"]), _json(pull["head"])
     head = cast("str", branch["sha"])
@@ -838,7 +835,7 @@ def _review_requested(github: GitHub, repo: str, pull: Json, asked_by: str) -> d
     asked = [cast("str", event["created_at"]) for event in github.pages(
         f"/repos/{repo}/issues/{number}/events?per_page=100")
         if event.get("event") == "ready_for_review"
-        or (event.get("event") == "labeled" and _json(event.get("label")).get("name") == asked_by)]
+        or (event.get("event") == "labeled" and _json(event.get("label")).get("name") == label)]
     return max(map(datetime.fromisoformat, [cast("str", pull["created_at"]), pushed[0], *asked]))
 
 
@@ -885,13 +882,16 @@ def read_reviews(github: GitHub, repos: Sequence[str], settings: Settings,
             return None
         number = cast("int", pull["number"])
         state, last = _review_state(reviews_of(github.get, repo, number), sha, reviewer)
-        requested = _review_requested(github, repo, pull, label)
         if state == REVIEW_OPEN:
-            at = requested
+            requested = at = _review_requested(github, repo, pull, label)
         else:
             submitted = getattr(last, "submitted_at", None) if last is not None else None
             at = (_time(submitted) or _time(pull.get("updated_at")) or _time(pull.get("created_at"))
                   or datetime.now(timezone.utc))
+            try:
+                requested = _review_requested(github, repo, pull, label)
+            except LookupError:
+                requested = at
         return Key(repo.lower(), number), ReviewStand(state, at, sha, cast("str", pull.get("html_url") or ""), author,
                                                       requested)
 
