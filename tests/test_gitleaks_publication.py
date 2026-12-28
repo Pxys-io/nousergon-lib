@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 CONFIG = tomllib.loads(
-    (Path(__file__).resolve().parents[1] / ".github/actions/gitleaks/publication.toml").read_text(encoding="utf-8")
+    (Path(__file__).resolve().parents[1] / "src/nousergon_lib/publication.toml").read_text(encoding="utf-8")
 )
 ACCOUNT = "71234567" + "8901"
 
@@ -58,13 +58,14 @@ def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) ->
     "line",
     ["nousergon-lib#12", "nousergon/krepis#12", "mnemon-I12", "example-repo#12", "issue #12", "queue#12",
      "some-org/their-repo#12", "https://github.com/some-org/their-repo/pull/12", "arn:aws:iam::123456789012:role/x",
+     "210987654321", "987654321098", "111122223333", "444455556666", "777788889999",
      "202612250844", "volume: 134047000000", "00000000-0000-4000-8000-000000000001",
      "0.712345678901", "/runs/1/job/712345678901", "i-0123456789abcdef0",
      # Invented accounts, and long numbers that are something else
      "U1234567", "account: 12345678", "ACCOUNT=000000000", "memory: 104857600", "CIK 1067983", "accounts for 2027",
      # Invented and small amounts, a company's size, and a variable
      "$5,000", "$100.00 a month", "1,000 USD", "$19 a month", "a market value of $250B", "echo $HOME",
-     "width: 640"],
+     "width: 640", "SPY closed on 2026-12-24"],
 )
 def test_a_public_reference_and_a_sample_id_are_not(line: str) -> None:
     assert _found(line) == set()

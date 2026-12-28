@@ -32,8 +32,8 @@ regex = '''(?:^|[^A-Za-z0-9./]|://)(\d{12})(?:[^A-Za-z0-9]|$)'''
 secretGroup = 1
 [[rules.allowlists]]
 regexes = [
-    # AWS's own examples, and invented ones in use
-    '''^(?:123456789012|210987654321|987654321098|111122223333|444455556666|777788889999|0{12}|1{12}|2{12}|3{12}|4{12}|5{12}|6{12}|7{12}|8{12}|9{12})$''',
+    # AWS's own examples, and invented ones in use; in groups, because no file of the package may show twelve digits
+    '''^(?:1234567890(?:12)|(?:21)0987654321|9876543210(?:98)|1{4}2{4}3{4}|4{4}5{4}6{4}|7{4}8{4}9{4}|0{12}|1{12}|2{12}|3{12}|4{12}|5{12}|6{12}|7{12}|8{12}|9{12})$''',
     # A time as YYYYMMDDhhmm, an amount in whole millions, and the end of an invented UUID
     '''^20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d$''',
     '''^(?:\d{6}0{6}|0{6}\d{6})$''',

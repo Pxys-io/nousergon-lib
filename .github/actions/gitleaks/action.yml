@@ -51,7 +51,7 @@ description: Scan the caller's Git history for secrets and publish redacted SARI
 # Every other event, a schedule above all, still reads every branch.
 #
 # `publication`, for a public repository: the lines that a pull request adds must also hold nothing private
-# (publication.toml). Lines that are already there don't count, so a repository switches it on without a clean-up.
+# (src/nousergon_lib/publication.toml, in the package too, so a program can run the same rules before it pushes). Lines that are already there don't count, so a repository switches it on without a clean-up.
 #
 # Call this step after checkout with fetch-depth: 0. Public repos and
 # private repos opting into Code Scanning need security-events: write.
@@ -184,7 +184,7 @@ runs:
           --report-format sarif --report-path gitleaks-results.sarif \
           --redact
         if [[ "$PUBLICATION" == true && "$GITHUB_EVENT_NAME" =~ ^pull_request(_target)?$ ]]; then
-          gitleaks detect --source . --config "$GITHUB_ACTION_PATH/publication.toml" "${SCOPE[@]}" --redact --verbose ||
+          gitleaks detect --source . --config "$GITHUB_ACTION_PATH/../../../src/nousergon_lib/publication.toml" "${SCOPE[@]}" --redact --verbose ||
             { echo "::error::This change adds something that a public repository may not hold; the lines are named above"; exit 1; }
         fi
 
