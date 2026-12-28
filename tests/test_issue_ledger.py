@@ -834,3 +834,109 @@ def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
     assert second["books"].state == "attention"
     assert ledger.items() == {"a#1": ("in progress", None, None)}
     assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+
+
+def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned_stays_expected_and_one_under_a_sub_goal_counts_for_its_track() -> None:
+    week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\r\nstarts: 2026-12-01T13:00:00Z\r\n"}
+    # A start without its zone is not a time to compare with: the plan starts when it was made.
+    old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)),
+           "description": "starts: 2026-12-21T09:00:00+01:99\nstarts:\n2026-12-01T00:00:00Z"}
+    other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
+
+    def issue(repo: str, number: int, milestone: dict[str, Any], *, state: str = "open", reason: str | None = None,
+              parent: str | None = "plans/issues/9") -> dict[str, Any]:
+        return {"node_id": f"I_{repo}{number}", "number": number, "title": f"{repo} {number}", "milestone": milestone,
+                "state": state, "state_reason": reason, "repository_url": f"https://api.github.com/repos/example/{repo}",
+                "body": "", "user": {"login": "ann"}, "author_association": "MEMBER",
+                "html_url": f"https://github.com/example/{repo}/issues/{number}", "labels": [], "created_at": iso(T0),
+                "updated_at": iso(T0), "closed_at": iso(T0) if state == "closed" else None, "closed_by": None,
+                "assignees": [], "sub_issues_summary": {"total": 0, "completed": 0},
+                "parent_issue_url": f"https://api.github.com/repos/example/{parent}" if parent else None}
+
+    put = lambda title, hours: {"event": "milestoned", "created_at": iso(T0 + timedelta(hours=hours)), "milestone": {"title": title}}  # noqa: E731
+    members = {
+        "Week 2026-12-28": [issue("a", 1, week, state="closed", reason="completed"),
+                            issue("b", 2, week, state="closed", reason="not_planned"),
+                            issue("a", 3, week, parent="a/issues/7"),
+                            issue("a", 4, {"title": "Week 2026-12-28x"}),
+                            issue("a", 6, week, parent="plans/issues/8"),
+                            issue("a", 7, week, state="closed", parent="a/issues/70"),
+                            # The search gives a#1 again on a later page: still one row.
+                            issue("a", 1, week, state="closed", reason="completed")],
+        "Week 2026-12-21": [issue("a", 5, old)]}
+    timelines = {"a#1": [put("Week 2026-12-28", 0)], "b#2": [put("Week 2026-12-28", 0)],
+                 # Put on before the start, taken off and put on again after it: added.
+                 "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": [],
+                 "a#6": [put("Week 2026-12-28", 0)], "a#7": [put("Week 2026-12-28", 0)]}
+    # plans#8 is a sub-goal under the track plans#9.
+    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}]},
+                 8: issue("plans", 8, {}, parent="plans/issues/9"),
+                 # A sub-goal in another repository, under the track.
+                 70: issue("a", 70, {}, parent="plans/issues/9")}
+
+    class Stub:
+        def pages(self, path: str) -> Iterator[dict[str, Any]]:
+            if path.startswith("/repos/example/plans/milestones"):
+                yield from (week, old, other)
+            elif found := re.search(r"milestone%3A%22([^%]+(?:%20[^%]+)*)%22", path):
+                yield from members[urllib.parse.unquote(found[1])]
+            elif found := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
+                yield from timelines[f"{found[1]}#{found[2]}"]
+
+        def one(self, key: issue_ledger.Key) -> issue_ledger.Thing | None:
+            found = ancestors.get(key.number)  # a#7 is not shown: the walk ends there
+            return issue_ledger.thing(found) if found else None
+
+    settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        rows = issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+    seen = {row["item"]: (row["milestone"], row["track"], row["state"], row["added"]) for row in rows}
+    assert len(rows) == len(seen)
+    assert seen == {"a#1": ("Week 2026-12-28", "plans#9", "finished", False),
+                    "b#2": ("Week 2026-12-28", "plans#9", "not planned", False),
+                    "a#3": ("Week 2026-12-28", None, "open", True),
+                    "a#6": ("Week 2026-12-28", "plans#9", "open", False),
+                    # Closed with no reason given: not completed, so it stays expected and unfinished.
+                    "a#7": ("Week 2026-12-28", "plans#9", "not planned", False),
+                    "a#5": ("Week 2026-12-21", "plans#9", "open", False)}
+    assert rows[0]["starts"] == "2026-12-01T13:00:00+00:00"
+    assert rows[-1]["starts"] == old["created_at"].replace("Z", "+00:00")
+
+
+def test_a_plan_whose_title_github_search_cannot_quote_fails_the_run_rather_than_showing_it_empty() -> None:
+    class Stub:
+        def pages(self, path: str) -> Iterator[dict[str, Any]]:
+            yield {"title": 'Week "Launch"', "created_at": iso(T0), "description": ""}
+
+    settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
+    with issue_ledger.ThreadPoolExecutor(1) as pool, pytest.raises(ValueError, match="double quote"):
+        issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+
+
+def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:
+    # The first page counts 1,001; a match vanishes before the last page, which counts 1,000.
+    first = {"total_count": 1001, "incomplete_results": False, "items": [{"number": 1}] * 100}
+    rest = {"total_count": 1000, "incomplete_results": False, "items": [{"number": 1}] * 100}
+    pages = iter([(first, '<https://x/2>; rel="next"')] + [(rest, f'<https://x/{n}>; rel="next"') for n in range(3, 11)]
+                 + [(rest, "")])
+    github = issue_ledger.GitHub("t", read=lambda path: next(pages))
+    with pytest.raises(ValueError, match="1000 of its 1001"):
+        list(github.pages("/search/issues?q=x"))
+
+
+@pytest.mark.parametrize("description", [
+    "starts: 2026-12-21T09:00:00", "starts: 2026-12-21T09:00:00+01:99", "starts:\n2026-12-01T00:00:00Z",
+    "starts: 2026-02-30T09:00:00Z", "starts: soon",
+    # A digit that is not ASCII, past the six fraction digits fromisoformat reads.
+    "starts: 2026-12-28T17:00:00.123456\uff17Z"])
+def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
+    assert issue_ledger._starts(description) is None  # noqa: SLF001
+
+
+def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
+    assert issue_ledger._starts("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)  # noqa: SLF001
+
+
+def test_a_plan_start_is_read_in_any_line_ending() -> None:
+    assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
+        2026, 12, 28, 17, tzinfo=timezone.utc)
