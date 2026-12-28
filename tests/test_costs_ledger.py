@@ -2183,3 +2183,15 @@ def test_a_budget_page_that_reached_no_channel_is_sent_again_next_run(world: tup
     alerts = FakeAlerts()
     assert run(live(tmp, s3, db, OUT_OF_WINDOW, alerts))["budget_alerts"] == ["vendor_a"]
     assert len(alerts.budget_pages()) == 1
+
+
+def test_a_fallen_line_carries_its_last_good_forecast_so_the_total_has_one() -> None:
+    """The incident: one provider's bad read made the whole month's forecast unknown on the cost page."""
+    stored = provider_days("vendor_a", {8: 8.0, 9: 9.0, 10: 0.0})
+    fallen = list(stored[-1])
+    fallen[6] = fallen[12] = None  # the bad read gave no forecast either
+    stored[-1] = tuple(fallen)
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    assert rows["vendor_a"]["status"] == "stale" and rows["vendor_a"]["forecast_usd"] == 30.0
+    assert rows[TOTAL_ID]["forecast_usd"] == 30.0
+    assert "short of today" in str(rows[TOTAL_ID]["note"])
