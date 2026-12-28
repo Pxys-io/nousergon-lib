@@ -2138,6 +2138,7 @@ def test_a_replacement_export_that_moves_the_cutoff_back_leaves_older_lines_stal
     stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
     later = list(stored[-1])
     later[3], later[10] = date(2026, 3, 11), date(2026, 3, 4)  # read on the 11th, through the 4th
+    later[9] = datetime(2026, 3, 11, 23, tzinfo=UTC)
     stored.append(tuple(later))
     rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 11))}
     assert rows["aws:Example Stream"]["status"] == "stale"
@@ -2149,6 +2150,19 @@ def test_an_aws_reading_without_a_cutoff_extends_no_line() -> None:
     stored = _aws_days("aws:Example Stream", 3, 0.0) + _aws_days("aws:Example Compute", 4, 12.0)
     newest = list(stored[-1])
     newest[3], newest[10] = date(2026, 3, 10), None  # the export had no complete day
+    newest[9] = datetime(2026, 3, 10, 23, tzinfo=UTC)
     stored.append(tuple(newest))
     rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
     assert rows["aws:Example Stream"]["status"] == "stale"
+
+
+def test_a_replacement_export_read_the_same_day_moves_the_cutoff_back_too() -> None:
+    """A second read on the 10th replaces an export through day 9 with one through day 4."""
+    stored = _aws_days("aws:Example Stream", 9, 0.0) + _aws_days("aws:Example Compute", 9, 12.0)
+    replaced = list(stored[-1])  # Compute's row of the 10th, read again later that day
+    replaced[9] = datetime(2026, 3, 10, 23, 30, tzinfo=UTC)
+    replaced[10] = date(2026, 3, 4)
+    stored[-1] = tuple(replaced)
+    rows = {r["line_id"]: r for r in page_rows(stored, "2026-03", today=date(2026, 3, 10))}
+    assert rows["aws:Example Compute"]["status"] == "stale"
+    assert rows["aws:Example Compute"]["data_through"] == "2026-03-04"
