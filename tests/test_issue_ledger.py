@@ -833,7 +833,9 @@ def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_coun
 
 @pytest.mark.parametrize("description", [
     "starts: 2026-12-21T09:00:00", "starts: 2026-12-21T09:00:00+01:99", "starts:\n2026-12-01T00:00:00Z",
-    "starts: 2026-02-30T09:00:00Z", "starts: soon"])
+    "starts: 2026-02-30T09:00:00Z", "starts: soon",
+    # A digit that is not ASCII, past the six fraction digits fromisoformat reads.
+    "starts: 2026-12-28T17:00:00.123456\uff17Z"])
 def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
     assert issue_ledger._starts(description) is None  # noqa: SLF001
 
