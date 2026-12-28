@@ -462,3 +462,31 @@ def test_router_rows_of_an_unknown_caller_or_an_unlisted_date_stay(db: Connectio
     assert sorted((s, d) for s, d, *_ in table(db)) == [
         ("router", date(2026, 12, 23)), ("router", date(2026, 12, 24)), ("shipru", date(2026, 12, 23)),
         ("shipru", date(2026, 12, 24))]
+
+
+def test_calls_with_tokens_are_priced_when_one_call_lacks_them(db: Connection) -> None:
+    calls = [_call(), _call(), _call(tokens_prompt=None)]
+    [found] = work_days.priced(settings(ROUTER), ROUTER,
+                               work_days.router_rows({"spend_records": calls}, ZONE, frozenset()), TODAY)
+    assert (found.counts["tokens_in"], found.api_usd, found.api_unpriced_sessions) == (None, Decimal(4), 1)
+    store(db, settings(ROUTER), {"router": [found]})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sessions_without_api_usd FROM console.work_period")
+        assert cursor.fetchone() == (1,)
+
+
+def test_a_second_router_source_does_not_delete_the_first(db: Connection) -> None:
+    other = Source(name="router2", kind="router_export", key="ops/router2/")
+    given = settings(ROUTER, other, own_source_callers=[])
+    day = [DayRow(date=date(2026, 12, 24), caller="neo", model="model-a", sessions=1)]
+    store(db, given, {"router": work_days.priced(given, ROUTER, day, TODAY),
+                      "router2": work_days.priced(given, other, day, TODAY)})
+    assert sorted(s for s, *_ in table(db)) == ["router", "router2"]
+
+
+def test_a_date_once_covered_keeps_the_missing_range_open(db: Connection) -> None:
+    given = settings(ROUTER)
+    store(db, given, {"router": []}, covered={"router": {date(2026, 12, 20)}})
+    stored = store(db, given, {"router": work_days.priced(given, ROUTER, [
+        DayRow(date=date(2026, 12, 27), caller="neo", model="model-a")], TODAY)})
+    assert stored.missing["router"][0] == date(2026, 12, 20)

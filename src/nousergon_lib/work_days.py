@@ -89,6 +89,7 @@ TABLE = """CREATE TABLE IF NOT EXISTS {schema}.work_day (
     complexity text NOT NULL, kind text NOT NULL, repository text NOT NULL,
     {counts},
     payment text NOT NULL, plan text NOT NULL, plan_day_usd numeric, paid_usd numeric, api_usd numeric,
+    api_unpriced_sessions bigint,
     loaded_at timestamptz NOT NULL,
     PRIMARY KEY (source, date, caller, model, role, complexity, kind, repository)
 );
@@ -104,7 +105,8 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
     {counts}, paid_usd, api_usd,
     CASE WHEN paid_usd IS NULL THEN coalesce(sessions, 0) WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0)
          ELSE 0 END AS sessions_without_paid_usd,
-    CASE WHEN api_usd IS NULL THEN coalesce(sessions, 0) ELSE 0 END AS sessions_without_api_usd
+    CASE WHEN api_usd IS NULL THEN coalesce(sessions, 0) ELSE coalesce(api_unpriced_sessions, 0) END
+        AS sessions_without_api_usd
 FROM {schema}.work_day"""
 
 #: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
@@ -126,7 +128,8 @@ FROM t WHERE (w.source, w.date, w.caller, w.model, w.role, w.complexity, w.kind,
            = (t.source, t.date, t.caller, t.model, t.role, t.complexity, t.kind, t.repository)"""
 
 
-COLUMNS = (*KEY, *COUNTS, "payment", "plan", "plan_day_usd", "paid_usd", "api_usd", "loaded_at")
+COLUMNS = (*KEY, *COUNTS, "payment", "plan", "plan_day_usd", "paid_usd", "api_usd", "api_unpriced_sessions",
+           "loaded_at")
 _PLACES = ", ".join(["%s"] * len(COLUMNS))
 INSERT = f"INSERT INTO {{schema}}.work_day ({', '.join(COLUMNS)}) VALUES ({_PLACES})"  # noqa: S608 - the module's own names
 DELETE = "DELETE FROM {schema}.work_day WHERE source = %s AND date = ANY(%s)"
@@ -134,13 +137,18 @@ KEPT = "SELECT DISTINCT date FROM {schema}.work_day WHERE source = %s AND NOT da
 #: Each date from the source's first stored date to yesterday that the source does not list now. A date kept from an
 #: earlier run is still missing from the source.
 MISSING = """SELECT d::date FROM generate_series(
-    least((SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date), %s::date, interval '1 day') d
+    (SELECT min(date) FROM {schema}.work_source_date WHERE source = %s), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
 MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
 #: The router's rows, on the dates it lists now, of a named caller that another source has a row for on that date,
 #: kept rows included: those calls are counted there. A date the router no longer lists keeps its rows.
 COUNTED_ELSEWHERE = """DELETE FROM {schema}.work_day r WHERE r.source = %s AND r.date = ANY(%s) AND r.caller <> '(none)'
-    AND EXISTS (SELECT 1 FROM {schema}.work_day o WHERE o.source <> %s AND o.date = r.date AND o.caller = r.caller)"""
+    AND EXISTS (SELECT 1 FROM {schema}.work_day o WHERE NOT o.source = ANY(%s) AND o.date = r.date
+                AND o.caller = r.caller)"""
+#: Every date a source has covered, rows or not, so the missing range keeps its start when a source drops a date.
+COVERED = """CREATE TABLE IF NOT EXISTS {schema}.work_source_date (
+    source text NOT NULL, date date NOT NULL, PRIMARY KEY (source, date))"""
+COVER = "INSERT INTO {schema}.work_source_date (source, date) SELECT %s, unnest(%s::date[]) ON CONFLICT DO NOTHING"
 #: A row's payment as the settings now give it. One that is paid by API is paid its own cost.
 PAYMENT = """UPDATE {schema}.work_day SET payment = %(payment)s, plan = %(plan)s,
     plan_day_usd = CASE WHEN %(payment)s = 'api' THEN NULL ELSE plan_day_usd END,
@@ -240,8 +248,12 @@ class DayRow(BaseModel):
     unknown_cost_sessions: NonNegativeInt | None = None
     tokens_in: NonNegativeInt | None = None
     tokens_cached: NonNegativeInt | None = None
-    #: Not stored: the cached tokens of the calls that report them, when some do not. It prices those as cached.
-    tokens_cached_at_least: NonNegativeInt | None = None
+    #: Not stored. For the router: the calls that report their input and output tokens, and those tokens. They are
+    #: priced by API when the row's own token sums are unknown, and the other calls are counted as unpriced.
+    priced_sessions: NonNegativeInt | None = None
+    priced_tokens_in: NonNegativeInt | None = None
+    priced_tokens_cached: NonNegativeInt | None = None
+    priced_tokens_out: NonNegativeInt | None = None
     tokens_out: NonNegativeInt | None = None
     cost_microusd: NonNegativeInt | None = None
     seconds: NonNegativeInt | None = None
@@ -271,10 +283,13 @@ class Row:
     plan_day_usd: Decimal | None
     paid_usd: Decimal | None
     api_usd: Decimal | None
+    #: Sessions that ``api_usd`` leaves out because their tokens are unknown.
+    api_unpriced_sessions: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {**dict(zip(KEY, self.key, strict=True)), **self.counts, "payment": self.payment, "plan": self.plan,
-                "plan_day_usd": self.plan_day_usd, "paid_usd": self.paid_usd, "api_usd": self.api_usd}
+                "plan_day_usd": self.plan_day_usd, "paid_usd": self.paid_usd, "api_usd": self.api_usd,
+                "api_unpriced_sessions": self.api_unpriced_sessions}
 
 
 class RefusedError(ValueError):
@@ -295,8 +310,7 @@ def _in_force(prices: Iterable[_P], day: date) -> _P | None:
     return max(started, key=lambda price: price.starts) if started else None
 
 
-def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int | None],
-            cached_at_least: int | None = None) -> Decimal | None:
+def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int | None]) -> Decimal | None:
     """The tokens at the list price in force on ``day``; None when there is no price or the tokens are unknown."""
     # The longest prefix that has a price on that day, so a price added later for a narrower prefix leaves past days.
     in_force = {prefix: price for prefix, prices in settings.api_prices.items()
@@ -305,9 +319,8 @@ def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int 
     tokens_in, tokens_out = counts.get("tokens_in"), counts.get("tokens_out")
     if price is None or tokens_in is None or tokens_out is None:
         return None
-    known = counts.get("tokens_cached")
     # Unknown cached tokens are priced as uncached, so the figure is the most it could be.
-    cached = min(known if known is not None else cached_at_least or 0, tokens_in)
+    cached = min(counts.get("tokens_cached") or 0, tokens_in)
     return ((tokens_in - cached) * price.input + cached * price.cached + tokens_out * price.output) / MILLION
 
 
@@ -338,13 +351,33 @@ def priced(settings: Settings, source: Source, rows: Iterable[DayRow], today: da
         counts = {name: cast("int | None", getattr(given, name)) for name in COUNTS}
         plan = plan_for(settings, model, given.date)
         cost = counts["cost_microusd"]
+        priced_api, unpriced = _api(settings, model, given, counts)
         out[key] = Row(
             key=key, counts=counts, payment="plan" if plan else "api", plan=plan.name if plan else NONE,
             plan_day_usd=plan_day_usd(plan, given.date) if plan else None,
             # A plan's share is worked out in the database, across all sources of the date.
             paid_usd=None if plan or cost is None else Decimal(cost) / MILLION,
-            api_usd=api_usd(settings, model, given.date, counts, given.tokens_cached_at_least) if given.model else None)
+            api_usd=priced_api, api_unpriced_sessions=unpriced)
     return list(out.values())
+
+
+def _api(settings: Settings, model: str, given: DayRow, counts: Mapping[str, int | None]) -> tuple[Decimal | None, int | None]:
+    """``api_usd`` and the sessions it leaves out.
+
+    A router row prices the calls that report their input and output tokens, with the cached tokens they report, and
+    counts the other calls as left out. Any other row is priced from its own sums, or not at all.
+    """
+    if not given.model:
+        return None, given.sessions
+    if given.priced_sessions is None:
+        priced = api_usd(settings, model, given.date, counts)
+        return priced, 0 if priced is not None else given.sessions
+    some = api_usd(settings, model, given.date, {"tokens_in": given.priced_tokens_in,
+                                                 "tokens_cached": given.priced_tokens_cached,
+                                                 "tokens_out": given.priced_tokens_out}) if given.priced_sessions else None
+    if some is None:
+        return None, given.sessions
+    return some, (given.sessions or 0) - given.priced_sessions
 
 
 def _day(at: object, zone: ZoneInfo) -> date:
@@ -388,14 +421,18 @@ def router_rows(document: object, zone: ZoneInfo, left_out: frozenset[str]) -> l
         model = record.get("model_served")
         key = (_day(record.get("started_at"), zone), caller, model if isinstance(model, str) and model else NONE)
         row = sums.setdefault(key, {"sessions": 0, "unknown_cost_sessions": 0, "tokens_in": 0, "tokens_cached": 0,
-                                    "tokens_out": 0, "cost_microusd": None, "tokens_cached_at_least": 0})
+                                    "tokens_out": 0, "cost_microusd": None, "priced_sessions": 0,
+                                    "priced_tokens_in": 0, "priced_tokens_cached": 0, "priced_tokens_out": 0})
         row["sessions"] = cast("int", row["sessions"]) + 1
-        for name, given in (("tokens_in", "tokens_prompt"), ("tokens_cached", "tokens_cached"),
-                            ("tokens_out", "tokens_completion")):
-            value, total = _count(record.get(given), given), row[name]
+        tokens = {name: _count(record.get(given), given) for name, given in (
+            ("tokens_in", "tokens_prompt"), ("tokens_cached", "tokens_cached"), ("tokens_out", "tokens_completion"))}
+        for name, value in tokens.items():
+            total = row[name]
             row[name] = None if value is None or total is None else total + value
-            if name == "tokens_cached" and value is not None:
-                row["tokens_cached_at_least"] = cast("int", row["tokens_cached_at_least"]) + value
+        if tokens["tokens_in"] is not None and tokens["tokens_out"] is not None:
+            row["priced_sessions"] = cast("int", row["priced_sessions"]) + 1
+            for name, value in tokens.items():
+                row[f"priced_{name}"] = cast("int", row[f"priced_{name}"]) + (value or 0)
         spend = record.get("spend_usd")
         if spend is None:
             row["unknown_cost_sessions"] = cast("int", row["unknown_cost_sessions"]) + 1
@@ -516,6 +553,7 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     cursor.execute(create_schema(schema))
     cursor.execute(TABLE.format(schema=schema, counts=counts_ddl))
     cursor.execute(VIEW.format(schema=schema, counts=", ".join(COUNTS)))
+    cursor.execute(COVERED.format(schema=schema))
     insert = INSERT.format(schema=schema)
     touched: set[date] = set()
     listed: dict[str, list[date]] = {}
@@ -523,15 +561,17 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     for name, rows in loaded.items():
         dates = listed[name] = sorted({row.key[1] for row in rows} | set((covered or {}).get(name, ())))
         touched.update(dates)
+        cursor.execute(COVER.format(schema=schema), (name, dates))
         cursor.execute(DELETE.format(schema=schema), (name, dates))
         for row in rows:
             cursor.execute(insert, (*row.key, *(row.counts[c] for c in COUNTS), row.payment, row.plan,
-                                    row.plan_day_usd, row.paid_usd, row.api_usd, now))
+                                    row.plan_day_usd, row.paid_usd, row.api_usd, row.api_unpriced_sessions, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
+    routers = [source.name for source in settings.sources if source.kind == "router_export"]
     for source in settings.sources:
         if source.kind == "router_export" and source.name in listed:
-            cursor.execute(COUNTED_ELSEWHERE.format(schema=schema), (source.name, listed[source.name], source.name))
+            cursor.execute(COUNTED_ELSEWHERE.format(schema=schema), (source.name, listed[source.name], routers))
     # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
     cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
     for model, day in cursor.fetchall():
@@ -548,7 +588,7 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
         if not source.daily:
             continue
         dates = listed.get(source.name, [])
-        cursor.execute(MISSING.format(schema=schema), (source.name, min(dates, default=None), yesterday, dates))
+        cursor.execute(MISSING.format(schema=schema), (source.name, yesterday, dates))
         result.missing[source.name] = [cast("date", found) for (found,) in cursor.fetchall()]
     return result
 
