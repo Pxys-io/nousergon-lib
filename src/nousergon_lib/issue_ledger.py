@@ -873,16 +873,20 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
-def _moment(text: str) -> datetime | None:
-    """A time a person wrote, or ``None`` when it is not a full ISO time with its zone."""
-    try:
-        at = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return at if at.tzinfo is not None else None
+def _starts(description: str) -> datetime | None:
+    """The start that a plan's description gives on its own ``starts: <ISO time with zone>`` line, or ``None``.
 
-
-_STARTS = re.compile(r"^starts:[ \t]*(\S+)[ \t]*$", re.MULTILINE | re.IGNORECASE)
+    Read line by line, as people write it in any line ending; a line that is not a full time with its zone gives none.
+    """
+    for line in description.splitlines():
+        name, colon, value = line.partition(":")
+        if colon and name.strip().lower() == "starts":
+            try:
+                at = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return at if at.tzinfo is not None else None
+    return None
 
 
 #: How many plans are kept: this week's and the one before, so a finished week's score stays to be read.
@@ -897,8 +901,8 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     A plan is a milestone of the track repository whose title starts with ``cycle_prefix``; the same title in another
     repository holds that repository's issues of the plan. An issue is added when the newest time it was put on the
     milestone (its timeline's ``milestoned`` event) is after the plan starts. Finished means closed as completed; one
-    closed any other way stays expected and unfinished as not planned. The track is the issue's nearest ancestor that is a track, so
-    work grouped under a sub-goal still counts toward the track above it.
+    closed any other way stays expected and unfinished as not planned. The track is the issue's nearest ancestor that is
+    a track, so work grouped under a sub-goal still counts toward the track above it.
     """
     if not settings.cycle_prefix:
         return []
@@ -908,8 +912,8 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
         key=lambda one: cast("str", one.get("created_at") or ""), reverse=True)[:CYCLES_KEPT]
     starts: dict[str, datetime | None] = {}
     for one in plans:
-        given = _STARTS.search(cast("str | None", one.get("description")) or "")
-        starts[cast("str", one["title"])] = (_moment(given[1]) if given else None) or _time(one.get("created_at"))
+        starts[cast("str", one["title"])] = (_starts(cast("str | None", one.get("description")) or "")
+                                             or _time(one.get("created_at")))
 
     def members(title: str) -> list[Json]:
         if '"' in title:  # GitHub's search can't quote it, so its issues can't be found: fail rather than miss them

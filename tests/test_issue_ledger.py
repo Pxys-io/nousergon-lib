@@ -744,7 +744,7 @@ def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
 
 
 def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned_stays_expected_and_one_under_a_sub_goal_counts_for_its_track() -> None:
-    week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\nstarts: 2026-12-01T13:00:00Z\n"}
+    week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\r\nstarts: 2026-12-01T13:00:00Z\r\n"}
     # A start without its zone is not a time to compare with: the plan starts when it was made.
     old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)),
            "description": "starts: 2026-12-21T09:00:00\nstarts:\n2026-12-01T00:00:00Z"}
