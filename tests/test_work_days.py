@@ -320,3 +320,61 @@ def test_a_settings_file_that_cannot_be_read_says_so(tmp_path: Path, capsys: pyt
     with pytest.raises(SystemExit):
         work_days.main(["--bucket", BUCKET, "--cadence-minutes", "1440", "--grace-minutes", "60", "--config", str(config)])
     assert "cannot be read" in capsys.readouterr().err
+
+
+def _call(**fields: object) -> dict[str, object]:
+    return {"consumer": "gen", "model_served": "model-a", "started_at": "2026-12-25T18:00:00Z", "status": "success",
+            "tokens_prompt": 1_000_000, "tokens_cached": 0, "tokens_completion": 0, "spend_usd": 0.1, **fields}
+
+
+def test_a_router_row_without_any_known_cost_is_unknown_not_free() -> None:
+    [found] = work_days.router_rows({"spend_records": [_call(spend_usd=None)]}, ZONE, frozenset())
+    assert (found.cost_microusd, found.unknown_cost_sessions) == (None, 1)
+
+
+def test_known_cached_tokens_are_priced_as_cached_when_another_call_lacks_them() -> None:
+    calls = [_call(tokens_cached=1_000_000), _call(tokens_cached=None)]
+    [found] = work_days.priced(settings(ROUTER), ROUTER,
+                               work_days.router_rows({"spend_records": calls}, ZONE, frozenset()), TODAY)
+    assert found.counts["tokens_cached"] is None
+    assert found.api_usd == Decimal("2.1")  # 1M cached at 0.10 and 1M uncached at 2
+
+
+def test_a_plan_row_with_no_sessions_and_no_tokens_leaves_the_others_their_share(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", sessions=1, tokens_in=300, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", sessions=0)]})
+    store(db, settings(), {"shipru": loaded})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT role, paid_usd FROM console.work_day ORDER BY role")
+        assert cursor.fetchall() == [("reviewer", None), ("writer", pytest.approx(Decimal(100) / 31))]
+
+
+def test_a_plan_row_with_one_token_count_unknown_makes_the_day_unknown(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", sessions=1, tokens_in=300, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", tokens_in=300)]})
+    store(db, settings(), {"shipru": loaded})
+    assert [paid for *_, paid, _ in table(db)] == [None, None]
+
+
+def test_a_kept_row_follows_a_model_moved_onto_a_plan(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", model="model-b", sessions=1, tokens_in=600,
+                                                        tokens_out=0, cost_microusd=5)]})})
+    moved = settings(SHIPRU, ROUTER, plans={"plan-model": {"name": "the-plan", "prices": [
+        {"from": "2026-01-01", "usd_per_month": "62"}]}, "model-b": {"name": "the-plan", "prices": [
+        {"from": "2026-01-01", "usd_per_month": "62"}]}})
+    router = work_days.priced(moved, ROUTER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model",
+                                                     sessions=1, tokens_in=400, tokens_out=0)], TODAY)
+    store(db, moved, {"router": router})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT model, payment, paid_usd FROM console.work_day ORDER BY model")
+        assert cursor.fetchall() == [("model-b", "plan", pytest.approx(Decimal("1.2"))),
+                                     ("plan-model", "plan", pytest.approx(Decimal("0.8")))]
+
+
+def test_the_command_needs_only_its_settings_and_bucket(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = tmp_path / "settings.yaml"
+    config.write_text("sources: []\n")
+    with pytest.raises(SystemExit) as stopped:
+        work_days.main(["--bucket", BUCKET, "--config", str(config)])
+    assert stopped.value.code == 2
+    assert "the settings are not valid" in capsys.readouterr().err  # not the command line

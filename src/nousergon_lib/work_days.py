@@ -60,7 +60,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, StringConstra
 
 from nousergon_lib.pg_schema import create_schema, transaction
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, add_arguments, run_check
+from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import UnreadableError, load_private
 
@@ -109,14 +109,15 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
 FROM {schema}.work_day"""
 
 #: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
-#: that counts sessions but whose tokens are unknown makes every share of its plan and date unknown. A row with
-#: neither tokens nor sessions (the old engine's history) takes no share and stays unknown. The day's price is the
+#: with any token count unknown makes every share of its plan and date unknown, unless it shows no use at all: no
+#: tokens and no sessions (the old engine's history). Such a row takes no share and stays unknown. The day's price is the
 #: same for every row of a plan and date: ``store`` sets it from the settings before this runs.
 PLAN_SHARE = """WITH t AS (
     SELECT source, date, caller, model, role, complexity, kind, repository,
            tokens_in + tokens_out AS tokens,
            sum(tokens_in + tokens_out) OVER (PARTITION BY date, plan) AS plan_tokens,
-           bool_or(sessions IS NOT NULL AND (tokens_in IS NULL OR tokens_out IS NULL))
+           bool_or((tokens_in IS NULL OR tokens_out IS NULL)
+                   AND NOT (tokens_in IS NULL AND tokens_out IS NULL AND coalesce(sessions, 0) = 0))
                OVER (PARTITION BY date, plan) AS unknown_tokens
     FROM {schema}.work_day WHERE payment = 'plan' AND date = ANY(%s))
 UPDATE {schema}.work_day w
@@ -136,6 +137,12 @@ KEPT = "SELECT DISTINCT date FROM {schema}.work_day WHERE source = %s AND NOT da
 MISSING = """SELECT d::date FROM generate_series(
     (SELECT min(date) FROM {schema}.work_day WHERE source = %s), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
+MODELS = "SELECT DISTINCT model FROM {schema}.work_day WHERE date = ANY(%s)"
+#: A row's payment as the settings now give it. One that is paid by API is paid its own cost.
+PAYMENT = """UPDATE {schema}.work_day SET payment = %(payment)s, plan = %(plan)s,
+    plan_day_usd = CASE WHEN %(payment)s = 'api' THEN NULL ELSE plan_day_usd END,
+    paid_usd = CASE WHEN %(payment)s = 'api' THEN cost_microusd / 1000000.0 ELSE paid_usd END
+WHERE model = %(model)s AND date = ANY(%(dates)s) AND (payment, plan) IS DISTINCT FROM (%(payment)s, %(plan)s)"""
 #: The day's price of one plan, the same for every row of it on that date.
 PLAN_PRICE = "UPDATE {schema}.work_day SET plan_day_usd = %s WHERE payment = 'plan' AND plan = %s AND date = %s"
 
@@ -230,6 +237,8 @@ class DayRow(BaseModel):
     unknown_cost_sessions: NonNegativeInt | None = None
     tokens_in: NonNegativeInt | None = None
     tokens_cached: NonNegativeInt | None = None
+    #: Not stored: the cached tokens of the calls that report them, when some do not. It prices those as cached.
+    tokens_cached_at_least: NonNegativeInt | None = None
     tokens_out: NonNegativeInt | None = None
     cost_microusd: NonNegativeInt | None = None
     seconds: NonNegativeInt | None = None
@@ -283,13 +292,16 @@ def _in_force(prices: Iterable[_P], day: date) -> _P | None:
     return max(started, key=lambda price: price.starts) if started else None
 
 
-def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int | None]) -> Decimal | None:
+def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int | None],
+            cached_at_least: int | None = None) -> Decimal | None:
     """The tokens at the list price in force on ``day``; None when there is no price or the tokens are unknown."""
     price = _in_force(_longest_prefix(settings.api_prices, model) or (), day)
     tokens_in, tokens_out = counts.get("tokens_in"), counts.get("tokens_out")
     if price is None or tokens_in is None or tokens_out is None:
         return None
-    cached = min(counts.get("tokens_cached") or 0, tokens_in)
+    known = counts.get("tokens_cached")
+    # Unknown cached tokens are priced as uncached, so the figure is the most it could be.
+    cached = min(known if known is not None else cached_at_least or 0, tokens_in)
     return ((tokens_in - cached) * price.input + cached * price.cached + tokens_out * price.output) / MILLION
 
 
@@ -317,7 +329,7 @@ def priced(settings: Settings, source: Source, rows: Iterable[DayRow], today: da
             plan_day_usd=plan_day_usd(plan, given.date) if plan else None,
             # A plan's share is worked out in the database, across all sources of the date.
             paid_usd=None if plan or cost is None else Decimal(cost) / MILLION,
-            api_usd=api_usd(settings, model, given.date, counts) if given.model else None)
+            api_usd=api_usd(settings, model, given.date, counts, given.tokens_cached_at_least) if given.model else None)
     return list(out.values())
 
 
@@ -362,12 +374,14 @@ def router_rows(document: object, zone: ZoneInfo, left_out: frozenset[str]) -> l
         model = record.get("model_served")
         key = (_day(record.get("started_at"), zone), caller, model if isinstance(model, str) and model else NONE)
         row = sums.setdefault(key, {"sessions": 0, "unknown_cost_sessions": 0, "tokens_in": 0, "tokens_cached": 0,
-                                    "tokens_out": 0, "cost_microusd": 0})
+                                    "tokens_out": 0, "cost_microusd": None, "tokens_cached_at_least": 0})
         row["sessions"] = cast("int", row["sessions"]) + 1
         for name, given in (("tokens_in", "tokens_prompt"), ("tokens_cached", "tokens_cached"),
                             ("tokens_out", "tokens_completion")):
             value, total = _count(record.get(given), given), row[name]
             row[name] = None if value is None or total is None else total + value
+            if name == "tokens_cached" and value is not None:
+                row["tokens_cached_at_least"] = cast("int", row["tokens_cached_at_least"]) + value
         spend = record.get("spend_usd")
         if spend is None:
             row["unknown_cost_sessions"] = cast("int", row["unknown_cost_sessions"]) + 1
@@ -375,7 +389,8 @@ def router_rows(document: object, zone: ZoneInfo, left_out: frozenset[str]) -> l
             spent[key] = spent.get(key, Decimal(0)) + Decimal(str(spend))
         else:
             raise RefusedError("a spend record with a spend that is negative or not a number")
-    for key, total in spent.items():  # rounded once per row, so many small calls are not lost
+    # Rounded once per row, so many small calls are not lost. A row none of whose calls has a cost has none: unknown.
+    for key, total in spent.items():
         sums[key]["cost_microusd"] = round(total * MILLION)
     return [DayRow.model_validate({"date": day, "caller": caller, "model": None if model == NONE else model, **counts})
             for (day, caller, model), counts in sorted(sums.items())]
@@ -486,6 +501,13 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
                                     row.plan_day_usd, row.paid_usd, row.api_usd, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
+    # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
+    cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
+    for (model,) in cursor.fetchall():
+        plan = _longest_prefix(settings.plans, cast("str", model)) if model != NONE else None
+        cursor.execute(PAYMENT.format(schema=schema), {"payment": "plan" if plan else "api",
+                                                       "plan": plan.name if plan else NONE, "model": model,
+                                                       "dates": sorted(touched)})
     plans = {plan.name: plan for plan in settings.plans.values()}
     for day in sorted(touched):
         for plan in plans.values():
@@ -562,7 +584,13 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.work_days", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    add_arguments(parser, check_id="work-days")
+    # The scheduled-check arguments, with this job's cadence as their default: it runs once a day.
+    _ = parser.add_argument("--bucket", required=True, help="S3 bucket of the sources and of the check record")
+    _ = parser.add_argument("--check-id", default="work-days", help="fleet check to publish (default %(default)s)")
+    _ = parser.add_argument("--cadence-minutes", type=int, default=1440, help="minutes between runs (default %(default)s)")
+    _ = parser.add_argument("--grace-minutes", type=int, default=120,
+                            help="minutes a run may be late (default %(default)s)")
+    _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
     _ = parser.add_argument("--config", type=Path, required=True, help="the settings: see class Settings")
     args = parser.parse_args(argv)
     check_id, publish, bucket = cast("str", args.check_id), cast("bool", args.publish), cast("str", args.bucket)
