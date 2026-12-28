@@ -302,7 +302,7 @@ def _login(value: object) -> str | None:
 _REFERENCE = (r"(?:https://github\.com/(?P<url>[\w.-]+/[\w.-]+)/(?:issues|pull)/(?P<url_n>\d+)"
               r"|(?P<full>(?:[\w.-]+/)?[\w.-]+)?#(?P<full_n>\d+)|(?P<short>[\w.-]+)-I(?P<short_n>\d+))\b")
 _ANY = re.compile(_REFERENCE)
-_CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+" + _REFERENCE, re.IGNORECASE | re.ASCII)
+_CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+" + _REFERENCE, re.IGNORECASE)
 _TRACKER = re.compile(r"^[^\w\n]*Tracker[^\w\n:]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 _FINISH = re.compile(r"^[^\w\n]*(?:Done when|Finish line|Acceptance)\b", re.IGNORECASE | re.MULTILINE)
 _PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b")
