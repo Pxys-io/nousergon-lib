@@ -143,12 +143,13 @@ def test_praxis_credits_a_merge_to_the_family_that_drafted_last() -> None:
         json.dumps({"repo": "o/r", "issue": 2, "history": []})]
     found = {(r.model, r.date): (r.attempts, r.merged) for r in work_days.praxis_rows(lines, ZONE)}
     assert found == {("deepseek", date(2026, 12, 10)): (1, 0), ("openai", date(2026, 12, 11)): (1, 1)}
+    assert {r.repository for r in work_days.praxis_rows(lines, ZONE)} == {"o/r"}
 
 
 def test_a_plan_is_split_by_token_share_across_sources(db: Connection) -> None:
     given = settings(SHIPRU, ROUTER)
-    shipru = rows({"days": [row("2026-12-24", model="plan-model", tokens_in=500, tokens_out=100)]})
-    router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model",
+    shipru = rows({"days": [row("2026-12-24", model="plan-model", sessions=1, tokens_in=500, tokens_out=100)]})
+    router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model", sessions=1,
                                                      tokens_in=300, tokens_out=100)], TODAY)
     store(db, given, {"shipru": shipru, "router": router})
     paid = {source: value for source, _, _, value, _ in table(db)}
@@ -158,8 +159,8 @@ def test_a_plan_is_split_by_token_share_across_sources(db: Connection) -> None:
 
 
 def test_a_plan_share_of_thirty_percent(db: Connection) -> None:
-    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", tokens_in=300, tokens_out=0),
-                            row("2026-12-24", model="plan-model", role="reviewer", tokens_in=700, tokens_out=0)]})
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", sessions=1, tokens_in=300, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", sessions=1, tokens_in=700, tokens_out=0)]})
     store(db, settings(), {"shipru": loaded})
     with db, db.cursor() as cursor:
         cursor.execute("SELECT paid_usd FROM console.work_day WHERE role = 'writer'")
@@ -208,8 +209,32 @@ def test_repaired_is_null_when_unknown_and_zero_when_zero(db: Connection) -> Non
 def test_the_view_gives_week_and_month(db: Connection) -> None:
     store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", merged=1)]})})
     with db, db.cursor() as cursor:
-        cursor.execute("SELECT week, month FROM console.work_period")
-        assert cursor.fetchone() == (date(2026, 12, 21), date(2026, 12, 1))
+        cursor.execute("SELECT week, month, all_time FROM console.work_period")
+        assert cursor.fetchone() == (date(2026, 12, 21), date(2026, 12, 1), "all")
+
+
+def test_a_plan_share_with_unknown_tokens_is_unknown_not_the_whole_price(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", sessions=1, tokens_in=300, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", sessions=1)]})
+    store(db, settings(), {"shipru": loaded})
+    assert [paid for *_, paid, _ in table(db)] == [None, None]
+
+
+def test_a_row_without_sessions_takes_no_share_of_a_plan(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", sessions=1, tokens_in=300, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", attempts=1)]})
+    store(db, settings(), {"shipru": loaded})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT role, paid_usd FROM console.work_day ORDER BY role")
+        assert cursor.fetchall() == [("reviewer", None), ("writer", pytest.approx(Decimal(100) / 31))]
+
+
+def test_sessions_without_a_cost_are_counted_beside_a_partial_paid_sum(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", sessions=3, unknown_cost_sessions=1,
+                                                        cost_microusd=10)]})})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sessions_without_paid_usd FROM console.work_period")
+        assert cursor.fetchone() == (1,)
 
 
 @mock_aws

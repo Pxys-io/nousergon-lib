@@ -12,6 +12,7 @@ The settings (``--config``, class :class:`Settings`) name the sources, each read
   ``(none)``. Callers that have their own source are left out (``own_source_callers``), so no call is counted twice.
 - ``praxis_history``: the old engine's history, one line per issue. A ``drafted`` event is an attempt of its family
   on its day; a ``landed`` event is a merge on its day, credited to the family of the last ``drafted`` before it.
+  The repository is the line's ``repo``.
 
 What is added to each row, from the settings and never from code:
 
@@ -97,21 +98,27 @@ what was paid (a plan: its day''s price split by token share across all sources)
 price. (none) stands for an unknown key.'"""
 
 VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
-    source, date, date_trunc('week', date)::date AS week, date_trunc('month', date)::date AS month,
+    source, date, date_trunc('week', date)::date AS week, date_trunc('month', date)::date AS month, 'all'::text AS all_time,
     caller, model, role, complexity, kind, repository, payment, plan,
     {counts}, paid_usd, api_usd,
-    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, 1) ELSE 0 END AS sessions_without_paid_usd,
+    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, 1) WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0)
+         ELSE 0 END AS sessions_without_paid_usd,
     CASE WHEN api_usd IS NULL THEN coalesce(sessions, 1) ELSE 0 END AS sessions_without_api_usd
 FROM {schema}.work_day"""
 
-#: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources.
+#: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
+#: with sessions whose tokens are unknown makes every share of its plan and date unknown. A row that counts no
+#: sessions (the old engine's history) takes no share and stays unknown.
 PLAN_SHARE = """WITH t AS (
-    SELECT source, date, caller, model, role, complexity, kind, repository,
-           coalesce(tokens_in, 0) + coalesce(tokens_out, 0) AS tokens,
-           sum(coalesce(tokens_in, 0) + coalesce(tokens_out, 0)) OVER (PARTITION BY date, plan) AS plan_tokens
+    SELECT source, date, caller, model, role, complexity, kind, repository, sessions IS NULL AS no_sessions,
+           tokens_in + tokens_out AS tokens,
+           sum(tokens_in + tokens_out) FILTER (WHERE sessions IS NOT NULL) OVER (PARTITION BY date, plan) AS plan_tokens,
+           bool_or(sessions IS NOT NULL AND (tokens_in IS NULL OR tokens_out IS NULL))
+               OVER (PARTITION BY date, plan) AS unknown_tokens
     FROM {schema}.work_day WHERE payment = 'plan' AND date = ANY(%s))
 UPDATE {schema}.work_day w
-SET paid_usd = CASE WHEN t.plan_tokens > 0 THEN w.plan_day_usd * t.tokens / t.plan_tokens END
+SET paid_usd = CASE WHEN NOT t.no_sessions AND NOT t.unknown_tokens AND t.plan_tokens > 0
+                    THEN w.plan_day_usd * t.tokens / t.plan_tokens END
 FROM t WHERE (w.source, w.date, w.caller, w.model, w.role, w.complexity, w.kind, w.repository)
            = (t.source, t.date, t.caller, t.model, t.role, t.complexity, t.kind, t.repository)"""
 
@@ -354,7 +361,7 @@ def router_rows(document: object, zone: ZoneInfo, left_out: frozenset[str]) -> l
 
 def praxis_rows(lines: Iterable[str], zone: ZoneInfo) -> list[DayRow]:
     """Attempts and merges per date and family, from the old engine's per-issue history."""
-    sums: dict[tuple[date, str], dict[str, int]] = {}
+    sums: dict[tuple[date, str, str], dict[str, int]] = {}
     for line in lines:
         if not line.strip():
             continue
@@ -362,6 +369,8 @@ def praxis_rows(lines: Iterable[str], zone: ZoneInfo) -> list[DayRow]:
         history = cast("Mapping[str, object]", item).get("history") if isinstance(item, dict) else None
         if not isinstance(history, list):
             continue
+        given_repo = cast("Mapping[str, object]", item).get("repo")
+        repo = given_repo if isinstance(given_repo, str) and given_repo else NONE
         family: str | None = None
         for event in cast("list[object]", history):
             if not isinstance(event, dict):
@@ -371,13 +380,14 @@ def praxis_rows(lines: Iterable[str], zone: ZoneInfo) -> list[DayRow]:
             if stage == "drafted":
                 given = step.get("family")
                 family = given if isinstance(given, str) and given else None
-                counts = sums.setdefault((_day(at, zone), family or NONE), {"attempts": 0, "merged": 0})
+                counts = sums.setdefault((_day(at, zone), family or NONE, repo), {"attempts": 0, "merged": 0})
                 counts["attempts"] += 1
             elif stage == "landed":
-                counts = sums.setdefault((_day(at, zone), family or NONE), {"attempts": 0, "merged": 0})
+                counts = sums.setdefault((_day(at, zone), family or NONE, repo), {"attempts": 0, "merged": 0})
                 counts["merged"] += 1
-    return [DayRow.model_validate({"date": day, "model": None if family == NONE else family, "role": "writer", **counts})
-            for (day, family), counts in sorted(sums.items())]
+    return [DayRow.model_validate({"date": day, "model": None if family == NONE else family, "role": "writer",
+                                   "repository": None if repo == NONE else repo, **counts})
+            for (day, family, repo), counts in sorted(sums.items())]
 
 
 class _S3(Protocol):
