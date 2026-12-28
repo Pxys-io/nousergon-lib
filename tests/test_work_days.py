@@ -1,0 +1,235 @@
+"""Each test names the failure it prevents. All names and figures are invented."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from collections.abc import Iterator, Mapping
+from contextlib import closing
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import boto3
+import psycopg2
+import pytest
+from moto import mock_aws
+from psycopg2.extensions import connection as Connection
+
+from nousergon_lib import work_days
+from nousergon_lib.work_days import DayRow, RefusedError, Settings, Source
+
+ZONE = work_days.ZoneInfo("America/Los_Angeles")
+TODAY = date(2026, 12, 28)
+NOW = datetime(2026, 12, 28, 20, tzinfo=timezone.utc)
+BUCKET = "example-bucket"
+SHIPRU = Source(name="shipru", kind="shipru_record", key="ops/checks/shipru-metrics/latest.json", caller="shipru")
+ROUTER = Source(name="router", kind="router_export", key="ops/router/spend/")
+PRAXIS = Source(name="praxis", kind="praxis_history", key="ops/checks/praxis-metrics/history.jsonl", caller="praxis",
+                daily=False)
+
+
+def settings(*sources: Source, **extra: object) -> Settings:
+    return Settings.model_validate({
+        "schema": "console", "sources": [s.model_dump() for s in (sources or (SHIPRU,))],
+        "own_source_callers": ["shipru"],
+        "api_prices": {"model-a": [{"from": "2026-01-01", "input": "2", "cached": "0.10", "output": "10"},
+                                   {"from": "2027-01-10", "input": "4", "cached": "0.20", "output": "20"}]},
+        "plans": {"plan-model": {"name": "the-plan", "prices": [{"from": "2026-01-01", "usd_per_month": "100"}]}},
+        **extra,
+    })
+
+
+def row(day: str, **fields: object) -> dict[str, object]:
+    return {"date": day, "model": "model-a", "role": "writer", **fields}
+
+
+def rows(document: Mapping[str, object], source: Source = SHIPRU, today: date = TODAY) -> list[work_days.Row]:
+    return work_days.priced(settings(), source, work_days.shipru_rows(document), today)
+
+
+@pytest.fixture
+def db(server: str) -> Iterator[Connection]:
+    with closing(psycopg2.connect(server)) as conn:
+        with conn, conn.cursor() as cursor:
+            cursor.execute("DROP SCHEMA IF EXISTS console CASCADE")
+        yield conn
+
+
+def store(conn: Connection, given: Settings, loaded: Mapping[str, list[work_days.Row]],
+          yesterday: date = date(2026, 12, 27)) -> work_days.Stored:
+    with conn, conn.cursor() as cursor:
+        return work_days.store(cursor, given, loaded, yesterday, NOW)
+
+
+def table(conn: Connection, columns: str = "source, date, model, paid_usd, api_usd") -> list[tuple[object, ...]]:
+    with conn, conn.cursor() as cursor:
+        cursor.execute(f"SELECT {columns} FROM console.work_day ORDER BY source, date, caller, model")  # noqa: S608 - the test's own text
+        return cursor.fetchall()
+
+
+def test_a_cost_by_api_is_its_tokens_at_the_list_price() -> None:
+    [found] = rows({"days": [row("2026-12-24", tokens_in=1_000_000, tokens_cached=400_000, tokens_out=100_000)]})
+    assert found.api_usd == Decimal("2.24")  # 1.2 + 0.04 + 1.0
+
+
+def test_a_model_without_a_price_costs_nothing_by_api() -> None:
+    [found] = rows({"days": [row("2026-12-24", model="model-z", tokens_in=10, tokens_out=1)]})
+    assert found.api_usd is None
+
+
+def test_a_new_price_rewrites_old_days() -> None:
+    old, new = rows({"days": [row("2027-01-09", tokens_in=1_000_000, tokens_out=0),
+                              row("2027-01-10", tokens_in=1_000_000, tokens_out=0)]}, today=date(2027, 1, 11))
+    assert (old.api_usd, new.api_usd) == (Decimal(2), Decimal(4))
+
+
+def test_an_api_row_is_paid_what_it_cost() -> None:
+    [found] = rows({"days": [row("2026-12-24", cost_microusd=1_500_000)]})
+    assert (found.payment, found.paid_usd) == ("api", Decimal("1.5"))
+
+
+@pytest.mark.parametrize("bad", [
+    {"days": [row("2026-12-29")]},  # a date in the future
+    {"days": [row("2026-12-24", attempts=-1)]},
+    {"days": [row("2026-12-24"), row("2026-12-24")]},  # one key twice
+    {"no_days": []},
+])
+def test_odd_input_is_refused(bad: Mapping[str, object]) -> None:
+    with pytest.raises(RefusedError):
+        rows(bad)
+
+
+def test_an_unknown_field_is_ignored() -> None:
+    assert rows({"days": [row("2026-12-24", something_new=3)]})
+
+
+def test_router_rows_sum_successful_calls_and_leave_out_callers_with_their_own_source() -> None:
+    records = [
+        {"consumer": "neo", "model_served": "model-a", "started_at": "2026-12-25T18:00:00Z", "status": "success",
+         "tokens_prompt": 1000, "tokens_cached": 0, "tokens_completion": 10, "spend_usd": 0.5},
+        {"consumer": "neo", "model_served": "model-a", "started_at": "2026-12-25T19:00:00+00:00", "status": "success",
+         "tokens_prompt": 2000, "tokens_cached": 1500, "tokens_completion": 20, "spend_usd": 0.25},
+        {"consumer": "neo", "model_served": "model-a", "started_at": "2026-12-25T19:00:00Z", "status": "failure",
+         "tokens_prompt": 9000, "tokens_cached": 0, "tokens_completion": 9, "spend_usd": 9},
+        {"consumer": "shipru", "model_served": "model-a", "started_at": "2026-12-25T19:00:00Z", "status": "success",
+         "tokens_prompt": 9000, "tokens_cached": 0, "tokens_completion": 9, "spend_usd": 9},
+    ]
+    [found] = work_days.router_rows({"spend_records": records}, ZONE, frozenset({"shipru"}))
+    assert (found.caller, found.sessions, found.tokens_in, found.tokens_cached, found.cost_microusd) == (
+        "neo", 2, 3000, 1500, 750_000)
+
+
+def test_a_router_record_without_cached_tokens_is_unknown_not_zero() -> None:
+    record = {"consumer": "gen", "model_served": "model-a", "started_at": "2026-12-25T18:00:00Z", "status": "success",
+              "tokens_prompt": 10, "tokens_completion": 1, "spend_usd": 0.1}
+    [found] = work_days.router_rows({"spend_records": [record]}, ZONE, frozenset())
+    assert found.tokens_cached is None
+
+
+def test_a_router_call_counts_on_its_local_day() -> None:
+    record = {"consumer": "gen", "model_served": "model-a", "started_at": "2026-12-26T03:00:00Z", "status": "success",
+              "tokens_prompt": 10, "tokens_cached": 0, "tokens_completion": 1, "spend_usd": 0.1}
+    [found] = work_days.router_rows({"spend_records": [record]}, ZONE, frozenset())
+    assert found.date == date(2026, 12, 25)
+
+
+def test_praxis_credits_a_merge_to_the_family_that_drafted_last() -> None:
+    lines = [json.dumps({"repo": "o/r", "issue": 1, "history": [
+        {"stage": "drafted", "at": "2026-12-10T18:00:00Z", "family": "deepseek"},
+        {"stage": "failed", "at": "2026-12-10T19:00:00Z"},
+        {"stage": "drafted", "at": "2026-12-11T18:00:00Z", "family": "openai"},
+        {"stage": "landed", "at": "2026-12-11T20:00:00Z"}]}),
+        json.dumps({"repo": "o/r", "issue": 2, "history": []})]
+    found = {(r.model, r.date): (r.attempts, r.merged) for r in work_days.praxis_rows(lines, ZONE)}
+    assert found == {("deepseek", date(2026, 12, 10)): (1, 0), ("openai", date(2026, 12, 11)): (1, 1)}
+
+
+def test_a_plan_is_split_by_token_share_across_sources(db: Connection) -> None:
+    given = settings(SHIPRU, ROUTER)
+    shipru = rows({"days": [row("2026-12-24", model="plan-model", tokens_in=500, tokens_out=100)]})
+    router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model",
+                                                     tokens_in=300, tokens_out=100)], TODAY)
+    store(db, given, {"shipru": shipru, "router": router})
+    paid = {source: value for source, _, _, value, _ in table(db)}
+    day = Decimal(100) / 31
+    assert paid["shipru"] == pytest.approx(day * Decimal("0.6"))
+    assert paid["router"] == pytest.approx(day * Decimal("0.4"))
+
+
+def test_a_plan_share_of_thirty_percent(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-24", model="plan-model", role="writer", tokens_in=300, tokens_out=0),
+                            row("2026-12-24", model="plan-model", role="reviewer", tokens_in=700, tokens_out=0)]})
+    store(db, settings(), {"shipru": loaded})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT paid_usd FROM console.work_day WHERE role = 'writer'")
+        assert cursor.fetchone() == (pytest.approx(Decimal(100) / 31 * Decimal("0.3")),)
+
+
+def test_running_twice_leaves_the_same_table(db: Connection) -> None:
+    loaded = rows({"days": [row("2026-12-26", attempts=2, cost_microusd=10)]})
+    store(db, settings(), {"shipru": loaded})
+    first = table(db)
+    store(db, settings(), {"shipru": loaded})
+    assert table(db) == first
+
+
+def test_a_date_the_record_no_longer_lists_is_kept_and_named(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-20", attempts=1)]})})
+    days = [row(f"2026-12-{d}", attempts=1) for d in range(24, 28)]
+    stored = store(db, settings(), {"shipru": rows({"days": days})})
+    assert stored.kept["shipru"] == [date(2026, 12, 20)]
+    assert date(2026, 12, 20) in {d for _, d, *_ in table(db)}
+    assert stored.missing["shipru"] == [date(2026, 12, d) for d in range(21, 24)]
+
+
+def test_a_key_the_record_no_longer_lists_goes(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24"), row("2026-12-24", model="model-b")]})})
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24")]})})
+    assert [m for _, _, m, *_ in table(db)] == ["model-a"]
+
+
+def test_an_empty_record_stores_nothing_and_names_each_date_missing(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-25")]})})
+    stored = store(db, settings(), {"shipru": rows({"days": []})})
+    assert len(table(db)) == 1
+    assert stored.missing["shipru"] == [date(2026, 12, 26), date(2026, 12, 27)]
+
+
+def test_repaired_is_null_when_unknown_and_zero_when_zero(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24"), row("2026-12-25", repaired_7d=0)]})})
+    assert [r for (r,) in table(db, "repaired_7d")] == [None, 0]
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sum(repaired_7d), sum(sessions_without_api_usd) FROM console.work_period "
+                       "WHERE date = '2026-12-24'")
+        assert cursor.fetchone() == (None, 1)
+
+
+def test_the_view_gives_week_and_month(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", merged=1)]})})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT week, month FROM console.work_period")
+        assert cursor.fetchone() == (date(2026, 12, 21), date(2026, 12, 1))
+
+
+@mock_aws
+def test_a_dry_run_reads_every_source_and_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=BUCKET)
+    s3.put_object(Bucket=BUCKET, Key=SHIPRU.key, Body=json.dumps({"days": [row("2026-12-24", attempts=1)]}))
+    export = {"spend_records": [{"consumer": "gen", "model_served": "model-a", "started_at": "2026-12-25T18:00:00Z",
+                                 "status": "success", "tokens_prompt": 1, "tokens_cached": 0, "tokens_completion": 1,
+                                 "spend_usd": 0.1}]}
+    for day in ("26", "27"):
+        s3.put_object(Bucket=BUCKET, Key=f"ops/router/spend/2026/12/{day}/router-spend-{day}.json.gz",
+                      Body=gzip.compress(json.dumps(export if day == "27" else {"spend_records": []}).encode()))
+    s3.put_object(Bucket=BUCKET, Key=PRAXIS.key, Body=b"")
+    found = work_days.measure(settings(SHIPRU, ROUTER, PRAXIS), BUCKET, "work-days", False, NOW)
+    assert [m.state for m in found] == ["ok", "unknown"]
+    printed = json.loads(_json_block(capsys))
+    assert {name: len(v) for name, v in printed.items()} == {"shipru": 1, "router": 1, "praxis": 0}
+
+
+def _json_block(capsys: pytest.CaptureFixture[str]) -> str:
+    out = capsys.readouterr().out
+    return out[out.index("{\n"):out.rindex("\n}") + 2]
