@@ -72,11 +72,11 @@ regexes = [
 [[rules]]
 id = "money-amount"
 description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as $5,000"
-regex = '''(?:\$ ?|(?:^|[^A-Za-z0-9])(?:USD|SEK|EUR|GBP) ?)([1-9][\d.,-]*[A-Za-z]*)'''
+regex = '''(?:\$ ?|(?:USD|SEK|EUR|GBP) ?)([1-9][\d.,-]*(?:(?:[kKmMbBtT]|bn|mn)\b)?)'''
 [[rules.allowlists]]
 regexes = [
-    # Each part under 100, or one digit and zeros; letters after it as in a shell's $1abc
-    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*[A-Za-z]*$''',
+    # Each part under 100, or one digit and zeros
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*$''',
     # A company's size, which is written in thousands, millions or billions
     '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
 ]
@@ -87,8 +87,8 @@ description = "An amount of money of 100 or more; in a test, write one digit and
 regex = '''(?:^|[^A-Za-z0-9.,$-])([1-9][\d.,-]*) ?(?:USD|SEK|EUR|GBP)'''
 [[rules.allowlists]]
 regexes = [
-    # Each part under 100, or one digit and zeros; letters after it as in a shell's $1abc
-    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*[A-Za-z]*$''',
+    # Each part under 100, or one digit and zeros
+    '''^(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*)(?:-(?:\d{1,2}(?:\.\d+)?|[1-9][0,.]*))*[.,]*$''',
     # A company's size, which is written in thousands, millions or billions
     '''^[\d.,-]+(?:[kKmMbBtT]|bn|mn)$''',
     # A day

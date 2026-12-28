@@ -1,5 +1,6 @@
 """What the publication rules of the Gitleaks action find, and what they leave alone."""
 
+import itertools
 import re
 import tomllib
 from pathlib import Path
@@ -49,7 +50,7 @@ def _found(line: str) -> set[str]:
         ("account: 7654" + "-0001", "account-number"),
         ("10.0.0.1 10" + ".4.7.21", "private-address"),
         (f"111111111111 {ACCOUNT}", "aws-account-id"),
-        ("5,000 USD " + "474.19", "money-amount"),
+        ("$" + "474before", "money-amount"),
         ("from $5,000 to $" + "4,741", "money-amount"),
         ('"account_id": "' + '76543210"', "account-number"),
         ("Account number: X" + "76543210", "account-number"),
@@ -85,8 +86,6 @@ NUMBERS = {
     "aws-account-id": (["123456789012", "111111111111"], [ACCOUNT]),
     "ec2-instance-id": (["i-0123456789abcdef0"], ["i-" + "0a1b2c3d4e5f60718"]),
     "account-number": (["U1234567", "DU0000001"], ["U" + "7654321", "DU" + "7654321", "account: 1111111" + "-7654", "account 7654" + "-321-0"]),
-    "money-amount": (["$5,000", "$19.50", "$2.5M"], ["$" + "474.19", "$" + "100,471.19", "$" + "100-471", "USD " + "1.234,56"]),
-    "money-amount-before-its-currency": (["5,000 USD", "50-100 SEK"], ["474" + ".19 USD", "100-471" + " SEK"]),
     "private-address": (["10.0.0.1", "172.16.0.0"], ["10" + ".4.7.21", "192.168" + ".40.7"]),
 }
 
@@ -98,3 +97,16 @@ def test_an_allowed_value_never_hides_the_private_one_beside_it(rule: str, joint
         for private in NUMBERS[rule][1]:
             assert rule in _found(f"x {sample}{joint}{private}"), (sample, private)
             assert rule in _found(f"x {private}{joint}{sample}"), (private, sample)
+
+
+def _written(amount: str) -> list[str]:
+    return [f"${amount}", f"$ {amount}", *(way for code in ("USD", "SEK") for way in (
+        f"{code}{amount}", f"{code} {amount}", f"{amount}{code}", f"{amount} {code}"))]
+
+
+def test_an_allowed_amount_never_hides_a_private_one_however_both_are_written() -> None:
+    private = ["474" + ".19", "100" + ",471.19", "1.234" + ",56", "100" + "-471"]
+    for one, other, joint in itertools.product(["5,000", "19.50", "50-100"], private, [" ", "_", ";", ", ", "", "|", "="]):
+        for sample, amount in itertools.product(_written(one), _written(other)):
+            for line in (sample + joint + amount, amount + joint + sample):
+                assert any(rule.startswith("money-amount") for rule in _found(line)), line
