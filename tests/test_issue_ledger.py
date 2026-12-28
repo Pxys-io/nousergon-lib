@@ -58,6 +58,7 @@ class World:
         self.asked: list[str] = []
         self.children: dict[int, list[dict[str, Any]]] = {}
         self.plans: list[list[dict[str, Any]]] = []
+        self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
         self.priorities: str | None = "Not a rank: #1\n"
         self.archived = {"past"}
@@ -155,7 +156,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     monkeypatch.setattr(issue_ledger, "store_rows", lambda _id, rows, *, name="rows", **_: (
-        world.plans if name == "rows" else world.merges).append(rows))
+        world.plans if name == "rows" else world.paths if name == "paths" else world.merges).append(rows))
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
     return world
@@ -454,6 +455,9 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
          "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
          "no_finish_line": 0}]
+    # Each plan item's whole path, for the console's one-click view of it.
+    assert [(row["seq"], row["from"], row["to"], row["waits_for"]) for row in world.paths[-1] if row["item"] == "b#1"] == [
+        (1, "pool", "in progress", None), (2, "in progress", "waiting", "the vendor")]
     ledger.run(hours=24 * 7)
     assert [row["track"] for row in world.plans[-1] if row["table"] == "track"] == ["plans#1"]
 

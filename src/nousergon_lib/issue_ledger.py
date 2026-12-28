@@ -48,6 +48,8 @@ that is not on the ledger is ``not started``; if it was closed it is ``dropped``
 else ``waiting`` for proof. Every author's track counts, also one in ``ignored_authors``. A track's ``rank`` is its place
 in the ``priorities`` file; it is null for a track the file leaves out, and for every track when the file can't be read,
 which also puts the books out of balance so that an unknown order never reads as no order.
+``paths.json`` has every move of each item that is on the plan or that moved within ``PATH_DAYS``, in order, so a
+reader can show an item's whole path from its rows: the states it went through, when, for whom, and what it waited for.
 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
@@ -173,6 +175,14 @@ INSERT = """INSERT INTO nousergon.issue_move
   (item, seq, repo, number, kind, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
    run_id)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
+#: Every move of each item that moved within a span, or that is on the plan: the path that the console shows for it.
+PATHS = """SELECT repo, number, seq, from_state, to_state, waits_for, owner, evidence, pulls, at
+FROM nousergon.issue_move m
+WHERE item IN (SELECT item FROM nousergon.issue_move WHERE at >= %s)
+   OR (repo, number) IN (SELECT * FROM unnest(%s::text[], %s::integer[]))
+ORDER BY repo, number, seq"""
+#: How far back a moved item keeps its path in ``paths.json``.
+PATH_DAYS = 30
 #: Items whose rows do not form one chain from the pool.
 BROKEN = """SELECT DISTINCT item FROM (
   SELECT item, seq, from_state, lag(seq, 1, 0) OVER w AS before, lag(to_state, 1, 'pool') OVER w AS ended
@@ -909,6 +919,14 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
     return made
 
 
+def paths(moves: Iterable[tuple[object, ...]]) -> list[dict[str, object]]:
+    """Each move of ``PATHS`` as a row of ``paths.json``, keyed as the plan's rows key their items."""
+    return [{"table": "move", "item": str(Key(cast("str", repo), cast("int", number))), "seq": seq, "from": was,
+             "to": to, "waits_for": waits, "owner": owner, "evidence": evidence, "pulls": list(cast("list[str]", pulls)),
+             "at": cast("datetime", at).astimezone(timezone.utc).isoformat()}
+            for repo, number, seq, was, to, waits, owner, evidence, pulls, at in moves]
+
+
 def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings, archived: Iterable[str] = ()) -> list[str]:
     """The items on which the ledger and GitHub's lists differ, each with how. One in an ``archived`` repository can't."""
     wrong: list[str] = []
@@ -1098,8 +1116,13 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             rows = current(cursor)
             cursor.execute(BROKEN)
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
+            planned = [item.key for _, items in tracks for item in items]
+            cursor.execute(PATHS, (now - timedelta(days=PATH_DAYS), [key.repo for key in planned],
+                                   [key.number for key in planned]))
+            steps = paths(cast("list[tuple[object, ...]]", cursor.fetchall()))
     else:
         rows = {move.row.item: move.row for move in made}
+        steps = []
     wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
@@ -1110,6 +1133,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows, settings, now, ranks), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    if connect:
+        store_rows(check_id, steps, bucket=bucket, now=now, publish=publish, name="paths")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [
