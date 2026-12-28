@@ -1,0 +1,118 @@
+"""Each test is named for the wrong list it prevents. All names are invented."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Protocol, cast
+
+import boto3
+import pytest
+import yaml
+from moto import mock_aws
+
+from nousergon_lib import stuck_work
+
+BUCKET = "example-bucket"
+NOW = datetime.now(timezone.utc)
+
+
+class S3(stuck_work.S3, Protocol):
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> object: ...  # noqa: N803 - boto3's spelling
+
+
+def config(**changed: object) -> stuck_work.Config:
+    settings = cast("dict[str, object]", yaml.safe_load("""
+        check_id: stuck-work
+        bucket: example-bucket
+        cadence_minutes: 60
+        grace_minutes: 30
+        sources:
+          copy: {record: console-copy/console.sqlite, hours: 3}
+          reviews: {record: review-wait/rows.json, hours: 3}
+        finders:
+          review: {hours: 1, sql: "SELECT row->>'url' AS item, row->>'title' AS what, row->>'since' AS since FROM reviews"}
+          failing: {hours: 2, sql: "SELECT name AS item, state AS what, NULL AS since FROM copy.component WHERE state <> 'ok'"}
+    """))
+    return stuck_work.Config.model_validate({**settings, **changed})
+
+
+@pytest.fixture
+def s3() -> Iterator[S3]:
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket=BUCKET)
+        yield cast("S3", client)
+
+
+def put(s3: S3, record: str, body: bytes) -> None:
+    s3.put_object(Bucket=BUCKET, Key=f"ops/checks/{record}", Body=body)
+
+
+def reviews(s3: S3, *waits: tuple[str, float]) -> None:
+    put(s3, "review-wait/rows.json", json.dumps({"rows": [
+        {"url": url, "title": "a change", "since": (NOW - timedelta(hours=hours)).isoformat()} for url, hours in waits]}).encode())
+
+
+def components(s3: S3, folder: Path, **states: str) -> None:
+    file = folder / "made.sqlite"
+    file.unlink(missing_ok=True)
+    with closing(sqlite3.connect(file)) as db, db:
+        _ = db.execute("CREATE TABLE component (name, state)")
+        _ = db.executemany("INSERT INTO component VALUES (?, ?)", states.items())
+    put(s3, "console-copy/console.sqlite", file.read_bytes())
+
+
+def listed(s3: S3) -> list[dict[str, object]]:
+    got = stuck_work.fetch(s3, BUCKET, "stuck-work/rows.json")
+    assert got
+    return cast("dict[str, list[dict[str, object]]]", json.loads(got[0]))["rows"]
+
+
+def run(s3: S3, later: float = 0, settings: stuck_work.Config | None = None) -> tuple[str, list[tuple[object, ...]]]:
+    sources, _ = stuck_work.measure(settings or config(), s3, NOW + timedelta(hours=later), publish=True)
+    return sources.state, [(row["kind"], row["item"], row["hours"]) for row in listed(s3)]
+
+
+def test_an_item_is_listed_from_its_limit_on_and_the_longest_wait_comes_first(s3: S3, tmp_path: Path) -> None:
+    reviews(s3, ("young", 0.5), ("old", 1.5), ("older", 9))
+    components(s3, tmp_path, router="ok")
+    assert run(s3) == ("ok", [("review", "older", 9.0), ("review", "old", 1.5)])
+
+
+def test_an_item_without_a_date_counts_from_when_it_was_first_seen_and_anew_after_it_was_gone(
+        s3: S3, tmp_path: Path) -> None:
+    reviews(s3)
+    components(s3, tmp_path, router="error")
+    assert run(s3) == ("ok", [])
+    assert run(s3, later=2) == ("ok", [("failing", "router", 2.0)])
+    components(s3, tmp_path, router="ok")
+    assert run(s3, later=2.1) == ("ok", [])
+    components(s3, tmp_path, router="error")
+    assert run(s3, later=2.2) == ("ok", [])
+
+
+def test_a_source_that_is_missing_or_old_is_named_and_its_items_keep_their_age(s3: S3, tmp_path: Path) -> None:
+    components(s3, tmp_path, router="error")
+    assert run(s3) == ("attention", [("blind", "review-wait/rows.json", 0.0)])
+    reviews(s3)
+    state, rows = run(s3, later=4)
+    assert state == "attention" and [(kind, item) for kind, item, _ in rows] == [
+        ("blind", "review-wait/rows.json"), ("blind", "console-copy/console.sqlite")]
+    wide = config(sources={"copy": {"record": "console-copy/console.sqlite", "hours": 9},
+                           "reviews": {"record": "review-wait/rows.json", "hours": 9}})
+    assert run(s3, later=5, settings=wide) == ("ok", [("failing", "router", 5.0)])
+
+
+def test_a_query_without_the_three_columns_fails_the_run_and_leaves_the_last_list(s3: S3, tmp_path: Path) -> None:
+    reviews(s3, ("old", 1.5))
+    components(s3, tmp_path)
+    _ = run(s3)
+    wrong = config(finders={"review": {"hours": 1, "sql": "SELECT row->>'url' AS item FROM reviews"}})
+    with pytest.raises(ValueError, match="must return"):
+        _ = run(s3, settings=wrong)
+    assert [row["item"] for row in listed(s3)] == ["old"]

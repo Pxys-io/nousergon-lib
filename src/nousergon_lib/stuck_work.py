@@ -1,0 +1,197 @@
+"""List the work that has stood still too long, from records that other jobs already keep.
+
+    python -m nousergon_lib.stuck_work --config FILE [--publish]
+
+For whoever has to get it moving again: a person, or an agent that is woken only when there is something new. It reads
+files under ``ops/checks/`` in the bucket and nothing else, so it needs no login of its own and adds no load to what it
+watches. The config file is YAML (:class:`Config`)::
+
+    check_id: stuck-work
+    bucket: example-bucket
+    cadence_minutes: 60
+    grace_minutes: 30
+    sources:
+      copy: {record: console-copy/console.sqlite, hours: 3}
+      reviews: {record: review-wait/rows.json, hours: 3}
+    finders:
+      review:
+        hours: 1
+        sql: SELECT row->>'title' AS what, row->>'url' AS item, row->>'since' AS since FROM reviews
+
+A source that ends in ``.sqlite`` (:mod:`nousergon_lib.table_copy` makes one) is attached under its name: ``copy.issues``.
+Any other is JSON, and its list ``rows`` (or the one that ``list`` names) becomes a table of that name with one column,
+``row``, so that an empty list is a table too. ``hours`` is the age at which a source is too old to be believed.
+
+A finder is a query that returns ``item``, ``what`` and ``since`` for everything that waits; a row counts as stuck once
+``hours`` have passed since then. Where ``since`` is null, it is when a run first saw the item, which ``seen.json`` keeps.
+``rows.json`` holds the stuck ones, by finder in the config's order and the longest wait first::
+
+    {"generated_utc": "...", "rows": [{"kind": "review", "item": "https://...", "what": "...", "since": "...", "hours": 5.2}]}
+
+A source that is missing or too old is itself a row, of the kind ``blind``, and the measurement ``sources`` is
+``attention``: a list that can't see must not look short. A finder of such a source is left out of that run. A query that
+is wrong fails the run and changes nothing.
+
+Standard considered: alerting rules, such as Prometheus's ``for:``. They tell of a value that a metric holds; this lists
+work items, each with its own age, from tables, and adds no server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import re
+import sqlite3
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Protocol, cast
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from nousergon_lib.check_settings import CheckSettings
+from nousergon_lib.config_args import read_config
+from nousergon_lib.fleet_check_result import CHECKS_PREFIX
+from nousergon_lib.run_check import Measurement, run_check, store_rows
+
+COLUMNS = {"item", "what", "since"}
+
+Name = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]*$")]
+Hours = Annotated[int, Field(gt=0)]
+
+
+class Source(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    #: Below ``ops/checks/``.
+    record: Annotated[str, StringConstraints(min_length=1)]
+    hours: Hours
+    list: str = "rows"
+
+
+class Finder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    hours: Hours
+    sql: Annotated[str, StringConstraints(min_length=1)]
+
+
+class Config(CheckSettings):
+    """The operator's config file."""
+
+    bucket: Annotated[str, StringConstraints(min_length=1)]
+    sources: dict[Name, Source] = Field(min_length=1)
+    finders: dict[Name, Finder] = Field(min_length=1)
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class S3(Protocol):
+    def list_objects_v2(self, *, Bucket: str, Prefix: str) -> Mapping[str, object]: ...  # noqa: N803 - boto3's spelling
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]: ...  # noqa: N803
+
+
+def fetch(s3: S3, bucket: str, record: str) -> tuple[bytes, datetime] | None:
+    """The record and when it was written, or None where there is none."""
+    key = f"{CHECKS_PREFIX}{record}"
+    listed = cast("list[Mapping[str, object]]", s3.list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", []))
+    if not any(entry["Key"] == key for entry in listed):
+        return None
+    got = s3.get_object(Bucket=bucket, Key=key)
+    return cast("_Body", got["Body"]).read(), cast("datetime", got["LastModified"])
+
+
+def load(db: sqlite3.Connection, name: str, source: Source, body: bytes, folder: Path) -> None:
+    if source.record.endswith(".sqlite"):
+        file = folder / f"{name}.sqlite"
+        _ = file.write_bytes(body)
+        _ = db.execute(f"ATTACH DATABASE ? AS {name}", (str(file),))
+        return
+    rows = cast("dict[str, list[object]]", json.loads(body))[source.list]
+    _ = db.execute(f"CREATE TABLE {name} (row TEXT)")
+    _ = db.executemany(f"INSERT INTO {name} VALUES (?)", [(json.dumps(row),) for row in rows])  # noqa: S608 - a checked name
+
+
+def find(db: sqlite3.Connection, finder: Finder) -> list[dict[str, str | None]]:
+    cursor = db.execute(finder.sql)
+    names = [cast("str", column[0]) for column in cursor.description]
+    if set(names) != COLUMNS:
+        raise ValueError("a finder must return item, what and since")
+    return [dict(zip(names, cast("tuple[str | None, ...]", row), strict=True)) for row in cursor]
+
+
+def measure(config: Config, s3: S3, now: datetime, publish: bool) -> list[Measurement]:
+    blind: dict[str, str] = {}
+    found: dict[str, list[dict[str, str | None]]] = {}
+    with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:")) as db:
+        for name, source in config.sources.items():
+            got = fetch(s3, config.bucket, source.record)
+            if got is None:
+                blind[name] = "the record is missing"
+            elif now - got[1] > timedelta(hours=source.hours):
+                blind[name] = f"the record is {(now - got[1]).total_seconds() / 3600:.0f} hours old"
+            else:
+                load(db, name, source, got[0], Path(folder))
+        for kind, finder in config.finders.items():
+            if not any(re.search(rf"\b{name}\b", finder.sql) for name in blind):
+                found[kind] = find(db, finder)
+    for name, what in blind.items():
+        found.setdefault("blind", []).append({"item": config.sources[name].record, "what": what, "since": None})
+
+    before = fetch(s3, config.bucket, f"{config.check_id}/seen.json")
+    old = cast("dict[str, list[dict[str, str]]]", json.loads(before[0]))["rows"] if before else []
+    first = {(row["kind"], row["item"]): row["since"] for row in old}
+    # What a blind finder saw before stays, so that its items keep their age.
+    seen = [row for row in old if row["kind"] in config.finders and row["kind"] not in found]
+    stuck: list[dict[str, object]] = []
+    for kind, rows in found.items():
+        dated: list[tuple[datetime, dict[str, object]]] = []
+        for row in rows:
+            item = cast("str", row["item"])
+            since = row["since"] or first.get((kind, item), now.isoformat())
+            if not row["since"]:
+                seen.append({"kind": kind, "item": item, "since": since})
+            began = datetime.fromisoformat(since)
+            hours = (now - began).total_seconds() / 3600
+            if kind not in config.finders or hours >= config.finders[kind].hours:
+                dated.append((began, {"kind": kind, "item": item, "what": row["what"], "since": since, "hours": round(hours, 1)}))
+        stuck += [row for _, row in sorted(dated, key=lambda pair: pair[0])]
+    store_rows(config.check_id, seen, bucket=config.bucket, now=now, publish=publish, name="seen")
+    store_rows(config.check_id, stuck, bucket=config.bucket, now=now, publish=publish)
+
+    counts = {kind: sum(row["kind"] == kind for row in stuck) for kind in config.finders}
+    age = timedelta(minutes=config.cadence_minutes)
+    return [
+        Measurement(key="sources", state="attention" if blind else "ok", observed_at=now, max_age=age, final_at=now,
+                    detail="; ".join(f"{config.sources[name].record}: {what}" for name, what in blind.items())
+                    or f"{len(config.sources)} records read"),
+        Measurement(key="stuck", state="ok", value=len(stuck), observed_at=now, max_age=age, final_at=now,
+                    detail=f"{len(stuck)} stuck: " + ", ".join(f"{count} {kind}" for kind, count in counts.items())),
+    ]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m nousergon_lib.stuck_work", description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    loaded = read_config(parser, argv, Config, component="stuck_work")
+    if loaded is None:
+        return 1
+    config, publish = loaded
+    now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
+
+    def work() -> list[Measurement]:
+        return measure(config, cast("S3", importlib.import_module("boto3").client("s3")), now, publish)
+
+    return run_check(
+        config.check_id, work, label="Work that stands still", expected=("sources", "stuck"), bucket=config.bucket,
+        cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes, publish=publish)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
