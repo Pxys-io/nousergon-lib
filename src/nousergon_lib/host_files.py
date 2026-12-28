@@ -157,11 +157,27 @@ def _started(units: Mapping[str, Sequence[str]], enabled: Sequence[str]) -> list
                 _validate_specifiers(value, unit)
     names = dict.fromkeys([*enabled, *(unit for unit in units if _template_prefix(unit) is None)])
     started = list(names)
-    for name in names:
+    pending = list(names)
+    seen = set(names)
+    while pending:
+        name = pending.pop(0)
         if setting := _STARTS.get(Path(name).suffix):
             values = _directive(units.get(name, units.get(template(name), ())), setting)
             instance = _stem(name).partition("@")[2]
-            started += [_expand(value, name, instance) for value in values] or [f"{_stem(name)}.service"]
+            for target in [_expand(value, name, instance) for value in values] or [f"{_stem(name)}.service"]:
+                if target not in seen:
+                    seen.add(target)
+                    started.append(target)
+                    pending.append(target)
+    for unit, lines in units.items():  # a template timer, path or socket that no enabled instance names
+        if _template_prefix(unit) is None:
+            continue
+        if setting := _STARTS.get(Path(unit).suffix):
+            for value in _directive(lines, setting):
+                target = _expand(value, unit, "")
+                if target not in seen:
+                    seen.add(target)
+                    started.append(target)
     return started
 
 

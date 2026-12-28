@@ -87,6 +87,7 @@ import argparse
 import fnmatch
 import io
 import json
+import math
 import posixpath
 import re
 import shlex
@@ -449,12 +450,20 @@ def _release_moved(name: str, repository: Path, since: str) -> bool:
 
 
 def reached(
-    changed: Sequence[str], folders: Sequence[Path], repository: Path, since: str, every: Sequence[str]
+    changed: Sequence[str],
+    folders: Sequence[Path],
+    repository: Path,
+    since: str,
+    every: Sequence[str],
+    exact: Sequence[str] = (),
 ) -> set[Path]:
     """The product folders whose check can read a changed file: their own, one that their `check.yaml` names
-    after `{repository}/`, and all of them for a file at the root or one that `every` matches. A configuration
-    that `every` matches is there for the release it pins; the rest of it is its own product's."""
+    after `{repository}/`, and all of them for a file at the root, one named by `exact`, or one that `every`
+    matches. A configuration that `every` matches is there for the release it pins; the rest of it is its own
+    product's."""
     for name in changed:
+        if name in exact:
+            return set(folders)
         shared = any(fnmatch.fnmatchcase(name, kind) for kind in every)
         if "/" not in name or (shared and _release_moved(name, repository, since)):
             return set(folders)
@@ -939,6 +948,62 @@ def _log_coverage(
     return problems
 
 
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"{value} is not JSON")
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("a JSON number is not finite")
+    return number
+
+
+def _too_deep(value: object, limit: int = 1000) -> bool:
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(current, dict):
+            stack.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, list):
+            stack.extend((child, depth + 1) for child in current)
+    return False
+
+
+def _declared_checks(tree: Path, declaration: Path, tracked: Sequence[str]) -> tuple[set[str] | None, str | None]:
+    """The healthcheck slugs the tracked declaration names, or the one repository problem with it."""
+    name = declaration.as_posix()
+    if any((tree / part).is_symlink() for part in (declaration, *declaration.parents)):
+        return None, f"{declaration}: the healthcheck declaration is a symbolic link or is below one"
+    if (
+        declaration.is_absolute()
+        or ".." in declaration.parts
+        or name not in tracked
+        or not (tree / declaration).is_file()
+    ):
+        return None, f"{declaration}: the healthcheck declaration is missing or not tracked"
+    try:
+        text = (tree / declaration).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None, f"{declaration}: the healthcheck declaration cannot be read"
+    try:
+        document = json.loads(text, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
+        if _too_deep(document):
+            raise ValueError("the declaration is nested too deeply")
+    except (ValueError, RecursionError):
+        return None, f"{declaration}: the healthcheck declaration is not valid JSON"
+    if not isinstance(document, list):
+        return None, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
+    slugs: set[str] = set()
+    for entry in document:
+        if not isinstance(entry, dict) or not isinstance(entry.get("slug"), str):
+            return None, f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
+        slugs.add(cast(str, entry["slug"]))
+    return slugs, None
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -951,6 +1016,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     # A declaration that cannot be read is one problem of its own, reported below; it stops no other check.
     declaration_name = settings.healthchecks.as_posix() if settings.healthchecks else None
     for name in tracked:
+        if name == declaration_name:
+            continue
         most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
         if most is None:
             continue
@@ -993,7 +1060,13 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     if settings.retired_repositories:
         itself = settings_file.resolve().relative_to(repository).as_posix()
         for name in tracked:
-            if name.endswith(".md") or _is_lock(name) or "observability.d" in Path(name).parts or name == itself:
+            if (
+                name == declaration_name
+                or name.endswith(".md")
+                or _is_lock(name)
+                or "observability.d" in Path(name).parts
+                or name == itself
+            ):
                 continue
             try:
                 text = (repository / name).read_text(encoding="utf-8", errors="replace")
@@ -1022,39 +1095,9 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                 (tree / name).unlink(missing_ok=True)
         declared_checks: set[str] | None = None
         if settings.healthchecks is not None:
-            declaration = settings.healthchecks
-            # A link would let a file that is not tracked, or is only on this machine, declare a check.
-            if any((tree / part).is_symlink() for part in (declaration, *declaration.parents)):
-                problems.append(f"{declaration}: the healthcheck declaration is a symbolic link or is below one")
-            elif (
-                declaration.is_absolute()
-                or ".." in declaration.parts
-                or declaration_name not in tracked
-                or not (tree / declaration).is_file()
-            ):
-                problems.append(f"{declaration}: the healthcheck declaration is missing or not tracked")
-            else:
-                try:
-                    text = (tree / declaration).read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
-                    problems.append(f"{declaration}: the healthcheck declaration cannot be read")
-                else:
-                    try:
-                        document = json.loads(text)
-                    except ValueError:
-                        problems.append(f"{declaration}: the healthcheck declaration is not valid JSON")
-                    else:
-                        entries = cast(list[object], document) if isinstance(document, list) else None
-                        slugs = [
-                            cast(dict[str, object], entry).get("slug") if isinstance(entry, dict) else None
-                            for entry in entries or []
-                        ]
-                        if entries is None or not all(isinstance(slug, str) for slug in slugs):
-                            problems.append(
-                                f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
-                            )
-                        else:
-                            declared_checks = set(cast(list[str], slugs))
+            declared_checks, declaration_problem = _declared_checks(tree, settings.healthchecks, tracked)
+            if declaration_problem is not None:
+                problems.append(declaration_problem)
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
@@ -1086,9 +1129,9 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             every = (
                 *settings.reaches_every_product,
                 *([str(settings.deploy_alarm)] if settings.deploy_alarm else []),
-                *([str(settings.healthchecks)] if settings.healthchecks else []),
             )
-            due = reached(changed, folders, repository, since, every)
+            exact = (declaration_name,) if declaration_name is not None else ()
+            due = reached(changed, folders, repository, since, every, exact=exact)
             for listed, (installer, products) in lists.items():
                 folder = installer.as_posix()
                 list_changed = Path(listed).as_posix() in changed_set
