@@ -1077,6 +1077,175 @@ def test_an_enabled_unit_without_a_component_row_is_refused_once_the_product_is_
         assert capsys.readouterr().err == ""
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "explicit",
+        "percent-N",
+        "percent-p",
+        "template-enable",
+        "template-timer",
+        "multiple",
+        "absent",
+        "staged",
+        "unsupported",
+        "missing",
+        "malformed",
+        "wrong-shape",
+        "since",
+    ],
+)
+def test_a_live_unit_that_pings_an_undeclared_check_is_refused(
+    repository: Repository, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    host = repository.host
+    declaration = "checks/healthchecks.json"
+
+    def configure(slugs: list[str] | None) -> None:
+        settings = yaml.safe_load((repository.root / "repository.yaml").read_text())
+        repository.put("repository.yaml", settings | {"healthchecks": declaration})
+        if slugs is not None:
+            repository.put(declaration, json.dumps([{"slug": slug, "name": slug} for slug in slugs]))
+
+    def worker(on_success: str) -> None:
+        host.unit_content[WORKER] = f"[Service]\nExecStart=/usr/bin/sleep infinity\n{on_success}\n{INSTALL}"
+        _ = host.write(repository.root / "example")
+
+    def component(name: str, origin: str) -> None:
+        repository.put(
+            f"example/observability.d/{name}.yaml",
+            {
+                "component_id": name,
+                "owning_repo": "example",
+                "substrate": "shared-box",
+                "origin": origin,
+                "lifecycle": "in-service",
+            },
+        )
+
+    def template(unit: str, origin: str, on_success: str) -> None:
+        host.unit_content[unit] = f"[Service]\nExecStart=/usr/bin/sleep infinity\n{on_success}\n"
+        host.block["enable"] = [*host.block["enable"], origin]
+        if origin.endswith(".timer"):
+            timer_template = host_release.template(origin)
+            host.unit_content[timer_template] = f"[Timer]\nOnCalendar=hourly\n{INSTALL}"
+        _ = host.write(repository.root / "example")
+        component("added", f"systemd:{origin}")
+
+    if case in {"explicit", "percent-N", "multiple", "absent", "staged", "unsupported", "since"}:
+        on_success = {
+            "explicit": "OnSuccess=healthchecks-ok@alpha.service",
+            "percent-N": "OnSuccess=healthchecks-ok@%N.service",
+            "multiple": (
+                "OnSuccess=healthchecks-ok@alpha.service healthchecks-ok@beta.service healthchecks-ok@alpha.service\n"
+                "OnSuccess=healthchecks-ok@gamma.service healthchecks-ok@beta.service"
+            ),
+            "absent": "OnSuccess=healthchecks-ok@missing.service",
+            "staged": "OnSuccess=healthchecks-ok@missing.service",
+            "unsupported": "OnSuccess=healthchecks-ok@%x.service",
+            "since": "OnSuccess=healthchecks-ok@alpha.service",
+        }[case]
+        worker(on_success)
+    if case == "percent-p":
+        template("job@.service", "job@one.timer", "OnSuccess=healthchecks-ok@%p.service")
+    elif case == "template-enable":
+        template("job@.service", "job@one.timer", "OnSuccess=healthchecks-ok@%i.service")
+    elif case == "template-timer":
+        host.unit_content["job@.service"] = (
+            "[Service]\nExecStart=/usr/bin/sleep infinity\nOnSuccess=healthchecks-ok@%i.service\n"
+        )
+        host.unit_content["runner.timer"] = f"[Timer]\nOnCalendar=hourly\nUnit=job@two.service\n{INSTALL}"
+        host.block["enable"] = [*host.block["enable"], "runner.timer"]
+        _ = host.write(repository.root / "example")
+        component("added", "systemd:runner.timer")
+    elif case == "staged":
+        host.block["release"]["staged"] = True
+        _ = host.write(repository.root / "example")
+        (repository.root / "example/deploy-alarm.json").unlink()
+
+    if case == "absent":
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
+        return
+    if case == "missing":
+        configure(None)
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        assert len(err.splitlines()) == 1
+        assert declaration in err and "missing or not tracked" in err
+        return
+    if case in {"malformed", "wrong-shape"}:
+        configure(None)
+        repository.put(
+            declaration,
+            '[{"slug": "hunter2"' if case == "malformed" else json.dumps([{"slug": 7, "secret": "hunter2"}]),
+        )
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        assert len(err.splitlines()) == 1
+        assert declaration in err and "hunter2" not in err
+        return
+
+    if case in {"explicit", "percent-N", "percent-p", "template-enable", "template-timer", "multiple"}:
+        configure(["alpha"] if case == "multiple" else [])
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        if case == "explicit":
+            expected = [f"example: {WORKER} pings alpha, which {declaration} does not declare"]
+        elif case == "percent-N":
+            expected = [f"example: {WORKER} pings example-apply, which {declaration} does not declare"]
+        elif case == "percent-p":
+            expected = [f"example: job@.service pings job, which {declaration} does not declare"]
+        elif case == "template-enable":
+            expected = [f"example: job@.service pings one, which {declaration} does not declare"]
+        elif case == "template-timer":
+            expected = [f"example: job@.service pings two, which {declaration} does not declare"]
+        else:
+            expected = [
+                f"example: {WORKER} pings {slug}, which {declaration} does not declare" for slug in ("beta", "gamma")
+            ]
+        assert err.splitlines() == expected
+        declared = {
+            "explicit": ["alpha"],
+            "percent-N": ["example-apply"],
+            "percent-p": ["job"],
+            "template-enable": ["one"],
+            "template-timer": ["two"],
+            "multiple": ["alpha", "beta", "gamma"],
+        }[case]
+        configure(declared)
+        _ = capsys.readouterr()
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
+        return
+    if case == "staged":
+        configure([])
+        assert repository.check() == 0
+        assert capsys.readouterr().err == ""
+        return
+    if case == "unsupported":
+        configure([])
+        assert repository.check() == 1
+        err = capsys.readouterr().err
+        assert len(err.splitlines()) == 1
+        assert WORKER in err and "unsupported percent specifier %x" in err
+        return
+    if case == "since":
+        configure(["alpha"])
+        assert repository.check() == 0
+        _ = capsys.readouterr()
+        _ = repository.git("commit", "--quiet", "-m", "base")
+        repository.put(declaration, json.dumps([]))
+        repository.calls.clear()
+        assert repository.check("--since", "HEAD") == 1
+        out, err = capsys.readouterr()
+        assert err.splitlines() == [f"example: {WORKER} pings alpha, which {declaration} does not declare"]
+        assert any("releases/example" in call for call in repository.calls)
+        assert json.loads(out.splitlines()[-1])["unreached"] == []
+        return
+    raise AssertionError(case)
+
+
 def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
     repository: Repository, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -59,6 +59,8 @@ host and are not run. The host's sites and first-boot file are given to the prog
 output is shown, because the reader has the repository. `retired_repositories` names repositories
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
+`healthchecks`, when configured, names a tracked JSON list of objects with string `slug` fields; every
+`OnSuccess=` ping of a live product's units must name one of those slugs.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
 Every enabled unit and worker of a product that is not staged must have a component row in an `observability.d`
 folder, with `origin` `systemd:<unit>` or the same name with only its final `.timer` or `.service` suffix swapped.
@@ -417,6 +419,8 @@ class RepositorySettings(_Section):
     log_agent: LogAgent | None = None
     #: The alarm of every product without one of its own.
     deploy_alarm: Path | None = None
+    #: Tracked JSON list of objects with string `slug` fields declaring the healthchecks that units may ping.
+    healthchecks: Path | None = None
     #: The host's nginx sites, loaded together in this order, and its cloud-config files (`host_files`). A pattern may
     #: match nothing yet.
     nginx_sites: tuple[str, ...] = ()
@@ -996,6 +1000,36 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for name in tracked:
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             _ = shutil.copy2(repository / name, tree / name, follow_symlinks=False)
+        declared_checks: set[str] | None = None
+        if settings.healthchecks is not None:
+            declaration = settings.healthchecks
+            relative = declaration.as_posix()
+            if (
+                declaration.is_absolute()
+                or ".." in declaration.parts
+                or relative not in tracked
+                or not (tree / declaration).is_file()
+            ):
+                problems.append(f"{declaration}: the healthcheck declaration is missing or not tracked")
+            else:
+                try:
+                    text = (tree / declaration).read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    problems.append(f"{declaration}: the healthcheck declaration cannot be read")
+                else:
+                    try:
+                        document = json.loads(text)
+                    except ValueError:
+                        problems.append(f"{declaration}: the healthcheck declaration is not valid JSON")
+                    else:
+                        if not isinstance(document, list) or not all(
+                            isinstance(entry, dict) and isinstance(entry.get("slug"), str) for entry in document
+                        ):
+                            problems.append(
+                                f"{declaration}: the healthcheck declaration is not a list of objects with string slugs"
+                            )
+                        else:
+                            declared_checks = {cast(dict[str, str], entry)["slug"] for entry in document}
         fetch = cache(host_release.download)
         paths = [Path(name) for name in tracked]
         folders = sorted({p.parent for p in paths if p.name in ("config.yaml", "check.yaml", "deploy-alarm.json")})
@@ -1024,7 +1058,11 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             changed = [name for name in diff.split("\0") if name]
             changed_set = set(changed)
             settings_changed = settings_file.resolve().name in changed_set
-            every = (*settings.reaches_every_product, *([str(settings.deploy_alarm)] if settings.deploy_alarm else []))
+            every = (
+                *settings.reaches_every_product,
+                *([str(settings.deploy_alarm)] if settings.deploy_alarm else []),
+                *([str(settings.healthchecks)] if settings.healthchecks else []),
+            )
             due = reached(changed, folders, repository, since, every)
             for listed, (installer, products) in lists.items():
                 folder = installer.as_posix()
@@ -1068,6 +1106,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
                     shared_alarm=settings.deploy_alarm,
+                    declared_checks=declared_checks,
+                    healthchecks_path=settings.healthchecks if declared_checks is not None else None,
                 )
             except Exception as failure:  # the other products are still checked
                 return failure
@@ -1079,7 +1119,10 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             for folder, result in zip(folders, pool.map(product, folders)):
                 if isinstance(result, Exception):
                     failed.add(folder)
-                    problems.append(f"{folder}: {reason(result)}")
+                    if isinstance(result, _UndeclaredPings):
+                        problems.extend(f"{folder}: {problem}" for problem in result.problems)
+                    else:
+                        problems.append(f"{folder}: {reason(result)}")
                     continue
                 if result is None:
                     units = []
@@ -1176,6 +1219,12 @@ def _installer_check(python: Path, config: Path, run: Run) -> str | None:
     return None
 
 
+class _UndeclaredPings(Refused):
+    def __init__(self, problems: Sequence[str]) -> None:
+        self.problems = tuple(problems)
+        super().__init__("; ".join(problems))
+
+
 def _check_product(
     root: Path,
     file: Path,
@@ -1186,6 +1235,8 @@ def _check_product(
     allowed: bool = False,
     found: set[str] | None = None,
     shared_alarm: Path | None = None,
+    declared_checks: set[str] | None = None,
+    healthchecks_path: Path | None = None,
 ) -> tuple[list[str], Path] | None:
     """The rendered unit names and release Python for `<root>/source/<file>`. None when the product is staged
     and waits for its first release. Raises when anything is wrong."""
@@ -1248,6 +1299,19 @@ def _check_product(
     rendered = _unit_lines(built / "systemd")
     if not release.staged:
         _check_deploy_home(block, rendered)
+        if declared_checks is not None and healthchecks_path is not None:
+            try:
+                pinged = host_files.pinged_checks(rendered, block.enable)
+            except ValueError as failure:
+                raise Refused(str(failure)) from None
+            undeclared = [
+                f"{unit} pings {slug}, which {healthchecks_path} does not declare"
+                for unit in sorted(pinged)
+                for slug in sorted(pinged[unit])
+                if slug not in declared_checks
+            ]
+            if undeclared:
+                raise _UndeclaredPings(undeclared)
     for unit in sorted(rendered):
         for _, name in retired_names_in("\n".join(rendered[unit]), retired):
             if not allowed:

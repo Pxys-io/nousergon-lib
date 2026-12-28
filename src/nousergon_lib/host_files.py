@@ -10,12 +10,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
 from nousergon_lib.host_release import Refused
 
-__all__ = ["check_first_boot", "check_sites", "missing_program"]
+__all__ = ["check_first_boot", "check_sites", "missing_program", "pinged_checks"]
 
 Run = Callable[[Sequence[str]], str]
 _CERTIFICATE = r"\w*ssl_\w*certificate(?:_key)?"
@@ -68,3 +68,126 @@ def check_first_boot(files: Sequence[Path], scratch: Path, run: Run) -> None:
         _ = copy.write_text(re.sub(r"(?<!\$)\$\{[^}]*\}", "x", file.read_text(encoding="utf-8")), encoding="utf-8")
         if "Valid" not in run(["cloud-init", "schema", "--config-file", str(copy)]):  # it exits 0 without jsonschema
             raise Refused(f"cloud-init did not check {file.name}")
+
+
+def _directive(lines: Sequence[str], name: str) -> list[str]:
+    found: list[str] = []
+    for line in lines:
+        key, separator, value = line.strip().partition("=")
+        if separator and key.strip() == name:
+            found.extend(value.split())
+    return found
+
+
+def _stem(unit: str) -> str:
+    stem, dot, _ = unit.rpartition(".")
+    return stem if dot else unit
+
+
+def _template_prefix(unit: str) -> str | None:
+    stem = _stem(unit)
+    prefix, separator, instance = stem.partition("@")
+    return prefix if separator and not instance else None
+
+
+def _instance_of(candidate: str, prefix: str) -> str | None:
+    before, separator, instance = _stem(candidate).partition("@")
+    return instance if separator and before == prefix and instance else None
+
+
+def _expand(target: str, origin: str, instance: str) -> str:
+    stem = _stem(origin)
+    prefix = stem.partition("@")[0] if "@" in stem else stem
+    pieces: list[str] = []
+    at = 0
+    while at < len(target):
+        if target[at] != "%":
+            pieces.append(target[at])
+            at += 1
+            continue
+        if at + 1 == len(target):
+            raise ValueError(f"{origin}: unsupported percent specifier %")
+        kind = target[at + 1]
+        if kind == "%":
+            pieces.append("%")
+        elif kind == "N":
+            pieces.append(stem)
+        elif kind == "i":
+            pieces.append(instance)
+        elif kind == "p":
+            pieces.append(prefix)
+        else:
+            raise ValueError(f"{origin}: unsupported percent specifier %{kind}")
+        at += 2
+    return "".join(pieces)
+
+
+def _validate_specifiers(target: str, origin: str) -> None:
+    at = 0
+    while at < len(target):
+        if target[at] != "%":
+            at += 1
+            continue
+        if at + 1 == len(target) or target[at + 1] not in "%Nip":
+            kind = "" if at + 1 == len(target) else target[at + 1]
+            raise ValueError(f"{origin}: unsupported percent specifier %{kind}")
+        at += 2
+
+
+def _timer_targets(units: Mapping[str, Sequence[str]], enabled: Sequence[str]) -> list[str]:
+    targets: list[str] = []
+    for unit, lines in units.items():
+        if not unit.endswith(".timer"):
+            continue
+        values = _directive(lines, "Unit")
+        prefix = _template_prefix(unit)
+        if prefix is None:
+            for value in values:
+                try:
+                    targets.append(_expand(value, unit, ""))
+                except ValueError:
+                    continue
+            continue
+        instances = {instance for name in enabled if (instance := _instance_of(name, prefix)) is not None}
+        for instance in instances:
+            origin = unit.replace("@.", f"@{instance}.", 1)
+            for value in values:
+                try:
+                    targets.append(_expand(value, origin, instance))
+                except ValueError:
+                    continue
+    return targets
+
+
+def pinged_checks(units: Mapping[str, Sequence[str]], enabled: Iterable[str]) -> dict[str, set[str]]:
+    """The healthcheck slugs each unit file pings through `OnSuccess=`, by originating unit file."""
+    enabled_names = list(enabled)
+    timer_targets = _timer_targets(units, enabled_names)
+    found: dict[str, set[str]] = {}
+    for unit, lines in units.items():
+        targets = _directive(lines, "OnSuccess")
+        if not targets:
+            continue
+        prefix = _template_prefix(unit)
+        origins: list[tuple[str, str]] = []
+        if prefix is not None:
+            suffix = unit[len(_stem(unit)) :]
+            instances = {instance for name in enabled_names if (instance := _instance_of(name, prefix)) is not None}
+            instances.update(
+                instance for target in timer_targets if (instance := _instance_of(target, prefix)) is not None
+            )
+            origins.extend((f"{prefix}@{instance}{suffix}", instance) for instance in sorted(instances))
+        else:
+            stem = _stem(unit)
+            instance = stem.partition("@")[2] if "@" in stem else ""
+            origins.append((unit, instance))
+        for origin, _ in origins or [(unit, "")]:
+            for target in targets:
+                _validate_specifiers(target, origin)
+        for origin, instance in origins:
+            for target in targets:
+                expanded = _expand(target, origin, instance)
+                match = re.fullmatch(r"healthchecks-ok@(.+)\.service", expanded)
+                if match:
+                    found.setdefault(unit, set()).add(match[1])
+    return found
