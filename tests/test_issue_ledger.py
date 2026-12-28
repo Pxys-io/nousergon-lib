@@ -741,3 +741,49 @@ def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
     assert second["books"].state == "attention"
     assert ledger.items() == {"a#1": ("in progress", None, None)}
     assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
+
+
+def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_and_one_closed_as_not_planned_stays_expected() -> None:
+    week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\nstarts: 2026-12-01T13:00:00Z\n"}
+    old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)), "description": ""}
+    other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
+
+    def issue(repo: str, number: int, milestone: dict[str, Any], *, state: str = "open", reason: str | None = None,
+              parent: str | None = "plans/issues/9") -> dict[str, Any]:
+        return {"node_id": f"I_{repo}{number}", "number": number, "title": f"{repo} {number}", "milestone": milestone,
+                "state": state, "state_reason": reason, "repository_url": f"https://api.github.com/repos/example/{repo}",
+                "body": "", "user": {"login": "ann"}, "author_association": "MEMBER",
+                "html_url": f"https://github.com/example/{repo}/issues/{number}", "labels": [], "created_at": iso(T0),
+                "updated_at": iso(T0), "closed_at": iso(T0) if state == "closed" else None, "closed_by": None,
+                "assignees": [], "sub_issues_summary": {"total": 0, "completed": 0},
+                "parent_issue_url": f"https://api.github.com/repos/example/{parent}" if parent else None}
+
+    put = lambda title, hours: {"event": "milestoned", "created_at": iso(T0 + timedelta(hours=hours)), "milestone": {"title": title}}  # noqa: E731
+    members = {
+        "Week 2026-12-28": [issue("a", 1, week, state="closed", reason="completed"),
+                            issue("b", 2, week, state="closed", reason="not_planned"),
+                            issue("a", 3, week, parent="a/issues/7"),
+                            issue("a", 4, {"title": "Week 2026-12-28x"})],
+        "Week 2026-12-21": [issue("a", 5, old)]}
+    timelines = {"a#1": [put("Week 2026-12-28", 0)], "b#2": [put("Week 2026-12-28", 0)],
+                 # Put on before the start, taken off and put on again after it: added.
+                 "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": []}
+
+    class Stub:
+        def pages(self, path: str) -> Iterator[dict[str, Any]]:
+            if path.startswith("/repos/example/plans/milestones"):
+                yield from (week, old, other)
+            elif found := re.search(r"milestone%3A%22([^%]+(?:%20[^%]+)*)%22", path):
+                yield from members[urllib.parse.unquote(found[1])]
+            elif found := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
+                yield from timelines[f"{found[1]}#{found[2]}"]
+
+    settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        rows = issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+    seen = {row["item"]: (row["milestone"], row["track"], row["state"], row["added"]) for row in rows}
+    assert seen == {"a#1": ("Week 2026-12-28", "plans#9", "finished", False),
+                    "b#2": ("Week 2026-12-28", "plans#9", "not planned", False),
+                    "a#3": ("Week 2026-12-28", None, "open", True),
+                    "a#5": ("Week 2026-12-21", "plans#9", "open", False)}
+    assert rows[0]["starts"] == "2026-12-01T13:00:00+00:00"

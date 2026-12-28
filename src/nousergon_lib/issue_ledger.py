@@ -210,6 +210,10 @@ class Settings(BaseModel):
     #: leaves out has no rank.
     priorities: str | None = None
     quiet_hours: int = Field(gt=0)
+    #: The title that names a week's plan: every milestone whose title starts with it, in any repository, is one. An
+    #: issue on it is expected; one put on it after the plan starts is added. A milestone's description gives the start
+    #: as a line ``starts: <ISO time>``; without one, the plan starts when the milestone was made.
+    cycle_prefix: str | None = None
     #: A track with more open items than this has to choose. It is shown, and stops nothing.
     track_items: int = Field(default=15, gt=0)
     #: Queries for the claims in work queues of the same database. Each gives repo (owner/name), number, owner, since.
@@ -862,6 +866,60 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
+_STARTS = re.compile(r"^starts:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
+
+
+#: How many plans are kept: this week's and the one before, so a finished week's score stays to be read.
+CYCLES_KEPT = 2
+
+
+def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[dict[str, object]]:
+    """Every issue on the newest weeks' plans, one row each: where it stands and whether it was added.
+
+    A plan is a milestone of the track repository whose title starts with ``cycle_prefix``; the same title in another
+    repository holds that repository's issues of the plan. An issue is added when the newest time it was put on the
+    milestone (its timeline's ``milestoned`` event) is after the plan starts. Finished means closed as completed; one
+    closed as not planned stays expected and unfinished. The track is the issue's parent when that is a track issue.
+    """
+    if not settings.cycle_prefix:
+        return []
+    plans = sorted((one for one in github.pages(
+        f"/repos/{settings.org}/{settings.track_repository}/milestones?state=all&per_page=100")
+        if cast("str", one.get("title") or "").startswith(settings.cycle_prefix)),
+        key=lambda one: cast("str", one.get("created_at") or ""), reverse=True)[:CYCLES_KEPT]
+    starts: dict[str, datetime | None] = {}
+    for one in plans:
+        given = _STARTS.search(cast("str | None", one.get("description")) or "")
+        starts[cast("str", one["title"])] = (_time(given[1]) if given else None) or _time(one.get("created_at"))
+
+    def members(title: str) -> list[Json]:
+        query = urllib.parse.quote(f'org:{settings.org} is:issue milestone:"{title}"')
+        return [one for one in github.pages(f"/search/issues?q={query}&per_page=100")
+                if _json(one.get("milestone")).get("title") == title]
+
+    found = [payload for title in starts for payload in members(title)]
+
+    def row(payload: Json) -> dict[str, object]:
+        one = thing(payload)
+        title = cast("str", _json(payload.get("milestone"))["title"])
+        start = starts[title]
+        put = [at for event in github.pages(f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100")
+               if event.get("event") == "milestoned" and _json(event.get("milestone")).get("title") == title
+               and (at := _time(event.get("created_at")))]
+        on = max(put, default=None)
+        parent = one.parent if one.parent and one.parent.repo.partition("/")[2] == settings.track_repository else None
+        return {"table": "cycle", "milestone": title, "starts": start.isoformat() if start else None,
+                "due": one.due, "item": str(one.key), "title": one.title, "url": one.url,
+                "track": str(parent) if parent else None,
+                "state": "open" if one.is_open else "not planned" if one.not_planned else "finished",
+                "closed_at": one.closed.astimezone(timezone.utc).isoformat() if one.closed else None,
+                "milestoned_at": on.astimezone(timezone.utc).isoformat() if on else None,
+                # Put on before the start, or when the timeline can't say: expected, so the score is never flattered.
+                "added": bool(on and start and on > start)}
+
+    return sorted(pool.map(row, found), key=lambda one: (str(one["starts"]), str(one["item"])), reverse=True)
+
+
 def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
     """Every pull request merged in the 24 hours before ``now``, newest first."""
     since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1089,6 +1147,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
                                  archived=archived)
         tracks = read_tracks(github, settings, now, pool)
+        week = cycle(github, settings, pool)
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
     broken: list[str] = []
@@ -1110,6 +1169,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows, settings, now, ranks), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    if settings.cycle_prefix:
+        store_rows(check_id, week, bucket=bucket, now=now, publish=publish, name="cycle")
     detail = f"does not balance: {', '.join(wrong[:NAMED])}" + (f" and {len(wrong) - NAMED} more" if len(wrong) > NAMED else "")
     ended = datetime.now(timezone.utc)
     return [
