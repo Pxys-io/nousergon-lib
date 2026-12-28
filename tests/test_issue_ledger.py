@@ -767,7 +767,9 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                             issue("a", 3, week, parent="a/issues/7"),
                             issue("a", 4, {"title": "Week 2026-12-28x"}),
                             issue("a", 6, week, parent="plans/issues/8"),
-                            issue("a", 7, week, state="closed", parent="a/issues/70")],
+                            issue("a", 7, week, state="closed", parent="a/issues/70"),
+                            # The search gives a#1 again on a later page: still one row.
+                            issue("a", 1, week, state="closed", reason="completed")],
         "Week 2026-12-21": [issue("a", 5, old)]}
     timelines = {"a#1": [put("Week 2026-12-28", 0)], "b#2": [put("Week 2026-12-28", 0)],
                  # Put on before the start, taken off and put on again after it: added.
@@ -796,6 +798,7 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
     with issue_ledger.ThreadPoolExecutor(2) as pool:
         rows = issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
     seen = {row["item"]: (row["milestone"], row["track"], row["state"], row["added"]) for row in rows}
+    assert len(rows) == len(seen)
     assert seen == {"a#1": ("Week 2026-12-28", "plans#9", "finished", False),
                     "b#2": ("Week 2026-12-28", "plans#9", "not planned", False),
                     "a#3": ("Week 2026-12-28", None, "open", True),
@@ -833,6 +836,10 @@ def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_coun
     "starts: 2026-02-30T09:00:00Z", "starts: soon"])
 def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
     assert issue_ledger._starts(description) is None  # noqa: SLF001
+
+
+def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
+    assert issue_ledger._starts("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)  # noqa: SLF001
 
 
 def test_a_plan_start_is_read_in_any_line_ending() -> None:

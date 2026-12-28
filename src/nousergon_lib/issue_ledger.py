@@ -247,7 +247,7 @@ def _json(value: object) -> Json:
 
 
 def _time(value: object) -> datetime | None:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
+    return datetime.fromisoformat(value.upper().replace("Z", "+00:00")) if isinstance(value, str) else None
 
 
 def as_date(text: str | None) -> date | None:
@@ -875,8 +875,8 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
-#: An RFC 3339 time, as GitHub writes them: seconds, and a zone that is Z or a real offset.
-_RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
+#: An RFC 3339 time: seconds, and a zone that is Z or a real offset; T and Z may be lower case (RFC 3339 § 5.6).
+_RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.IGNORECASE)
 
 
 def _starts(description: str) -> datetime | None:
@@ -891,7 +891,7 @@ def _starts(description: str) -> datetime | None:
             if not _RFC3339.fullmatch(value):
                 return None
             try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+                return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
             except ValueError:  # a date that does not exist, such as 30 February
                 return None
     return None
@@ -930,7 +930,8 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
         return [one for one in github.pages(f"/search/issues?q={query}&per_page=100")
                 if _json(one.get("milestone")).get("title") == title]
 
-    found = [payload for title in starts for payload in members(title)]
+    # A search can repeat an issue across its pages while results change: each issue is one row.
+    found = list({thing(payload).key: payload for title in starts for payload in members(title)}.values())
     seen: dict[Key, Thing | None] = {}
 
     def track_of(one: Thing) -> Key | None:
