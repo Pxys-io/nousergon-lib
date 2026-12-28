@@ -45,3 +45,23 @@ description = "An EC2 instance id; in a test, write one that starts with i-01234
 regex = '''\bi-[0-9a-f]{17}\b'''
 [[rules.allowlists]]
 regexes = ['''^i-0123456789abcdef''']
+
+# An invented account number is one digit repeated, starts with 1234567, or is zeros and up to three digits.
+[[rules]]
+id = "account-number"
+description = "An account number; in a test, write one that starts with 1234567, such as U1234567"
+# The form that Interactive Brokers uses, or any number of 7 to 11 digits that follows the word account.
+# Any other long number is ordinary text: a size in bytes, a time, a number that a public register gave.
+regex = '''(?:^|[^A-Za-z0-9])(DU\d{6,8}|U\d{7,8})(?:[^A-Za-z0-9]|$)|(?i:account|acct)s?(?i:[ _-]?(?:number|num|no|nr|id))?[\s"'`:=(\[#.]{1,6}(?:is )?([A-Za-z]{0,3}\d{7,11}|\d{3,4}-\d{4,8})(?:[^A-Za-z0-9.-]|[.-](?:\s|$)|$)'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''(?:^|[^0-9])(?:0+\d{0,3}|1+|2+|3+|4+|5+|6+|7+|8+|9+|1234567\d*|1234-5678)[^0-9]*$''']
+
+[[rules]]
+id = "money-amount"
+description = "An amount of money of 100 or more; in a test, write one digit and zeros, such as $5,000"
+# Not in thousands, millions or billions written with a letter, which is how a company's size is given.
+regex = '''(?:\$ ?|\b(?:USD|SEK|EUR|GBP) ?)([1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)?(?:[^A-Za-z0-9,.]|[,.](?:\D|$)|$)|(?:^|[^A-Za-z0-9.,$-])([1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d+)? ?(?:USD|SEK|EUR|GBP)\b'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''(?:^|[^0-9.,])[1-9][0,]*(?:\.0+)?(?:[^0-9]*)$''']

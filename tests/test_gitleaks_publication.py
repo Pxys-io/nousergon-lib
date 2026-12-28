@@ -13,13 +13,13 @@ ACCOUNT = "71234567" + "8901"
 
 
 def _found(line: str) -> set[str]:
-    """As gitleaks judges it: a match counts unless an allowlist matches its secret."""
+    """As gitleaks judges it: a match counts unless an allowlist matches its secret, or the whole match if it says so."""
     return {
         rule["id"]
         for rule in CONFIG["rules"]
         for match in re.finditer(rule["regex"], line)
         if not any(
-            re.search(allowed, match[rule.get("secretGroup", 0)])
+            re.search(allowed, match[0 if allowlist.get("regexTarget") == "match" else rule.get("secretGroup", 0)])
             for allowlist in [*rule.get("allowlists", []),
                               *(one for one in CONFIG["allowlists"] if rule["id"] in one["targetRules"])]
             for allowed in allowlist["regexes"]
@@ -41,6 +41,13 @@ def _found(line: str) -> set[str]:
         (f"docker pull {ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/x", "aws-account-id"),
         (f"s3://logs-{ACCOUNT}/x", "aws-account-id"),
         ("host = i-" + "0a1b2c3d4e5f60718", "ec2-instance-id"),
+        ("moved from U" + "7654321 today", "account-number"),
+        ('"account_id": "' + '76543210"', "account-number"),
+        ("Account number: X" + "76543210", "account-number"),
+        ("ib_account=" + "7654-3210", "account-number"),
+        ("the interest was $" + "474.19 in May", "money-amount"),
+        ("fee: 12" + ",345 SEK", "money-amount"),
+        ("cash,USD " + "1500.25", "money-amount"),
     ],
 )
 def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) -> None:
@@ -52,7 +59,12 @@ def test_a_private_fact_in_a_public_repository_is_found(line: str, rule: str) ->
     ["nousergon-lib#12", "nousergon/krepis#12", "mnemon-I12", "example-repo#12", "issue #12", "queue#12",
      "some-org/their-repo#12", "https://github.com/some-org/their-repo/pull/12", "arn:aws:iam::123456789012:role/x",
      "202612250844", "volume: 134047000000", "00000000-0000-4000-8000-000000000001",
-     "0.712345678901", "/runs/1/job/712345678901", "i-0123456789abcdef0"],
+     "0.712345678901", "/runs/1/job/712345678901", "i-0123456789abcdef0",
+     # Invented accounts, and long numbers that are something else
+     "U1234567", "account: 12345678", "ACCOUNT=000000000", "memory: 104857600", "CIK 1067983", "accounts for 2027",
+     # Invented and small amounts, a company's size, and a variable
+     "$5,000", "$100.00 a month", "1,000 USD", "$19 a month", "a market value of $250B", "echo $HOME",
+     "width: 640"],
 )
 def test_a_public_reference_and_a_sample_id_are_not(line: str) -> None:
     assert _found(line) == set()
