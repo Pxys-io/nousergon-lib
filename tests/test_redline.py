@@ -569,6 +569,8 @@ def test_a_new_delete_still_stops() -> None:
     assert lines(change("scripts/a.py", "client.delete_object(", ""),
                  change("scripts/b.py", "", "client.delete_object(")) == [4]
     assert lines(change("scripts/x.py", "s3.delete_object(Bucket=a)", "s3.delete_object(Bucket=b)")) == [4]
+    call = "client.delete_object(Bucket=b)"
+    assert lines(change("src/x.py", "// " + call, call, "renamed", old_path="src/x.ts")) == [4]
 
 
 def test_a_word_in_a_node_test_is_no_skipped_check() -> None:
@@ -576,10 +578,26 @@ def test_a_word_in_a_node_test_is_no_skipped_check() -> None:
     assert lines(change("test/x.test.ts", "", line, status="added")) == []
     assert lines(change("test/x.test.ts", "", line)) == []
     assert lines(change("src/x.ts", "", line)) == [3]
+    for added in ('const msg = "skip: none";', "const msg = 'it.skip(';",
+                  'const command = "npm test || true";', "run(); // test.only("):
+        assert lines(change("test/x.test.ts", added=added)) == []
+
+
+@pytest.mark.parametrize("suffix", ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"])
+def test_a_commented_or_moved_node_skip_is_ordinary(suffix: str) -> None:
+    path = f"test/x.test.{suffix}"
+    marker = 'it.skip("example", fn)'
+    assert lines(change(path, added="// " + marker)) == []
+    assert lines(change(path, added=marker, status="added")) == []
+    assert lines(change(path, marker, "  " + marker)) == []
+    moved = [change(path, removed=marker), change("test/y.test.ts", added=marker)]
+    assert lines(*moved) == []
+    assert lines(*moved, change("test/z.test.ts", added=marker)) == [3]
 
 
 def test_a_skipped_node_test_is_red_line_3() -> None:
-    for added in ("it.skip(", "test.only(", "describe.todo(", "{ skip: true }"):
+    for added in ("it.skip(", "test.only(", "describe.todo(", "{ skip: true }", "suite.only(",
+                  'test("example", { todo: true }, fn)', "  only: true,"):
         assert lines(change("test/x.test.ts", "", added)) == [3]
 
 

@@ -50,6 +50,7 @@ RED_LINES = {
     5: "raising a budget or spend limit",
 }
 
+_NODE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 DOC_SUFFIXES = (".md", ".rst")
 #: Templates and scripts where an added ARN, action or principal is an access grant.
 TEMPLATE_SUFFIXES = (".yaml", ".yml", ".tf", ".hcl", ".json", ".sh", ".template")
@@ -115,7 +116,7 @@ class Change:
 
 def _comment_prefixes(path: str) -> tuple[str, ...]:
     suffix = PurePosixPath(path).suffix.lower()
-    if suffix in (".js", ".ts", ".tsx", ".go", ".java", ".jsonc"):
+    if suffix in _NODE_SUFFIXES or suffix in (".go", ".java", ".jsonc"):
         return ("//", "/*", "*")
     if suffix == ".sql":
         return ("--",)
@@ -177,6 +178,10 @@ def is_test(path: str) -> bool:
     p = PurePosixPath(path)
     return "tests" in p.parts[:-1] or p.parts[:1] == ("test",) and len(p.parts) > 1 or p.name == "conftest.py" \
         or re.fullmatch(r"test_.*|.*_test\.py|.+\.(?:test|spec)\.[cm]?[jt]sx?", p.name) is not None
+
+
+def _is_node_test(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _NODE_SUFFIXES and is_test(path)
 
 
 def is_doc(path: str) -> bool:
@@ -420,10 +425,10 @@ def _template_findings(c: Change) -> list[Finding]:
 _WRITE_SCOPE = re.compile(r"^\s*(?:permissions\s*:\s*write-all|[a-z-]+\s*:\s*write)\s*$")
 _SECRET = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)|secrets\s*:\s*inherit")
 _SKIPS_TEST = re.compile(r"pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\(|unittest\.skip")
+_NODE_STRING_OR_COMMENT = re.compile(r"""(['"`])(?:\\.|(?!\1)[^\\])*\1|//.*|/\*.*?(?:\*/|$)""")
 _SKIPS_NODE_TEST = re.compile(
     r"\b(?:it|test|describe|suite)\s*\.\s*(?:skip|only|todo)\b"
-    r"|\b(?:skip|only|todo)\s*:")
-_NODE_TEST_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+    r"|(?:^|[{,])\s*(?:skip|only|todo)\s*:")
 _DEF = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+(\w+)")
 _LOOSEN = re.compile(
     rf"{_SKIPS_TEST.pattern}|--no-verify\b|--exit-zero\b"
@@ -828,15 +833,21 @@ def exemptions(c: Change, added: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _loosening_lines(path: str, lines: list[str]) -> list[str]:
+    if _is_node_test(path):
+        return [ln for ln in lines if _SKIPS_NODE_TEST.search(_NODE_STRING_OR_COMMENT.sub(" ", ln))]
+    return [ln for ln in lines if _LOOSEN.search(ln)]
+
+
 def _loosening(c: Change, added: list[str]) -> list[str]:
     """The added lines that skip or ignore a check. A skip in a Python or Node test that the same change adds
     takes nothing away; one in a fixture, helper or `conftest.py` can reach tests that were there before."""
-    hits = [a for a in added if _LOOSEN.search(a)]
+    hits = _loosening_lines(c.path, added)
     name = PurePosixPath(c.path).name
     if not is_test(c.path):
         return hits
-    if PurePosixPath(c.path).suffix.lower() in _NODE_TEST_SUFFIXES:
-        return [] if c.status == "added" else [a for a in added if _SKIPS_NODE_TEST.search(a)]
+    if _is_node_test(c.path):
+        return [] if c.status == "added" else hits
     if not name.endswith(".py") or name == "conftest.py":
         return hits
     if c.status == "added":
@@ -1070,8 +1081,8 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
     scope = Scope.of(repo, policy, authority)
     # Each removed line offsets one identical addition anywhere in this commit.
     removed_loosen = Counter(
-        line.strip() for c in changes if not is_doc(c.old_path or c.path)
-        for line in code_lines(c.old_path or c.path, c.removed) if _LOOSEN.search(line)
+        line.strip() for c in changes if not is_doc(path := c.old_path or c.path)
+        for line in _loosening_lines(path, code_lines(path, c.removed))
     )
     for c in changes:
         found, names, content = _actual(c, scope)
@@ -1083,7 +1094,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         if not is_test(c.path):
             added_dels = [line for line in acting_lines(c.path, c.added) if _DELETE.search(line)]
             removed_dels = Counter(
-                tail for line in acting_lines(c.path, c.removed) if (tail := _delete_tail(line)))
+                tail for line in acting_lines(c.old_path or c.path, c.removed) if (tail := _delete_tail(line)))
             dels = [line.strip() for line in _not_readded(added_dels, removed_dels, _delete_tail, consume=True)]
             if dels:
                 out.append(Finding(4, c.path, "irreversible-delete", dels[0]))
@@ -1098,7 +1109,7 @@ def classify(repo: str, changes: list[Change], policy: RedLinePolicy, *, authori
         loose = list(_not_readded(
             loosens, removed_loosen, str.strip, consume=True
         ))
-        if c.status != "added":
+        if c.status != "added" and not _is_node_test(c.path):
             loose.extend(a for a in added if _SWALLOW.search(a) and ("workflow" in names or _CHECK_CMD.search(a)))
         if loose:
             out.append(Finding(3, c.path, "check-skipped", loose[0].strip()))
