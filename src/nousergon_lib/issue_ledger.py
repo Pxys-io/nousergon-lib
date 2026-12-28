@@ -176,11 +176,14 @@ INSERT = """INSERT INTO nousergon.issue_move
    run_id)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
 #: Every move of each item that moved within a span, or that is on the plan: the path that the console shows for it.
-PATHS = """SELECT repo, number, seq, from_state, to_state, waits_for, owner, evidence, pulls, at
-FROM nousergon.issue_move m
-WHERE item IN (SELECT item FROM nousergon.issue_move WHERE at >= %s)
-   OR (repo, number) IN (SELECT * FROM unnest(%s::text[], %s::integer[]))
-ORDER BY repo, number, seq"""
+#: Each item's whole path is chosen by its permanent id and keyed by where it is now, so a move made before the issue
+#: was transferred stays in the path under the key the plan's rows use.
+PATHS = """WITH place AS (SELECT DISTINCT ON (item) item, repo, number FROM nousergon.issue_move ORDER BY item, seq DESC)
+SELECT p.repo, p.number, m.seq, m.from_state, m.to_state, m.waits_for, m.owner, m.evidence, m.pulls, m.at
+FROM nousergon.issue_move m JOIN place p USING (item)
+WHERE m.item IN (SELECT item FROM nousergon.issue_move WHERE at >= %s)
+   OR (p.repo, p.number) IN (SELECT * FROM unnest(%s::text[], %s::integer[]))
+ORDER BY p.repo, p.number, m.seq"""
 #: How far back a moved item keeps its path in ``paths.json``.
 PATH_DAYS = 30
 #: Items whose rows do not form one chain from the pool.
@@ -920,7 +923,7 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
 
 
 def paths(moves: Iterable[tuple[object, ...]]) -> list[dict[str, object]]:
-    """Each move of ``PATHS`` as a row of ``paths.json``, keyed as the plan's rows key their items."""
+    """Each move of ``PATHS`` as a row of ``paths.json``, keyed by where its item is now, as the plan's rows key it."""
     return [{"table": "move", "item": str(Key(cast("str", repo), cast("int", number))), "seq": seq, "from": was,
              "to": to, "waits_for": waits, "owner": owner, "evidence": evidence, "pulls": list(cast("list[str]", pulls)),
              "at": cast("datetime", at).astimezone(timezone.utc).isoformat()}

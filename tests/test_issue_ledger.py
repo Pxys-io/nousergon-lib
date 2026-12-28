@@ -234,6 +234,9 @@ def test_an_issue_moved_out_of_a_repository_just_before_its_archive_starts_again
         assert ledger.run()["books"].state == "ok"
         assert ledger.items() == {"b#9": ("in progress", None, None)}
     assert ledger.ask("SELECT count(DISTINCT item), count(*) FILTER (WHERE to_state = 'dropped') FROM nousergon.issue_move") == [(1, 0)]
+    # Its path keeps the moves made before the transfer, under the key it has now.
+    assert {row["item"] for row in world.paths[-1]} == {"b#9"}
+    assert [row["seq"] for row in world.paths[-1]] == list(range(1, len(world.paths[-1]) + 1))
 
 
 def test_an_issue_whose_only_pull_request_was_abandoned_long_ago_is_lost(world: World, ledger: Ledger) -> None:
