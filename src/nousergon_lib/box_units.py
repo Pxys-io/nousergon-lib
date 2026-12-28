@@ -46,6 +46,15 @@ A selection is a ``collect_list`` entry whose ``include`` filters match on the u
 ``"(_SYSTEMD_)?UNIT":"(example-|other)``. An entry with ``units`` is none: journalctl settles those patterns when the agent
 starts, and a unit whose first line comes later is left out. Nor is one with ``matches``, which sends chosen lines only.
 
+With ``cpu``, a fourth, ``unit-cpu``, is ``attention`` when one service used more CPU in the last hour than the config
+allows, unless ``exempt`` names it::
+
+    cpu: {seconds_per_hour: 1800, exempt: ["example-builder*"]}
+
+Each run compares systemd's ``CPUUsageNSec`` with the last ``units.json`` and keeps the readings of one hour there, with
+the five highest in ``cpu_last_hour``. The counter starts again with each start of a unit, so of a unit that ran several
+times between two readings only the last run counts: the figure can be too low, never too high.
+
 Command lines, environments and unit text are never printed or stored: one JSON line per
 step names only a count and a state.
 """
@@ -63,12 +72,14 @@ import re
 import shlex
 import stat
 import sys
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from nousergon_lib import rehearsal
 from nousergon_lib.check_settings import CheckSettings
@@ -103,6 +114,9 @@ MEMINFO = Path("/proc/meminfo")
 Kind = Literal["service", "timer", "slice"]
 Nonempty = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 USEC = 1_000_000
+HOUR = timedelta(hours=1)
+#: How many services ``cpu_last_hour`` names.
+TOP = 5
 
 
 class _Timer(BaseModel):
@@ -117,6 +131,16 @@ class _Timer(BaseModel):
 _TIMERS = TypeAdapter(list[_Timer])
 
 
+class CpuLimit(BaseModel):
+    """How much CPU one service may use in an hour."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    seconds_per_hour: Annotated[float, Field(gt=0, allow_inf_nan=False)]
+    #: ``fnmatch`` patterns of services whose work is heavy on purpose, such as agents and builds.
+    exempt: list[Nonempty] = Field(default_factory=list)
+
+
 class Config(CheckSettings):
     """The operator's config file."""
 
@@ -127,6 +151,8 @@ class Config(CheckSettings):
     pointer_keys: list[Nonempty] = Field(default_factory=list)
     #: The log agent's own file on this host. Without it, whether a unit's lines are sent is not measured.
     log_agent_config: Annotated[Path, Field(strict=False)] | None = None
+    #: Without it no service's CPU is judged.
+    cpu: CpuLimit | None = None
 
 
 class Row(BaseModel):
@@ -165,6 +191,24 @@ class Host(BaseModel):
     mem_available_bytes: int | None
 
 
+class Reading(BaseModel):
+    """The CPU seconds each service used between the reading before and this one; those under one second are left out."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    at: Annotated[AwareDatetime, Field(strict=False)]
+    seconds: dict[str, float]
+
+
+class Used(BaseModel):
+    """One service's CPU seconds in the last hour."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    unit: str
+    seconds: float
+
+
 class Document(BaseModel):
     """One snapshot: when it was taken, the host's own figures and one row per unit, by name."""
 
@@ -173,9 +217,16 @@ class Document(BaseModel):
     generated_utc: str
     host: Host
     rows: list[Row]
+    cpu_last_hour: list[Used] = Field(default_factory=list)
+    cpu_readings: list[Reading] = Field(default_factory=list)
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
 
 
 class _S3(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...  # noqa: N803
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803
 
 
@@ -469,6 +520,55 @@ def _logs_measurement(agent_config: Path, document: Document, complete: bool, no
                        condition="unit_logs" if state == "attention" else None)
 
 
+def _cpu_reading(document: Document, last: Document, now: datetime) -> Reading:
+    """What each service used since the last document. Another run than the last one's began after it, so it counts whole."""
+    before = {row.unit: row for row in last.rows}
+    seconds: dict[str, float] = {}
+    for row in document.rows:
+        if row.kind != "service" or row.cpu_seconds is None:
+            continue
+        old = before.get(row.unit)
+        same = old is not None and old.invocation_id == row.invocation_id and (old.cpu_seconds or 0) <= row.cpu_seconds
+        used = row.cpu_seconds - (old.cpu_seconds or 0) if old is not None and same else row.cpu_seconds
+        if used >= 1:
+            seconds[row.unit] = round(used, 1)
+    return Reading(at=now, seconds=seconds)
+
+
+def _cpu_measurement(limit: CpuLimit, document: Document, last: Document | None, complete: bool, now: datetime,
+                     max_age: timedelta) -> Measurement:
+    """Add this reading to ``document`` and judge the last hour. ``last`` is None on a host's first run."""
+    state: Literal["ok", "attention", "unknown"] = "ok" if complete else "unknown"
+    detail = "the first reading: nothing to compare with yet" if complete else "systemd did not answer every unit"
+    if last is not None:
+        # A reading covers the time before it, so the one an hour ago is out, also when a timer runs a little early.
+        kept = [reading for reading in last.cpu_readings if now - reading.at < HOUR - max_age / 2]
+        document.cpu_readings = [*kept, _cpu_reading(document, last, now)]
+        used: Counter[str] = Counter()
+        for reading in document.cpu_readings:
+            used.update(reading.seconds)
+        document.cpu_last_hour = [Used(unit=unit, seconds=round(seconds, 1)) for unit, seconds in used.most_common(TOP)]
+        over = [f"{unit} used {seconds:.0f} s of CPU in the last hour" for unit, seconds in used.most_common()
+                if seconds > limit.seconds_per_hour and not any(fnmatchcase(unit, pattern) for pattern in limit.exempt)]
+        if over:
+            state, detail = "attention", f"{'; '.join(over)}; the limit is {limit.seconds_per_hour:g} s"
+        elif complete:
+            detail = f"no service used over {limit.seconds_per_hour:g} s of CPU in the last hour"
+    return Measurement(key="unit-cpu", state=state, detail=detail, observed_at=now, max_age=max_age, final_at=now,
+                       condition="unit_cpu" if state == "attention" else None)
+
+
+def _last_document(s3: _S3, bucket: str, key: str) -> Document | None:
+    """The document of the run before, or None when there is none yet. Any other failure raises."""
+    try:
+        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    except Exception as exc:
+        if type(exc).__name__ == "NoSuchKey":  # botocore makes this class at run time
+            return None
+        raise
+    return Document.model_validate_json(body)
+
+
 def read_units(config: Config, now: datetime) -> tuple[Document, Measurement, Measurement]:
     """One snapshot, its completeness verdict and the credential verdict; a missing block never looks healthy."""
     host = _host()
@@ -504,18 +604,27 @@ def _log(step: str, **fields: object) -> None:
 def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
     """Read once, log it, and publish the document with ``publish``; else print it."""
     document, measured, secrets = read_units(config, now)
-    _log("read", state=measured.state, units=len(document.rows), unit_secrets=secrets.state)
-    if publish:
-        key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/units.json", rehearsal.rehearsal_token())
-        _ = cast("_S3", importlib.import_module("boto3").client("s3")).put_object(
-            Bucket=config.bucket, Key=key, Body=document.model_dump_json().encode(), ContentType="application/json")
+    found = [measured, secrets]
+    complete, max_age = measured.state == "ok", timedelta(minutes=config.cadence_minutes)
+    key = rehearsal.namespaced_key(f"{CHECKS_PREFIX}{config.check_id}/units.json", rehearsal.rehearsal_token())
+    s3 = cast("_S3", importlib.import_module("boto3").client("s3")) if publish or config.cpu else None
+    if config.log_agent_config is not None:
+        found.append(_logs_measurement(config.log_agent_config, document, complete, now, max_age))
+    if config.cpu is not None and s3 is not None:
+        try:
+            last = _last_document(s3, config.bucket, key)
+        except Exception as exc:  # noqa: BLE001 - the units' own state is still published
+            found.append(Measurement(key="unit-cpu", state="unknown", observed_at=now, max_age=max_age, final_at=now,
+                                     detail=f"the last reading could not be read: {failure_location(exc)}"))
+        else:
+            found.append(_cpu_measurement(config.cpu, document, last, complete, now, max_age))
+    _log("read", units=len(document.rows), states={item.key: item.state for item in found})
+    if publish and s3 is not None:
+        _ = s3.put_object(Bucket=config.bucket, Key=key, Body=document.model_dump_json().encode(), ContentType="application/json")
         _log("published", units=len(document.rows))
     else:
         print(document.model_dump_json(), flush=True)
-    if config.log_agent_config is None:
-        return [measured, secrets]
-    return [measured, secrets, _logs_measurement(config.log_agent_config, document, measured.state == "ok", now,
-                                                 timedelta(minutes=config.cadence_minutes))]
+    return found
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -527,7 +636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     return run_check(
         config.check_id, lambda: measure(config, now, publish), label="Host units",
-        expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ())),
+        expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ()),
+                  *(("unit-cpu",) if config.cpu else ())),
         bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
         publish=publish,
     )

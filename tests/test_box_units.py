@@ -7,7 +7,7 @@ import json
 import os
 import stat
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -115,6 +115,7 @@ def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.
              "cpu_seconds": 20.0, "avg_cpu_share_pct": 5.0, "last_run_seconds": None,
              "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "tasks": 3, "restarts": 0},
         ],
+        "cpu_last_hour": [], "cpu_readings": [],
     }
     assert calls == [
         ["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--type=service,timer,slice"],
@@ -242,8 +243,8 @@ def test_command_failure_is_unknown_without_command_output(
     measured = box_units.measure(CONFIG, NOW, False)
     assert measured[0].state == "unknown"
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert lines[0] == {"component": "box-units", "step": "read", "run_id": "example-run", "state": "unknown", "units": 0,
-                        "unit_secrets": "unknown"}
+    assert lines[0] == {"component": "box-units", "step": "read", "run_id": "example-run", "units": 0,
+                        "states": {"systemd-read": "unknown", "unit-secrets": "unknown"}}
     assert lines[1]["rows"] == []
 
 
@@ -457,3 +458,47 @@ def test_a_service_whose_lines_the_log_agent_leaves_out_is_a_finding(
         recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", RUNNING)
         *_, logs = box_units.measure(config, NOW, publish=False)
         assert logs.state == "unknown"
+
+
+class NoSuchKey(Exception):
+    """As botocore names it."""
+
+
+def test_a_job_that_burns_a_cpu_in_every_run_is_found_and_not_only_seen_by_hand(
+    host: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-27: an install used 40 minutes of CPU an hour in runs of 30 minutes, for three hours, and no check named it."""
+    held: dict[str, bytes] = {}
+
+    class S3:
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+            if Key not in held:
+                raise NoSuchKey
+            return {"Body": SimpleNamespace(read=lambda: held[Key])}
+
+        def put_object(self, *, Key: str, Body: bytes, **_: object) -> None:
+            held[Key] = Body
+
+    monkeypatch.setattr(box_units, "importlib", SimpleNamespace(import_module=lambda _: SimpleNamespace(client=lambda _: S3())))
+    config = box_units.Config.model_validate(CONFIG.model_dump(exclude_none=True) | {
+        "cadence_minutes": 15, "cpu": {"seconds_per_hour": 1800, "exempt": ["example-worker@*"]}})
+
+    def read(minute: int, job_run: str, job_seconds: int, worker_seconds: int) -> box_units.Measurement:
+        job = FINISHED.replace("InvocationID=", f"InvocationID={job_run}").replace("CPUUsageNSec=1", f"CPUUsageNSec={job_seconds}")
+        worker = RUNNING.replace("CPUUsageNSec=20", f"CPUUsageNSec={worker_seconds}")
+        recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", worker + "\n\n" + job)
+        *_, cpu = box_units.measure(config, NOW + timedelta(minutes=minute), publish=True)
+        _ = capsys.readouterr()
+        return cpu
+
+    # The job had used 9,000 s before the first reading, and starts again between minutes 15 and 45.
+    states = [read(*reading) for reading in (
+        (0, "a", 9000, 9000), (15, "a", 9900, 10800), (30, "b", 300, 12600), (45, "b", 1000, 14400), (60, "b", 1000, 16200), (75, "b", 1000, 18000))]
+    assert [cpu.state for cpu in states] == ["ok", "ok", "ok", "attention", "attention", "ok"]
+    assert "example-job.service used 1900 s" in states[3].detail
+    assert "worker" not in states[3].detail
+    [document] = [json.loads(body) for body in held.values()]
+    assert document["cpu_last_hour"][:2] == [{"unit": "example-worker@one.service", "seconds": 7200.0}, {"unit": "example-job.service", "seconds": 1000.0}]
+    assert len(document["cpu_readings"]) == 4
+    held[next(iter(held))] = b"{"
+    assert read(90, "b", 1000, 18000).state == "unknown"
