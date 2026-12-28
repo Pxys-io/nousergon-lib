@@ -743,7 +743,7 @@ def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
     assert ledger.ask("SELECT owner FROM console.issue_item WHERE number = 1") == [("shipru",)]
 
 
-def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_and_one_closed_as_not_planned_stays_expected() -> None:
+def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned_stays_expected_and_one_under_a_sub_goal_counts_for_its_track() -> None:
     week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\nstarts: 2026-12-01T13:00:00Z\n"}
     old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)), "description": ""}
     other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
@@ -763,11 +763,16 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_and_one_closed_
         "Week 2026-12-28": [issue("a", 1, week, state="closed", reason="completed"),
                             issue("b", 2, week, state="closed", reason="not_planned"),
                             issue("a", 3, week, parent="a/issues/7"),
-                            issue("a", 4, {"title": "Week 2026-12-28x"})],
+                            issue("a", 4, {"title": "Week 2026-12-28x"}),
+                            issue("a", 6, week, parent="plans/issues/8")],
         "Week 2026-12-21": [issue("a", 5, old)]}
     timelines = {"a#1": [put("Week 2026-12-28", 0)], "b#2": [put("Week 2026-12-28", 0)],
                  # Put on before the start, taken off and put on again after it: added.
-                 "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": []}
+                 "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": [],
+                 "a#6": [put("Week 2026-12-28", 0)]}
+    # plans#8 is a sub-goal under the track plans#9.
+    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}]},
+                 8: issue("plans", 8, {}, parent="plans/issues/9")}
 
     class Stub:
         def pages(self, path: str) -> Iterator[dict[str, Any]]:
@@ -778,6 +783,9 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_and_one_closed_
             elif found := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
                 yield from timelines[f"{found[1]}#{found[2]}"]
 
+        def one(self, key: issue_ledger.Key) -> issue_ledger.Thing | None:
+            return issue_ledger.thing(ancestors[key.number]) if key.repo == "example/plans" else None
+
     settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
     with issue_ledger.ThreadPoolExecutor(2) as pool:
         rows = issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
@@ -785,5 +793,6 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_and_one_closed_
     assert seen == {"a#1": ("Week 2026-12-28", "plans#9", "finished", False),
                     "b#2": ("Week 2026-12-28", "plans#9", "not planned", False),
                     "a#3": ("Week 2026-12-28", None, "open", True),
+                    "a#6": ("Week 2026-12-28", "plans#9", "open", False),
                     "a#5": ("Week 2026-12-21", "plans#9", "open", False)}
     assert rows[0]["starts"] == "2026-12-01T13:00:00+00:00"

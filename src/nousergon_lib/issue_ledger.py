@@ -871,6 +871,8 @@ _STARTS = re.compile(r"^starts:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
 
 #: How many plans are kept: this week's and the one before, so a finished week's score stays to be read.
 CYCLES_KEPT = 2
+#: How deep GitHub nests sub-issues.
+GITHUB_NESTING = 8
 
 
 def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[dict[str, object]]:
@@ -879,7 +881,8 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     A plan is a milestone of the track repository whose title starts with ``cycle_prefix``; the same title in another
     repository holds that repository's issues of the plan. An issue is added when the newest time it was put on the
     milestone (its timeline's ``milestoned`` event) is after the plan starts. Finished means closed as completed; one
-    closed as not planned stays expected and unfinished. The track is the issue's parent when that is a track issue.
+    closed as not planned stays expected and unfinished. The track is the issue's nearest ancestor that is a track, so
+    work grouped under a sub-goal still counts toward the track above it.
     """
     if not settings.cycle_prefix:
         return []
@@ -898,6 +901,22 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
                 if _json(one.get("milestone")).get("title") == title]
 
     found = [payload for title in starts for payload in members(title)]
+    seen: dict[Key, Thing | None] = {}
+
+    def track_of(one: Thing) -> Key | None:
+        # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk.
+        for _ in range(GITHUB_NESTING):
+            key = one.parent
+            if key is None or key.repo.partition("/")[2] != settings.track_repository:
+                return None
+            if key not in seen:
+                seen[key] = github.one(key)
+            if (up := seen[key]) is None:
+                return None
+            if is_track(up, settings):
+                return key
+            one = up
+        return None
 
     def row(payload: Json) -> dict[str, object]:
         one = thing(payload)
@@ -907,7 +926,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
                if event.get("event") == "milestoned" and _json(event.get("milestone")).get("title") == title
                and (at := _time(event.get("created_at")))]
         on = max(put, default=None)
-        parent = one.parent if one.parent and one.parent.repo.partition("/")[2] == settings.track_repository else None
+        parent = track_of(one)
         return {"table": "cycle", "milestone": title, "starts": start.isoformat() if start else None,
                 "due": one.due, "item": str(one.key), "title": one.title, "url": one.url,
                 "track": str(parent) if parent else None,
