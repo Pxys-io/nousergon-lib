@@ -745,7 +745,9 @@ def test_an_ignored_authors_pull_request_unfreezes_a_failed_record_claim(
 
 def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned_stays_expected_and_one_under_a_sub_goal_counts_for_its_track() -> None:
     week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\nstarts: 2026-12-01T13:00:00Z\n"}
-    old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)), "description": ""}
+    # A start without its zone is not a time to compare with: the plan starts when it was made.
+    old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)),
+           "description": "starts: 2026-12-21T09:00:00"}
     other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
 
     def issue(repo: str, number: int, milestone: dict[str, Any], *, state: str = "open", reason: str | None = None,
@@ -764,15 +766,18 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                             issue("b", 2, week, state="closed", reason="not_planned"),
                             issue("a", 3, week, parent="a/issues/7"),
                             issue("a", 4, {"title": "Week 2026-12-28x"}),
-                            issue("a", 6, week, parent="plans/issues/8")],
+                            issue("a", 6, week, parent="plans/issues/8"),
+                            issue("a", 7, week, state="closed", parent="a/issues/70")],
         "Week 2026-12-21": [issue("a", 5, old)]}
     timelines = {"a#1": [put("Week 2026-12-28", 0)], "b#2": [put("Week 2026-12-28", 0)],
                  # Put on before the start, taken off and put on again after it: added.
                  "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": [],
-                 "a#6": [put("Week 2026-12-28", 0)]}
+                 "a#6": [put("Week 2026-12-28", 0)], "a#7": [put("Week 2026-12-28", 0)]}
     # plans#8 is a sub-goal under the track plans#9.
     ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}]},
-                 8: issue("plans", 8, {}, parent="plans/issues/9")}
+                 8: issue("plans", 8, {}, parent="plans/issues/9"),
+                 # A sub-goal in another repository, under the track.
+                 70: issue("a", 70, {}, parent="plans/issues/9")}
 
     class Stub:
         def pages(self, path: str) -> Iterator[dict[str, Any]]:
@@ -784,7 +789,8 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                 yield from timelines[f"{found[1]}#{found[2]}"]
 
         def one(self, key: issue_ledger.Key) -> issue_ledger.Thing | None:
-            return issue_ledger.thing(ancestors[key.number]) if key.repo == "example/plans" else None
+            found = ancestors.get(key.number)  # a#7 is not shown: the walk ends there
+            return issue_ledger.thing(found) if found else None
 
     settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
     with issue_ledger.ThreadPoolExecutor(2) as pool:
@@ -794,5 +800,15 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                     "b#2": ("Week 2026-12-28", "plans#9", "not planned", False),
                     "a#3": ("Week 2026-12-28", None, "open", True),
                     "a#6": ("Week 2026-12-28", "plans#9", "open", False),
+                    # Closed with no reason given: not completed, so it stays expected and unfinished.
+                    "a#7": ("Week 2026-12-28", "plans#9", "not planned", False),
                     "a#5": ("Week 2026-12-21", "plans#9", "open", False)}
     assert rows[0]["starts"] == "2026-12-01T13:00:00+00:00"
+    assert rows[-1]["starts"] == old["created_at"].replace("Z", "+00:00")
+
+
+def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:
+    answer = {"total_count": 1001, "incomplete_results": False, "items": [{"number": 1}] * 1000}
+    github = issue_ledger.GitHub("t", read=lambda path: (answer, ""))
+    with pytest.raises(ValueError, match="1000 of its 1001"):
+        list(github.pages("/search/issues?q=x"))

@@ -609,17 +609,24 @@ class GitHub:
         self.reads: int = 0
 
     def pages(self, path: str) -> Iterator[Json]:
+        total: object = None
+        given = 0
         while path:
             page, link = self._read(path)
             self.reads += 1
             if isinstance(page, dict):  # a search, and all of it
                 found = cast("Json", page)
+                total = found.get("total_count", total)
                 page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
+            given += len(page)
             yield from cast("list[Json]", page)
             following = re.search(r'<([^>]+)>; rel="next"', link)
             path = following[1] if following else ""
+        # A search gives at most 1,000 results, and says so only by its count.
+        if isinstance(total, int) and given < total:
+            raise ValueError(f"GitHub's search gave {given} of its {total} results")
 
     def one(self, key: Key) -> Thing | None:
         """The issue or pull request, where it is now, or ``None`` when GitHub does not show it."""
@@ -866,6 +873,15 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
+def _moment(text: str) -> datetime | None:
+    """A time a person wrote, or ``None`` when it is not a full ISO time with its zone."""
+    try:
+        at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
 _STARTS = re.compile(r"^starts:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
 
 
@@ -881,7 +897,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     A plan is a milestone of the track repository whose title starts with ``cycle_prefix``; the same title in another
     repository holds that repository's issues of the plan. An issue is added when the newest time it was put on the
     milestone (its timeline's ``milestoned`` event) is after the plan starts. Finished means closed as completed; one
-    closed as not planned stays expected and unfinished. The track is the issue's nearest ancestor that is a track, so
+    closed any other way stays expected and unfinished as not planned. The track is the issue's nearest ancestor that is a track, so
     work grouped under a sub-goal still counts toward the track above it.
     """
     if not settings.cycle_prefix:
@@ -893,7 +909,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     starts: dict[str, datetime | None] = {}
     for one in plans:
         given = _STARTS.search(cast("str | None", one.get("description")) or "")
-        starts[cast("str", one["title"])] = (_time(given[1]) if given else None) or _time(one.get("created_at"))
+        starts[cast("str", one["title"])] = (_moment(given[1]) if given else None) or _time(one.get("created_at"))
 
     def members(title: str) -> list[Json]:
         query = urllib.parse.quote(f'org:{settings.org} is:issue milestone:"{title}"')
@@ -907,7 +923,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
         # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk.
         for _ in range(GITHUB_NESTING):
             key = one.parent
-            if key is None or key.repo.partition("/")[2] != settings.track_repository:
+            if key is None:
                 return None
             if key not in seen:
                 seen[key] = github.one(key)
@@ -930,7 +946,9 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
         return {"table": "cycle", "milestone": title, "starts": start.isoformat() if start else None,
                 "due": one.due, "item": str(one.key), "title": one.title, "url": one.url,
                 "track": str(parent) if parent else None,
-                "state": "open" if one.is_open else "not planned" if one.not_planned else "finished",
+                # Finished only when GitHub says completed; any other close leaves it expected and unfinished.
+                "state": "open" if one.is_open else "finished" if payload.get("state_reason") == "completed"
+                else "not planned",
                 "closed_at": one.closed.astimezone(timezone.utc).isoformat() if one.closed else None,
                 "milestoned_at": on.astimezone(timezone.utc).isoformat() if on else None,
                 # Put on before the start, or when the timeline can't say: expected, so the score is never flattered.
