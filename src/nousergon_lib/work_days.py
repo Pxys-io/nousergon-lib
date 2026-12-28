@@ -50,6 +50,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
@@ -61,7 +62,7 @@ from nousergon_lib.pg_schema import create_schema, transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
 from nousergon_lib.step_log import step_log
-from nousergon_lib.yaml_strict import load_private
+from nousergon_lib.yaml_strict import UnreadableError, load_private
 
 if TYPE_CHECKING:
     from psycopg2.extensions import cursor as Cursor  # noqa: N812
@@ -78,6 +79,8 @@ COUNTS = (
 )
 EXPECTED = ("load", "missing")
 MAX_AGE = timedelta(hours=2)
+#: The router's export files; the newest one written is read.
+EXPORT = "router-spend-*.json.gz"
 #: Dates named in a detail; the log has all of them.
 NAMED = 10
 MILLION = Decimal(1_000_000)
@@ -406,11 +409,12 @@ class _Readable(Protocol):
 def newest_export(s3: _S3, bucket: str, prefix: str) -> str:
     pages = cast("Iterable[Mapping[str, object]]", cast("_Paginator", s3.get_paginator("list_objects_v2")).paginate(
         Bucket=bucket, Prefix=prefix))
-    keys = [cast("str", item["Key"]) for page in pages for item in cast("list[Mapping[str, object]]", page.get("Contents", []))
-            if cast("str", item["Key"]).rpartition("/")[2].startswith("router-spend-")]
-    if not keys:
+    found = [(cast("datetime", item["LastModified"]), cast("str", item["Key"]))
+             for page in pages for item in cast("list[Mapping[str, object]]", page.get("Contents", []))
+             if fnmatch(cast("str", item["Key"]).rpartition("/")[2], EXPORT)]
+    if not found:
         raise RefusedError("no router-spend export under the prefix")
-    return max(keys)
+    return max(found)[1]
 
 
 class _Paginator(Protocol):
@@ -499,6 +503,12 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
     except psycopg2.Error as exc:
         why = exc.pgcode or type(exc).__name__
         return [stated("load", "unknown", f"nothing stored: {why}"), stated("missing", "unknown", f"not read: {why}")]
+    for name, days in result.kept.items():
+        if days:
+            step_log(check_id, "kept", run_id, source=name, dates=[day.isoformat() for day in days])
+    for name, days in result.missing.items():
+        if days:
+            step_log(check_id, "missing_dates", run_id, source=name, dates=[day.isoformat() for day in days])
     kept = "; ".join(f"{name} kept {_dates(days)} it no longer lists" for name, days in result.kept.items() if days)
     missing = {name: days for name, days in result.missing.items() if days}
     measured = [stated("load", "ok", f"stored {sizes}" + (f"; {kept}" if kept else ""))]
@@ -517,10 +527,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_id, publish, bucket = cast("str", args.check_id), cast("bool", args.publish), cast("str", args.bucket)
     try:
         settings = Settings.model_validate(load_private(cast("Path", args.config)))
-        _ = ZoneInfo(settings.zone)
     except ValidationError as exc:
         places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors())
         parser.error(f"the settings are not valid: {places}")
+    except (OSError, UnreadableError) as exc:
+        # Its text gives the error's type and line, never the file's content.
+        parser.error(f"the settings cannot be read: {exc if isinstance(exc, UnreadableError) else type(exc).__name__}")
+    try:
+        _ = ZoneInfo(settings.zone)
     except (KeyError, ValueError):
         parser.error("the settings name a zone that does not exist")
     now = datetime.now(timezone.utc)

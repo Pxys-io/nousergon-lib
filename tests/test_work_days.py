@@ -258,3 +258,21 @@ def test_a_dry_run_reads_every_source_and_writes_nothing(tmp_path: Path, capsys:
 def _json_block(capsys: pytest.CaptureFixture[str]) -> str:
     out = capsys.readouterr().out
     return out[out.index("{\n"):out.rindex("\n}") + 2]
+
+
+@mock_aws
+def test_the_newest_export_written_is_read_and_other_files_are_not() -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=BUCKET)
+    s3.put_object(Bucket=BUCKET, Key="ops/router/spend/2026/12/10/router-spend-a.json.gz", Body=b"older")
+    s3.put_object(Bucket=BUCKET, Key="ops/router/spend/2026/12/9/router-spend-b.json.gz", Body=b"newer")
+    s3.put_object(Bucket=BUCKET, Key="ops/router/spend/2026/12/9/router-spend-c.txt", Body=b"not an export")
+    assert work_days.newest_export(s3, BUCKET, "ops/router/spend/").endswith("router-spend-b.json.gz")
+
+
+def test_a_settings_file_that_cannot_be_read_says_so(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = tmp_path / "settings.yaml"
+    config.write_text("a: 1\na: 2\n")
+    with pytest.raises(SystemExit):
+        work_days.main(["--bucket", BUCKET, "--cadence-minutes", "1440", "--grace-minutes", "60", "--config", str(config)])
+    assert "cannot be read" in capsys.readouterr().err
