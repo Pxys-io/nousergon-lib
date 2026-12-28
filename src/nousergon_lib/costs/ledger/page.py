@@ -253,6 +253,14 @@ def page_rows(
             mtd = _paid(gross, credit, has_credit)
             good_through = good_row[THROUGH]
             through = good_through if isinstance(good_through, date) else good[0]
+            # A fallen read with no forecast takes the good day's, so the total still has a forecast.
+            # The row stays stale, and the total names it as short of today.
+            good_gross = num(good_row[FORECAST])
+            good_paid = (
+                num(good_row[PAID_FORECAST]) if (has_credit or good_row[PAID_FORECAST] is not None) else good_gross
+            )
+            if forecast is None and good_paid is not None:
+                gross_forecast, forecast = good_gross, good_paid
         row = _row(
             line_id,
             str(last[PROVIDER]),

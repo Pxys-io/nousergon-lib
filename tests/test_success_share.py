@@ -256,6 +256,17 @@ def test_a_new_component_is_not_blamed_for_the_days_before_its_first_run():
     assert {day: row.counts.due for day, row in again.items()} == {D[1]: 6, D[2]: 24, D[3]: 24}
 
 
+def test_a_journal_that_lost_a_days_first_hours_does_not_hide_the_starts_missing_in_them():
+    rows = {D[0]: Row("hourly", Counts(24, 24)), D[1]: Row("hourly", Counts(24, 12))}
+    merged = success_share.merge(rows, "hourly", {D[1]: Counts(12, 12, whole=False), D[2]: Counts(9, 9, whole=False)})
+    assert merged == {**rows, D[2]: Row("hourly", Counts(9, 9, whole=False))}
+
+
+def test_a_long_run_that_ends_well_after_the_first_reading_repairs_its_day():
+    rows = {D[0]: Row("hourly", Counts(24, 24)), D[1]: Row("hourly", Counts(24))}
+    assert success_share.merge(rows, "hourly", {D[1]: Counts(1, 1)})[D[1]].counts == Counts(1, 1)
+
+
 def test_a_changed_schedule_does_not_rewrite_the_days_of_the_old_one():
     rows = {D[0]: Row("daily", Counts(1, 1)), D[1]: Row("daily", Counts(1, 1))}
     read = {D[1]: Counts(due=24, good=1), D[2]: Counts(due=24, good=9), D[3]: Counts(due=24, good=24)}

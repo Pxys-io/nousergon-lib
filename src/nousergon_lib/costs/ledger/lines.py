@@ -395,7 +395,8 @@ def spend_document_lines(
     document: Mapping[str, object] | None, period: str, budgets: Mapping[str, LineSpec]
 ) -> list[tuple[Line, datetime]]:
     """Metered lines from a ``nousergon_lib.spend`` document: each row's last good reading of this
-    month, and when it was read. A row with no reading this month is a gap, never zero."""
+    month, and when it was read. A row with no reading this month is a gap, never zero. A line whose
+    settings state no budget carries the one the spend monitor read it against."""
     if document is None or document.get("period") != period:
         return []
     out: list[tuple[Line, datetime]] = []
@@ -419,7 +420,7 @@ def spend_document_lines(
                     key,
                     key,
                     spec.label or str(r.get("label") or key),
-                    spec.monthly_budget_usd,
+                    num(lr.get("budget_usd")) if spec.monthly_budget_usd is None else spec.monthly_budget_usd,
                     mtd,
                     None,
                     (day - day.replace(day=1)).days,

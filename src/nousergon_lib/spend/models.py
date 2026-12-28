@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nousergon_lib.check_settings import CheckSettings
+
 Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
@@ -118,14 +120,9 @@ BalanceSource = Annotated[
 ]
 
 
-class SpendConfig(_Model):
-    #: The fleet check this publishes, and the owner of ``document``: a document of another check is refused.
-    check_id: Annotated[str, Field(min_length=1)]
+class SpendConfig(_Model, CheckSettings):
     #: Bucket of the fleet check records.
     checks_bucket: Annotated[str, Field(min_length=1)]
-    #: How often the caller runs this, and how much later its record may still count as current.
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     #: Each run writes ``<document>YYYY-MM.json``.
     document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
     sources: Annotated[list[DeepInfraSource], Field(min_length=1)]
@@ -187,13 +184,10 @@ class ClaudeOAuthSource(_Model):
     login_reset_at: AwareDatetime | None = None
 
 
-class PlanConfig(_Model):
+class PlanConfig(_Model, CheckSettings):
     """One plan usage record and its fleet check, separate from dollar spend."""
 
-    check_id: Annotated[str, Field(min_length=1)]
     checks_bucket: Annotated[str, Field(min_length=1)]
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
     source: Annotated[CodexPlanSource | ClaudePlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
 

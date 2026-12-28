@@ -9,6 +9,7 @@ import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 
 from nousergon_lib.spend.models import Document, SpendConfig, SpendError
+from nousergon_lib.spend.values import code as _code
 
 
 class _Body(Protocol):
@@ -27,10 +28,6 @@ class _Stored(TypedDict):
 class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _Object: ...
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> _Stored: ...
-
-
-def _code(exc: ClientError) -> str:
-    return cast("dict[str, dict[str, str]]", exc.response).get("Error", {}).get("Code", "an unnamed error")
 
 
 class DocumentStore:

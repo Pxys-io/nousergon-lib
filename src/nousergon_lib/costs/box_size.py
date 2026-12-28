@@ -23,8 +23,9 @@ from uuid import uuid4
 
 import requests
 from krepis.http_retry import request_with_retry
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 
+from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.step_log import step_log
@@ -36,15 +37,12 @@ EXPECTED = ("type", "review", "disk_used_percent")
 MAX_AGE = timedelta(hours=1)
 
 
-class BoxSizeConfig(BaseModel):
+class BoxSizeConfig(CheckSettings):
     """One recorded size and the date by which it must be reviewed."""
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    check_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]+$")]
     checks_bucket: Annotated[str, Field(min_length=1)]
-    cadence_minutes: Annotated[int, Field(gt=0)]
-    grace_minutes: Annotated[int, Field(gt=0)]
     instance_type: Annotated[str, Field(pattern=TYPE_PATTERN)]
     next_review: date
     reason: Annotated[str, Field(pattern=r"\S")]
