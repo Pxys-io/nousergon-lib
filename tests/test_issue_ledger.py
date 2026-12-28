@@ -747,7 +747,7 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
     week = {"title": "Week 2026-12-28", "created_at": iso(T0), "description": "The plan.\nstarts: 2026-12-01T13:00:00Z\n"}
     # A start without its zone is not a time to compare with: the plan starts when it was made.
     old = {"title": "Week 2026-12-21", "created_at": iso(T0 - timedelta(days=7)),
-           "description": "starts: 2026-12-21T09:00:00"}
+           "description": "starts: 2026-12-21T09:00:00\nstarts:\n2026-12-01T00:00:00Z"}
     other = {"title": "Something else", "created_at": iso(T0 + timedelta(days=1)), "description": ""}
 
     def issue(repo: str, number: int, milestone: dict[str, Any], *, state: str = "open", reason: str | None = None,
@@ -805,6 +805,16 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                     "a#5": ("Week 2026-12-21", "plans#9", "open", False)}
     assert rows[0]["starts"] == "2026-12-01T13:00:00+00:00"
     assert rows[-1]["starts"] == old["created_at"].replace("Z", "+00:00")
+
+
+def test_a_plan_whose_title_github_search_cannot_quote_fails_the_run_rather_than_showing_it_empty() -> None:
+    class Stub:
+        def pages(self, path: str) -> Iterator[dict[str, Any]]:
+            yield {"title": 'Week "Launch"', "created_at": iso(T0), "description": ""}
+
+    settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
+    with issue_ledger.ThreadPoolExecutor(1) as pool, pytest.raises(ValueError, match="double quote"):
+        issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
 
 
 def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:

@@ -882,7 +882,7 @@ def _moment(text: str) -> datetime | None:
     return at if at.tzinfo is not None else None
 
 
-_STARTS = re.compile(r"^starts:\s*(\S+)\s*$", re.MULTILINE | re.IGNORECASE)
+_STARTS = re.compile(r"^starts:[ \t]*(\S+)[ \t]*$", re.MULTILINE | re.IGNORECASE)
 
 
 #: How many plans are kept: this week's and the one before, so a finished week's score stays to be read.
@@ -912,6 +912,8 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
         starts[cast("str", one["title"])] = (_moment(given[1]) if given else None) or _time(one.get("created_at"))
 
     def members(title: str) -> list[Json]:
+        if '"' in title:  # GitHub's search can't quote it, so its issues can't be found: fail rather than miss them
+            raise ValueError(f"the plan {title!r} has a double quote in its title, which GitHub's search can't hold")
         query = urllib.parse.quote(f'org:{settings.org} is:issue milestone:"{title}"')
         return [one for one in github.pages(f"/search/issues?q={query}&per_page=100")
                 if _json(one.get("milestone")).get("title") == title]
