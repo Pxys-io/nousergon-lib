@@ -50,10 +50,10 @@ def world() -> World:
     return World()
 
 
-def run(world: World, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Measurement], list[int]]:
+def run(world: World, monkeypatch: pytest.MonkeyPatch, asked_by: str | None = None) -> tuple[dict[str, Measurement], list[int]]:
     rows: list[dict[str, Any]] = []
     monkeypatch.setattr(review_wait, "store_rows", lambda _id, found, **_: rows.extend(found))
-    found = review_wait.measure(world.get, [REPO], REVIEWER, ["updater[bot]"], 3, "review-wait", "bucket", False, NOW)
+    found = review_wait.measure(world.get, [REPO], REVIEWER, ["updater[bot]"], asked_by, 3, "review-wait", "bucket", False, NOW)
     return {one.key: one for one in found}, [row["number"] for row in rows]
 
 
@@ -93,3 +93,18 @@ def test_an_unknown_wait_is_reported_as_a_number(world: World, monkeypatch: pyte
     world.answers[f"/repos/{REPO}/activity"] = [{"after": OLD, "timestamp": ago(30)}]
     with pytest.raises(LookupError, match="a#1"):
         run(world, monkeypatch)
+
+
+def test_a_change_that_its_author_holds_back_raises_the_alarm(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    def labels(*names: str) -> list[dict[str, str]]:
+        return [{"name": name} for name in names]
+
+    world.add(pushed=9)
+    world.add(pushed=9, labels=labels("complexity:low", "review"))
+    world.add(pushed=9, labels=labels("review"))
+    asked = [("labeled", "review", 30), ("unlabeled", "review", 2), ("labeled", "review", 1), ("labeled", "other", 0.5)]
+    world.answers[f"/repos/{REPO}/issues/3/events"] = [
+        {"event": event, "label": {"name": name}, "created_at": ago(hours)} for event, name, hours in asked]
+    found, rows = run(world, monkeypatch, "review")
+    assert (found["oldest_hours"].state, rows) == ("attention", [2, 3])
+    assert found["oldest_hours"].detail == "1 waited more than 3 hours for a review: a#2"
