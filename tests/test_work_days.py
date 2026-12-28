@@ -378,3 +378,38 @@ def test_the_command_needs_only_its_settings_and_bucket(tmp_path: Path, capsys: 
         work_days.main(["--bucket", BUCKET, "--config", str(config)])
     assert stopped.value.code == 2
     assert "the settings are not valid" in capsys.readouterr().err  # not the command line
+
+
+def test_a_narrower_price_added_later_leaves_past_days_their_price() -> None:
+    given = settings(api_prices={"model-a": [{"from": "2026-01-01", "input": "2", "cached": "0", "output": "0"}],
+                                 "model-a-mini": [{"from": "2027-01-01", "input": "1", "cached": "0", "output": "0"}]})
+    [found] = work_days.priced(given, SHIPRU, work_days.shipru_rows(
+        {"days": [row("2026-12-24", model="model-a-mini", tokens_in=1_000_000, tokens_out=0)]}), TODAY)
+    assert found.api_usd == Decimal(2)
+
+
+def test_the_router_leaves_out_a_caller_another_source_names() -> None:
+    given = settings(SHIPRU, ROUTER, own_source_callers=[])
+    s3 = _OneExport({"spend_records": [_call(consumer="shipru"), _call(consumer="neo")]})
+    found = work_days.read_source(s3, BUCKET, given, ROUTER)
+    assert [r.caller for r in found] == ["neo"]
+
+
+def test_every_missing_date_is_named_in_ranges() -> None:
+    days = [date(2026, 12, d) for d in (1, 2, 3, 5, 9, 10)] + [date(2026, 11, 30)]
+    assert work_days._dates(days) == "2026-11-30 to 2026-12-03, 2026-12-05, 2026-12-09 to 2026-12-10"
+
+
+class _OneExport:
+    def __init__(self, document: object) -> None:
+        self.body = gzip.compress(json.dumps(document).encode())
+
+    def get_paginator(self, name: str) -> object:
+        return self
+
+    def paginate(self, **kwargs: str) -> object:
+        return [{"Contents": [{"Key": "ops/router/spend/router-spend-1.json.gz", "LastModified": NOW}]}]
+
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, object]:  # noqa: N803
+        import io
+        return {"Body": io.BytesIO(self.body)}

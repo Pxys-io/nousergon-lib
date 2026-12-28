@@ -80,8 +80,6 @@ COUNTS = (
 MAX_AGE = timedelta(hours=2)
 #: The router's export files; the newest one written is read.
 EXPORT = "router-spend-*.json.gz"
-#: Dates named in a detail; the log has all of them.
-NAMED = 10
 MILLION = Decimal(1_000_000)
 _NAME = r"^[a-z_][a-z0-9_]*$"
 
@@ -295,7 +293,10 @@ def _in_force(prices: Iterable[_P], day: date) -> _P | None:
 def api_usd(settings: Settings, model: str, day: date, counts: Mapping[str, int | None],
             cached_at_least: int | None = None) -> Decimal | None:
     """The tokens at the list price in force on ``day``; None when there is no price or the tokens are unknown."""
-    price = _in_force(_longest_prefix(settings.api_prices, model) or (), day)
+    # The longest prefix that has a price on that day, so a price added later for a narrower prefix leaves past days.
+    in_force = {prefix: price for prefix, prices in settings.api_prices.items()
+                if (price := _in_force(prices, day)) is not None}
+    price = _longest_prefix(in_force, model)
     tokens_in, tokens_out = counts.get("tokens_in"), counts.get("tokens_out")
     if price is None or tokens_in is None or tokens_out is None:
         return None
@@ -470,7 +471,10 @@ def read_source(s3: _S3, bucket: str, settings: Settings, source: Source) -> lis
         return shipru_rows(json.loads(_body(s3, bucket, source.key)))
     if source.kind == "router_export":
         raw = _body(s3, bucket, newest_export(s3, bucket, source.key))
-        return router_rows(json.loads(gzip.decompress(raw)), zone, settings.own_source_callers)
+        # A caller that another source names is left out of the router's rows, so its calls count once.
+        own = settings.own_source_callers | {other.caller for other in settings.sources
+                                              if other.kind != "router_export" and other.caller}
+        return router_rows(json.loads(gzip.decompress(raw)), zone, frozenset(own))
     return praxis_rows(_body(s3, bucket, source.key).decode().splitlines(), zone)
 
 
@@ -522,8 +526,15 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
 
 
 def _dates(found: Sequence[date]) -> str:
-    named = ", ".join(day.isoformat() for day in found[:NAMED])
-    return named + (f" and {len(found) - NAMED} more" if len(found) > NAMED else "")
+    """Every date, with each run of consecutive dates as one range, so a long gap stays short."""
+    runs: list[list[date]] = []
+    for day in sorted(found):
+        if runs and day - runs[-1][-1] == timedelta(days=1):
+            runs[-1].append(day)
+        else:
+            runs.append([day])
+    return ", ".join(run[0].isoformat() if len(run) == 1 else f"{run[0].isoformat()} to {run[-1].isoformat()}"
+                     for run in runs)
 
 
 def expected(settings: Settings) -> tuple[str, ...]:
@@ -565,7 +576,7 @@ def measure(settings: Settings, bucket: str, check_id: str, publish: bool, now: 
     except psycopg2.Error as exc:
         why = exc.pgcode or type(exc).__name__
         return failed("unknown", f"nothing stored: {why}", f"not read: {why}")
-    # The record names the first dates, to stay within its summary's length; the log has every one.
+    # The record names every date, in ranges; the log lists them one by one.
     for step, found in (("kept", result.kept), ("missing_dates", result.missing)):
         for name, days in found.items():
             if days:
