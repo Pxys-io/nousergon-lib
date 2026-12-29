@@ -5,10 +5,13 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
+import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import replace
@@ -54,9 +57,67 @@ class Systemd:
             *(units_dir.parent / name for name in ("run", "generator", "vendor")),
         ]
         self.loaded = self.tree()  # what systemd read at its last reload
+        #: Timer unit content that systemd armed when the timer last started or restarted.
+        self.armed: dict[str, str] = {}
+        #: Timers for which `show` reports no next elapse, as systemd does when a timer cannot arm.
+        self.no_next: set[str] = set()
+        self.active_enter: dict[str, str] = {}
+        self.inactive_enter: dict[str, str] = {}
+        self.virtualization = ""
+        self.manager_start = int((time.clock_gettime(time.CLOCK_MONOTONIC) - 100) * 1_000_000)
 
     def unit_paths(self) -> str:
         return "\n".join(map(str, self.load_path))
+
+    def analyze(self, *argv: str) -> str:
+        """`systemd-analyze` run for real, so tests keep its calendar and timespan semantics."""
+        if argv and argv[0] == "unit-paths":
+            return self.unit_paths()
+        done = subprocess.run(["systemd-analyze", *argv], capture_output=True, text=True, check=False)
+        if done.returncode:
+            raise CommandFailed(done.returncode, stderr=done.stderr)
+        return done.stdout
+
+    def timespan(self, text: str) -> int:
+        output = self.analyze("timespan", text)
+        numbers = [int(found) for found in re.findall(r"^\s*[^:\n]*:\s*(\d+)\s*$", output, re.M)]
+        return max(numbers)
+
+    def next_elapse(self, unit: str, content: str) -> tuple[str, str]:
+        """The timer's next realtime and monotonic elapse, computed with systemd's own parsers."""
+        if unit in self.no_next or unit not in self.invocations:
+            return "", ""
+        schedule = deploy.timer_file(content)
+        for expression in schedule.calendar:
+            output = self.analyze("calendar", expression)
+            found = re.search(r"^\s*Next elapse:\s*(.*?)\s*$", output, re.M)
+            if found and found[1].lower() != "never":
+                return found[1], ""
+        now = int(time.clock_gettime(time.CLOCK_BOOTTIME if schedule.wake else time.CLOCK_MONOTONIC) * 1_000_000)
+        for key, value in schedule.monotonic:
+            span = self.timespan(value)
+            if span in (0, deploy.USEC_INFINITY):
+                continue
+            if key == "OnActiveSec":
+                base = int(self.active_enter.get(unit, "0"))
+            elif key == "OnBootSec":
+                container = self.virtualization in deploy.CONTAINER_VIRTUALIZATIONS or self.virtualization.startswith(
+                    "container-"
+                )
+                base = self.manager_start if container else 0
+            elif key == "OnStartupSec":
+                base = self.manager_start
+            elif key in ("OnUnitActiveSec", "OnUnitInactiveSec"):
+                target = schedule.unit or f"{unit.removesuffix('.timer')}.service"
+                if target in self.invocations and target not in self.exited:
+                    continue
+                raw = self.active_enter if key == "OnUnitActiveSec" else self.inactive_enter
+                base = int(raw.get(target, "0"))
+            else:
+                continue
+            if base + span > now:
+                return "", str(base + span)
+        return "", ""
 
     def tree(self) -> dict[str, str]:
         paths = [path for path in self.units_dir.rglob("*") if path.is_symlink() or path.is_file()]
@@ -105,6 +166,9 @@ class Systemd:
     def start(self, unit: str) -> None:
         self.count += 1
         self.invocations[unit] = f"invocation-{self.count}"
+        self.active_enter[unit] = str(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000))
+        if unit.endswith(".timer") and (file := self.file(unit)) is not None:
+            self.armed[unit] = file.read_text()
 
     def __call__(self, verb: str, *argv: str) -> str:
         units = [word for word in argv if not word.startswith("-")]
@@ -113,14 +177,36 @@ class Systemd:
         if verb in {"enable", "daemon-reload"}:
             self.loaded = self.tree()
         if verb == "show":
-            known = {
-                "ActiveState": self.states.get(units[0], "active" if units[0] in self.invocations else "inactive"),
-                "InvocationID": self.invocations.get(units[0], ""),
-                "FragmentPath": str(self.file(units[0]) or ""),
-                "Job": self.jobs.get(units[0], ""),
-                **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
-            }
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
+            if not units:
+                manager = {
+                    "Virtualization": self.virtualization,
+                    "UserspaceTimestampMonotonic": str(self.manager_start),
+                }
+                return "\n".join(f"{name}={manager.get(name, '')}" for name in asked)
+            unit = units[0]
+            active = unit in self.invocations
+            if unit.endswith(".timer"):
+                content = self.armed.get(unit, self.file(unit).read_text() if self.file(unit) else "")
+                realtime, monotonic = self.next_elapse(unit, content)
+            else:
+                realtime, monotonic = "", ""
+            known = {
+                "ActiveState": self.states.get(unit, "active" if active else "inactive"),
+                "SubState": (
+                    ("exited" if unit in self.exited else "running")
+                    if unit.endswith(".service") and active
+                    else ("waiting" if active else "dead")
+                ),
+                "InvocationID": self.invocations.get(unit, ""),
+                "FragmentPath": str(self.file(unit) or ""),
+                "Job": self.jobs.get(unit, ""),
+                "ActiveEnterTimestampMonotonic": self.active_enter.get(unit, "0"),
+                "InactiveEnterTimestampMonotonic": self.inactive_enter.get(unit, "0"),
+                "NextElapseUSecRealtime": realtime,
+                "NextElapseUSecMonotonic": monotonic,
+                **({"MainPID": "0" if unit in self.exited else MAIN} if unit.endswith(".service") else {}),
+            }
             if "--value" in argv:
                 return "\n".join(str(known[name]) for name in asked if name in known)
             return "\n".join(f"{name}={known[name]}" for name in asked if name in known)
@@ -136,6 +222,8 @@ class Systemd:
                 raise CommandFailed(1)  # a restart behind a hung reload job waits for it: never in time
             if verb == "stop":
                 self.invocations.pop(unit, None)
+                self.armed.pop(unit, None)
+                self.inactive_enter[unit] = str(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000))
             elif verb == "restart" or unit not in self.invocations:
                 self.start(unit)
         return ""
@@ -320,7 +408,7 @@ class Host:
         if argv[0] == "systemctl":
             answer = self.systemd(*argv[1:])
         if argv[0] == "systemd-analyze":
-            answer = self.systemd.unit_paths()
+            answer = self.systemd.analyze(*argv[1:])
         if argv[:2] == ["git", "init"]:
             (Path(argv[3]) / ".git").mkdir(parents=True)
         elif "checkout" in argv and "FETCH_HEAD" in argv:
@@ -3338,3 +3426,109 @@ def test_a_rollback_restarts_only_the_worker_that_is_down(tmp_path: Path) -> Non
     deployer = host.deployer()
     assert deployer.restart(host.root / "current", "if_down") == ["workers[1]"]
     assert [line for line in host.calls if line.startswith("systemctl restart")] == [f"systemctl restart {SECOND}"]
+
+
+def _timed(host: WorkerlessHost, calendar: str) -> None:
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar={calendar}\n{INSTALL}"
+
+
+def test_a_changed_elapsed_timer_is_restarted_and_runs_at_its_new_time(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The timer's old file had no next run; the new file's time only arms when the timer restarts."""
+    host = WorkerlessHost(tmp_path)
+    _timed(host, "2020-01-01 *:00:00 UTC")
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert host.systemd.next_elapse(SLOT, host.systemd.armed[SLOT]) == ("", "")
+    _timed(host, "hourly")
+    host.commit = "b" * 40
+    host.calls.clear()
+    capfd.readouterr()
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert f"systemctl restart {SLOT}" in host.calls
+    assert "OnCalendar=hourly" in host.systemd.armed[SLOT]
+    assert host.systemd.next_elapse(SLOT, host.systemd.armed[SLOT])[0] != ""
+    converged = [json.loads(line) for line in capfd.readouterr().out.splitlines() if line.startswith("{")]
+    assert [entry["restarted"] for entry in converged if entry.get("step") == "units"] == [[SLOT]]
+
+
+def test_a_changed_timer_that_was_not_restarted_fails_activation_with_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the restart, systemd keeps the old schedule and the new release has no next run."""
+    host = WorkerlessHost(tmp_path)
+    _timed(host, "2020-01-01 *:00:00 UTC")
+    assert host.deploy() == ("ok", "0", host.commit)
+    _timed(host, "hourly")
+    host.commit = "b" * 40
+    monkeypatch.setattr(deploy.Deployer, "restart_timers", lambda *_: [])
+    status, summary = host.deployer().deploy()
+    assert status == "error"
+    assert SLOT in summary and "no next run" in summary
+
+
+def test_only_the_timer_whose_file_changed_is_restarted(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT, HEALTH_TIMER]
+    assert host.deploy() == ("ok", "0", host.commit)
+    unchanged = host.systemd.invocations[HEALTH_TIMER]
+    _timed(host, "hourly")
+    host.unit_content[HEALTH_TIMER] = f"[Timer]\nOnCalendar=daily\n{INSTALL}"
+    host.commit = "b" * 40
+    host.calls.clear()
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert f"systemctl restart {SLOT}" not in host.calls
+    assert f"systemctl restart {HEALTH_TIMER}" in host.calls
+    assert host.systemd.invocations[HEALTH_TIMER] != unchanged
+    # Now only another file changes: neither timer is restarted.
+    host.unit_content["example-note.service"] = "[Service]\nX=1\n"
+    host.commit = "c" * 40
+    host.calls.clear()
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert not [call for call in host.calls if call.startswith("systemctl restart ")]
+
+
+def test_a_release_that_changes_only_another_file_does_not_restart_its_unchanged_timer(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    _timed(host, "hourly")
+    assert host.deploy() == ("ok", "0", host.commit)
+    armed = host.systemd.armed[SLOT]
+    host.unit_content["example-note.service"] = "[Service]\nX=1\n"
+    host.commit = "b" * 40
+    host.calls.clear()
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert not [call for call in host.calls if call.startswith("systemctl restart ")]
+    assert host.systemd.armed[SLOT] == armed
+
+
+def test_rollback_restores_the_old_timer_time_by_restarting_it(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    _timed(host, "hourly")
+    assert host.deploy() == ("ok", "0", host.commit)
+    old = host.systemd.armed[SLOT]
+    _timed(host, "daily")
+    host.commit = "b" * 40
+    host.failing = host.commit
+    host.calls.clear()
+    assert host.deploy()[0] == "error"
+    assert host.state()["current"] == "a" * 40
+    assert host.systemd.armed[SLOT] == old
+    assert host.calls.count(f"systemctl restart {SLOT}") == 2
+    assert host.systemd.next_elapse(SLOT, host.systemd.armed[SLOT])[0] != ""
+
+
+def test_a_future_timer_with_no_next_run_fails_activation_with_its_name(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    _timed(host, "hourly")
+    host.systemd.no_next.add(SLOT)
+    status, summary = host.deployer().deploy()
+    assert status == "error"
+    assert SLOT in summary and "no next run" in summary
+    assert not (host.root / "current").exists()
+
+
+def test_an_intentionally_past_only_timer_passes_with_no_next_run(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    _timed(host, "2020-01-01 *:00:00 UTC")
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert host.systemd.next_elapse(SLOT, host.systemd.armed[SLOT]) == ("", "")
