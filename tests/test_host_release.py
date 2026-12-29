@@ -47,6 +47,8 @@ class Systemd:
         self.count = 0
         self.exited: set[str] = set()  # active units without a main process, as RemainAfterExit= leaves them
         self.jobs: dict[str, str] = {}  # each unit's queued or running job, by id
+        self.elapsed_timers: set[str] = set()  # active timers with no elapse left (RemainAfterElapse=)
+        self.next_elapse: dict[str, tuple[str, str]] = {}  # explicit NextElapse properties, by timer
         #: What `systemd-analyze unit-paths` prints, first to last; a test makes the directories it uses.
         self.load_path = [
             *(units_dir.parent / name for name in ("control", "transient")),
@@ -105,6 +107,11 @@ class Systemd:
     def start(self, unit: str) -> None:
         self.count += 1
         self.invocations[unit] = f"invocation-{self.count}"
+        if unit.endswith(".timer") and (file := self.file(unit)) is not None:
+            if deploy.timer_names_future(file):
+                self.elapsed_timers.discard(unit)
+            else:
+                self.elapsed_timers.add(unit)
 
     def __call__(self, verb: str, *argv: str) -> str:
         units = [word for word in argv if not word.startswith("-")]
@@ -120,6 +127,13 @@ class Systemd:
                 "Job": self.jobs.get(units[0], ""),
                 **({"MainPID": "0" if units[0] in self.exited else MAIN} if units[0].endswith(".service") else {}),
             }
+            if units[0].endswith(".timer"):
+                file = self.file(units[0])
+                next_elapse = ("1", "1") if file and deploy.timer_names_future(file) else ("", "")
+                if units[0] in self.elapsed_timers:
+                    next_elapse = ("", "")
+                next_elapse = self.next_elapse.get(units[0], next_elapse)
+                known["NextElapseUSecRealtime"], known["NextElapseUSecMonotonic"] = next_elapse
             asked = [word.removeprefix("--property=") for word in argv if word.startswith("--property=")]
             if "--value" in argv:
                 return "\n".join(str(known[name]) for name in asked if name in known)
@@ -2079,6 +2093,77 @@ def test_without_a_worker_a_commit_that_enables_a_unit_restarts_nothing(tmp_path
     starts = [f"systemctl start --no-block {units}" for units in (both, listen)]
     # the first reload is the look at the running release, whose result tells a host fault from a release's
     assert host.systemctl() == [reload, reload, f"systemctl enable {both} {listen}", *starts]
+
+
+def test_a_changed_elapsed_timer_is_restarted_at_its_new_time(tmp_path: Path) -> None:
+    """A timer that has already elapsed stays active with no next elapse across a daemon-reload, so
+    only a restart arms the time its changed file names."""
+    host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT]
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=2020-01-01 00:00:00 UTC\n{INSTALL}"
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert SLOT in host.systemd.elapsed_timers
+    host.commit = "b" * 40
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=2999-01-01 00:00:00 UTC\n{INSTALL}"
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert f"systemctl restart {SLOT}" in host.calls
+    assert SLOT not in host.systemd.elapsed_timers
+    assert host.systemd("show", SLOT, "--property=NextElapseUSecRealtime").strip() != ""
+
+
+def test_only_a_changed_timer_is_restarted(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT, HEALTH_TIMER]
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=hourly\n{INSTALL}"
+    host.unit_content[HEALTH_TIMER] = f"[Timer]\nOnCalendar=hourly\n{INSTALL}"
+    host.unit_content["example-health.service"] = "[Service]\nType=oneshot\n"
+    assert host.deploy()[0] == "ok"
+    host.commit = "b" * 40
+    host.unit_content["example-health.service"] = "[Service]\nType=oneshot\nEnvironment=A=B\n"
+    assert host.deploy()[0] == "ok"
+    assert not any(call.startswith("systemctl restart ") for call in host.calls)
+    host.commit = "c" * 40
+    host.unit_content[HEALTH_TIMER] = f"[Timer]\nOnCalendar=daily\n{INSTALL}"
+    assert host.deploy()[0] == "ok"
+    assert [call for call in host.calls if call.startswith("systemctl restart ")] == [
+        f"systemctl restart {HEALTH_TIMER}"
+    ]
+
+
+def test_a_rollback_restarts_a_changed_timer_back_to_its_old_time(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT]
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=2020-01-01 00:00:00 UTC\n{INSTALL}"
+    assert host.deploy()[0] == "ok"
+    assert SLOT in host.systemd.elapsed_timers
+    host.commit, host.failing = "b" * 40, "b" * 40
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=2999-01-01 00:00:00 UTC\n{INSTALL}"
+    assert host.deploy()[0] == "error"
+    assert [call for call in host.calls if call == f"systemctl restart {SLOT}"] == [
+        f"systemctl restart {SLOT}",
+        f"systemctl restart {SLOT}",
+    ]
+    assert SLOT in host.systemd.elapsed_timers
+    assert "2020-01-01" in (host.root / "current/systemd" / SLOT_TIMER).read_text()
+
+
+def test_a_future_timer_with_no_next_run_fails_activation_naming_it(
+    tmp_path: Path, aws: Aws
+) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT]
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=hourly\n{INSTALL}"
+    host.systemd.next_elapse[SLOT] = ("", "")
+    assert host.main() == 1
+    assert f"{SLOT} has no next run" in aws.bodies[-1]
+
+
+def test_a_timer_whose_only_date_is_past_passes_activation(tmp_path: Path) -> None:
+    host = WorkerlessHost(tmp_path)
+    host.enable = [SLOT]
+    host.unit_content[SLOT_TIMER] = f"[Timer]\nOnCalendar=2020-01-01 00:00:00 UTC\n{INSTALL}"
+    assert host.deploy() == ("ok", "0", host.commit)
+    assert SLOT in host.systemd.elapsed_timers
 
 
 @pytest.mark.parametrize("enable", ["example-slot@.timer", "example-absent.timer"])
