@@ -100,6 +100,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
 - `issue_expiry` †: Close the open issues that nobody will finish, so that every open issue is one that somebody will.
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
+- `review_request`: The review that a pull request asks for: on which commit, since when, and what the reviewer answered.
 - `review_wait` †: The open pull requests that wait for a review, and for how long.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
 - `work_days` †: Keep daily figures per model in Postgres (tried, merged, paid, and the same tokens at API price) for any period.
