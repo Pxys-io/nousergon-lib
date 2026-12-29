@@ -6,7 +6,8 @@ sign-in it refreshes; see :mod:`nousergon_lib.spend.claude_oauth`).
 
 The Codex record's ``weekly.first_seen`` tells when this week's use grew: ``[percent, UTC time]`` of the first reading at
 or above each whole percent, oldest first, so the last entry is at most one percent below the use now. Each run carries
-it over from the record it replaces, and a new week starts it again.
+it over from the record it replaces, and a new week starts it again. The write is refused if another run has replaced that
+record since it was read, so no run can undo what another one recorded.
 
 ``python -m nousergon_lib.spend.plan --config FILE [--publish]`` makes no model call. Without
 ``--publish`` no record is written, and ``claude_oauth`` sends no refresh and writes nothing beside its
@@ -68,7 +69,7 @@ class PlanRecord(TypedDict):
 
 
 class S3(Protocol):
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> object: ...
 
 
 class _S3Body(Protocol):
@@ -77,6 +78,7 @@ class _S3Body(Protocol):
 
 class _S3Object(TypedDict):
     Body: _S3Body
+    ETag: str
 
 
 class S3Reader(Protocol):
@@ -420,25 +422,30 @@ class _LastRecord(BaseModel):
 def first_seen(last: bytes | None, record: PlanRecord) -> list[tuple[float, str]]:
     """When this week's use first reached each whole percent, from the ``last`` record and this reading."""
     weekly = record["weekly"]
-    seen: list[tuple[float, str]] = []
+    readings = [(weekly["used_percent"], datetime.fromisoformat(record["utc"]))]
     try:
         old = _LastRecord.model_validate_json(last).weekly if last is not None else None
     except ValidationError:
         old = None  # An older or damaged record: the list starts again with this reading.
     if old and abs(old.resets_at - datetime.fromisoformat(weekly["resets_at"])) <= SAME_WEEK:
-        # A use that fell was given back, so what it had reached no longer counts.
-        seen = [(percent, _utc(at)) for percent, at in old.first_seen if percent <= weekly["used_percent"]]
-    if not seen or int(weekly["used_percent"]) > int(seen[-1][0]):
-        seen.append((weekly["used_percent"], record["utc"]))
+        readings = [*old.first_seen, *readings]
+    seen: list[tuple[float, str]] = []
+    for percent, at in readings:
+        # Use can fall when it is given back. A reading above the use now had reached the use now too.
+        still = min(percent, weekly["used_percent"])
+        if not seen or int(still) > int(seen[-1][0]):
+            seen.append((still, _utc(at)))
     return seen
 
 
-def _last_record(s3: S3Reader, bucket: str, key: str) -> bytes | None:
+def _last_record(s3: S3Reader, bucket: str, key: str) -> tuple[bytes | None, dict[str, str]]:
+    """The last record, and the condition under which S3 may replace it: that it is still the last one."""
     try:
-        return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+        found = s3.get_object(Bucket=bucket, Key=key)
+        return found["Body"].read(), {"IfMatch": found["ETag"]}
     except ClientError as exc:
         if _code(exc) == "NoSuchKey":
-            return None
+            return None, {"IfNoneMatch": "*"}
         raise  # Writing now would lose the times that the last record still holds.
 
 
@@ -447,10 +454,13 @@ def _write(config: PlanConfig, record: PlanRecord, run_id: str, now: datetime, s
     try:
         client = s3 or cast(S3, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
         bucket, _, key = config.record[len("s3://") :].partition("/")
+        condition: dict[str, str] = {}
         if isinstance(config.source, CodexPlanSource):
-            record["weekly"]["first_seen"] = first_seen(_last_record(cast(S3Reader, client), bucket, key), record)
+            last, condition = _last_record(cast(S3Reader, client), bucket, key)
+            record["weekly"]["first_seen"] = first_seen(last, record)
         client.put_object(
-            Bucket=bucket, Key=key, Body=json.dumps(record, sort_keys=True).encode(), ContentType="application/json"
+            Bucket=bucket, Key=key, Body=json.dumps(record, sort_keys=True).encode(), ContentType="application/json",
+            **condition,
         )
     except ClientError as exc:
         result = _measurement("record", "unknown", f"S3 answered {_code(exc)}", now)

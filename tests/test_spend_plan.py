@@ -27,10 +27,14 @@ class FakeS3:
         self.calls: list[dict[str, Any]] = []
         self.error = error
         self.read_error: Exception | None = None
+        #: What another run writes between this run's read and its write.
+        self.between: bytes | None = None
 
     def put_object(self, **kwargs: Any) -> dict[str, Any]:
         if self.error is not None:
             raise self.error
+        if kwargs.get("IfMatch", self.etag()) != self.etag() or ("IfNoneMatch" in kwargs and self.calls):
+            raise ClientError({"Error": {"Code": "PreconditionFailed", "Message": ""}}, "PutObject")
         self.calls.append(kwargs)
         return {}
 
@@ -40,7 +44,13 @@ class FakeS3:
             raise self.read_error
         if not self.calls:
             raise ClientError({"Error": {"Code": "NoSuchKey", "Message": ""}}, "GetObject")
-        return {"Body": io.BytesIO(self.calls[-1]["Body"])}
+        found = {"Body": io.BytesIO(self.calls[-1]["Body"]), "ETag": self.etag()}
+        if self.between is not None:
+            self.calls.append({"Body": self.between})
+        return found
+
+    def etag(self) -> str:
+        return f'"{len(self.calls)}"'
 
 
 def script(tmp_path: Path, body: str) -> str:
@@ -230,7 +240,7 @@ def test_the_record_has_every_field_the_reader_needs(tmp_path: Path, monkeypatch
         "used_percent": 42.0,
         "resets_at": "2026-01-04T12:00:00+00:00",
         "week_start": "2025-12-28T12:00:00+00:00",
-        "first_seen": [[42.0, "2026-01-01T12:00:00Z"]],
+        "first_seen": [[42.0, "2026-01-01T12:00:00+00:00"]],
     }
     assert isinstance(record["weekly"]["used_percent"], float)
     assert record["meter"] == {
@@ -356,7 +366,7 @@ def seen_after(s3: FakeS3, tmp_path: Path, hours: float, used: float, resets: da
 
 def test_the_hour_at_which_a_percent_was_reached_is_not_lost_with_the_next_reading(tmp_path: Path) -> None:
     s3, resets = FakeS3(), NOW + timedelta(days=6)
-    assert seen_after(s3, tmp_path, 0, 49, resets) == [[49.0, "2026-01-01T12:00:00Z"]]
+    assert seen_after(s3, tmp_path, 0, 49, resets) == [[49.0, "2026-01-01T12:00:00+00:00"]]
     seen = seen_after(s3, tmp_path, 1, 52, resets + timedelta(seconds=40))
     assert [percent for percent, _ in seen] == [49.0, 52.0]
     later = seen_after(s3, tmp_path, 2, 52.6, resets)  # the same whole percent, so at most 101 entries in a week
@@ -368,8 +378,8 @@ def test_a_week_that_restarts_does_not_keep_the_hours_of_the_old_one(tmp_path: P
     seen_after(s3, tmp_path, 0, 40, resets)
     seen_after(s3, tmp_path, 1, 60, resets)
     given_back = seen_after(s3, tmp_path, 2, 45, resets)  # the use falls and the week stays
-    assert [percent for percent, _ in given_back] == [40.0, 45.0]
-    assert seen_after(s3, tmp_path, 3, 46, NOW + timedelta(days=7)) == [[46.0, "2026-01-01T15:00:00Z"]]
+    assert given_back == [[40.0, "2026-01-01T12:00:00+00:00"], [45.0, "2026-01-01T13:00:00+00:00"]]
+    assert seen_after(s3, tmp_path, 3, 46, NOW + timedelta(days=7)) == [[46.0, "2026-01-01T15:00:00+00:00"]]
 
 
 @pytest.mark.parametrize("last", [
@@ -378,7 +388,7 @@ def test_a_week_that_restarts_does_not_keep_the_hours_of_the_old_one(tmp_path: P
 def test_a_last_record_without_readable_hours_does_not_stop_the_meter(tmp_path: Path, last: bytes) -> None:
     s3 = FakeS3()
     s3.calls.append({"Body": last})
-    assert seen_after(s3, tmp_path, 0, 7, NOW + timedelta(days=6)) == [[7.0, "2026-01-01T12:00:00Z"]]
+    assert seen_after(s3, tmp_path, 0, 7, NOW + timedelta(days=6)) == [[7.0, "2026-01-01T12:00:00+00:00"]]
 
 
 def test_a_failed_read_of_the_last_record_does_not_wipe_its_hours(tmp_path: Path) -> None:
@@ -391,3 +401,31 @@ def test_a_failed_read_of_the_last_record_does_not_wipe_its_hours(tmp_path: Path
     measured = by_key(measure(config(tmp_path, "/codex"), NOW, "run", publish=True, read=lambda *_: [window], s3=s3))
     assert (measured["record"].state, measured["record"].detail) == ("unknown", "S3 answered SlowDown")
     assert len(s3.calls) == 1
+
+
+@pytest.mark.parametrize(("before", "after"), [(52, 51), (52.6, 52.2)])
+def test_a_use_that_falls_does_not_move_the_hour_of_a_percent_it_still_has(
+    tmp_path: Path, before: float, after: float
+) -> None:
+    s3, resets = FakeS3(), NOW + timedelta(days=6)
+    seen_after(s3, tmp_path, 0, 49, resets)
+    seen_after(s3, tmp_path, 1, before, resets)
+    assert seen_after(s3, tmp_path, 2, after, resets) == [
+        [49.0, "2026-01-01T12:00:00+00:00"], [after, "2026-01-01T13:00:00+00:00"]]
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_two_overlapping_runs_do_not_undo_what_one_of_them_recorded(tmp_path: Path, first: bool) -> None:
+    s3, resets = FakeS3(), NOW + timedelta(days=6)
+    window: dict[str, object] = {
+        "name": "primary", "used_percent": 51.0, "window_minutes": float(WEEK), "resets_at": resets.isoformat()
+    }
+    if first:  # neither run finds a record
+        s3.read_error = ClientError({"Error": {"Code": "NoSuchKey", "Message": ""}}, "GetObject")
+        s3.calls.append({"Body": b"the other run's"})
+    else:
+        seen_after(s3, tmp_path, 0, 49, resets)
+        s3.between = b"the other run's"
+    measured = by_key(measure(config(tmp_path, "/codex"), NOW, "run", publish=True, read=lambda *_: [window], s3=s3))
+    assert (measured["record"].state, measured["record"].detail) == ("unknown", "S3 answered PreconditionFailed")
+    assert s3.calls[-1]["Body"] == b"the other run's"
