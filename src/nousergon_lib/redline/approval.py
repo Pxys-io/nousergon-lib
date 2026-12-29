@@ -146,7 +146,7 @@ def reviews_of(get: Get, repo: str, number: int) -> Iterator[Review]:
         yield from _REVIEWS.validate_python(rows)
 
 
-def _comments(get: Get, repo: str, number: int) -> Iterator[Comment]:
+def comments_of(get: Get, repo: str, number: int) -> Iterator[Comment]:
     for rows in _rows(get, f"/repos/{repo}/issues/{number}/comments"):
         yield from _COMMENTS.validate_python(rows)
 
@@ -211,7 +211,7 @@ def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer
         return "needs_review", found
     if not found:
         return "reviewed" if needs else "ordinary", found
-    return "approved" if said_yes(_comments(get, repo, pull.number), pull.head, approver) else "needs_approval", found
+    return "approved" if said_yes(comments_of(get, repo, pull.number), pull.head, approver) else "needs_approval", found
 
 
 def main(argv: Sequence[str] | None = None) -> int:
