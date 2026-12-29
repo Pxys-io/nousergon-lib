@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Protocol, TypedDict, cast
 
@@ -26,14 +25,9 @@ class _Stored(TypedDict):
     ETag: str
 
 
-class _Paginator(Protocol):
-    def paginate(self, **kwargs: object) -> Iterable[Mapping[str, object]]: ...
-
-
 class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _Object: ...
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> _Stored: ...
-    def get_paginator(self, operation_name: str) -> _Paginator: ...
 
 
 class DocumentStore:
@@ -75,19 +69,6 @@ class DocumentStore:
         bucket, _, key = uri.removeprefix("s3://").partition("/")
         try:
             return self._client.get_object(Bucket=bucket, Key=key)["Body"].read()
-        except ClientError as exc:
-            raise SpendError(f"S3 answered {_code(exc)}") from exc
-
-    def list_keys(self, uri: str) -> list[str]:
-        """Every object key under an S3 URI prefix."""
-        bucket, _, prefix = uri.removeprefix("s3://").partition("/")
-        try:
-            pages = self._client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
-            return [
-                str(item["Key"])
-                for page in pages
-                for item in cast("Sequence[Mapping[str, object]]", page.get("Contents", ()))
-            ]
         except ClientError as exc:
             raise SpendError(f"S3 answered {_code(exc)}") from exc
 

@@ -169,24 +169,6 @@ def measure(
         if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
             balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
-    credits: list[Measurement] = []
-    paged_after_publish: dict[str, BalanceRow] = {}
-    for source in config.balances:
-        if isinstance(source, RecordedBalanceSource):
-            credits.append(state_recorded(source, now))
-            continue
-        row = balances.get(source.line)
-        measurement = state_deepinfra(
-            source, row, now, fetch=store.fetch, list_keys=store.list_keys
-        )
-        credits.append(measurement)
-        if row is None:
-            continue
-        if measurement.state == "ok":
-            if row.low_paged:
-                balances[source.line] = row.model_copy(update={"low_paged": False})
-        elif measurement.state == "attention" and measurement.pages and not row.low_paged:
-            paged_after_publish[source.line] = row.model_copy(update={"low_paged": True})
     document = Document(
         period=_period(now),
         as_of=now,
@@ -211,9 +193,13 @@ def measure(
         else row
         for source, row in pairs
     ]
-    marked_balances = [paged_after_publish.get(row.key, row) for row in document.balances]
-    changed = marked != rows or marked_balances != document.balances
-    reported = document.model_copy(update={"providers": marked, "balances": marked_balances}) if changed and not problem else None
+    reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
+    credits = [
+        state_recorded(source, now)
+        if isinstance(source, RecordedBalanceSource)
+        else state_deepinfra(source, balances.get(source.line), now)
+        for source in config.balances
+    ]
     return [
         *lines,
         *credits,

@@ -53,15 +53,6 @@ class _Balance(_Model):
     floor_usd: Usd
 
 
-class ByCaller(_Model):
-    """Read the model router's daily spend export under an S3 prefix to say what a credit went on."""
-
-    #: S3 prefix holding the export's ``router-spend-*.json.gz`` objects.
-    prefix: Annotated[str, Field(pattern=r"^s3://[^/]+/.+$")]
-    #: Only records whose ``model_served`` contains this count toward the provider's spend.
-    provider_match: Annotated[str, Field(min_length=1)]
-
-
 class _MeasuredBalance(_Balance):
     """A balance read each run, whose burn is the fall of the stored readings since the last top-up, so a
     top-up does not count as negative spend."""
@@ -74,8 +65,6 @@ class _MeasuredBalance(_Balance):
     #: suspension makes it attention.
     min_burn_hours: Annotated[float, Field(gt=0)]
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
-    #: Optional router spend export to break the measured burn down by caller.
-    by_caller: ByCaller | None = None
 
     @model_validator(mode="after")
     def _readings_outlast_the_unread_window(self) -> Self:
@@ -248,8 +237,6 @@ class BalanceRow(_Model):
     readings: list[BalanceReading]
     #: Since when the burn could not be measured from the readings; ``None`` while it can.
     burn_unknown_since: AwareDatetime | None = None
-    #: Whether the current low spell has already paged. Cleared on a top-up or when the state returns to ok.
-    low_paged: bool = False
 
 
 class Document(_Model):
