@@ -42,6 +42,8 @@ _NUMBERS = {
     "pct": re.compile(rf"(-?)({_DECIMAL})%"),
     "count": re.compile(rf"(-?)({_WHOLE})"),
 }
+# What a tile shows for a number that its page doesn't have.
+_MISSING = re.compile(r"–(?:(?: of |/)–)?|not known")
 _FRACTION = re.compile(rf"({_WHOLE})(?: of |/)({_WHOLE})")
 # The page writes a tile as "- label: value (note) [COLOUR]", and leaves out an empty note.
 _COLOUR = re.compile(r" \[(?:GREEN|AMBER|RED|GREY)(?:, not known)?\]$")
@@ -187,12 +189,14 @@ def _compare(figure: _Figure, shown: str, row: tuple[object, ...]) -> tuple[bool
         expected = None if all(part is None for part in row) else [_number(part) for part in row]
         match = _FRACTION.fullmatch(shown)
         if match is None:
-            return expected is None, "–" if shown == "–" else None, expected
+            missing = _MISSING.fullmatch(shown)
+            return expected is None and missing is not None, missing and shown, expected
         return [int(part.replace(",", "")) for part in match.groups()] == expected, shown, expected
     expected = None if row[0] is None else _number(row[0])
     match = _NUMBERS[figure.unit].fullmatch(shown)
     if match is None:
-        return expected is None, "–" if shown == "–" else None, expected
+        missing = _MISSING.fullmatch(shown)
+        return expected is None and missing is not None, missing and shown, expected
     if expected is None:
         return False, shown, expected
     sign, digits = match.groups()

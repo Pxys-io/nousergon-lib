@@ -135,6 +135,8 @@ def test_colons_and_brackets_inside_text_are_not_tile_delimiters(console):
     ("11 (of 276 read 14 min ago) [RED]", "SELECT 11", "count"),
     ("5 of 12 (since: 1, a [draft] (of 3)) [GREY]", "SELECT 5, 12", "fraction"),
     ("– (of 0 read) [AMBER, not known]", "SELECT NULL", "count"),
+    ("– of – (no board) [AMBER, not known]", "SELECT NULL, NULL", "fraction"),
+    ("not known [AMBER, not known]", "SELECT NULL", "usd"),
 ])
 def test_a_tiles_note_does_not_make_its_value_unreadable(console, line, sql, unit):
     console.text["index.md"] = f"- Figure: {line}"
@@ -146,6 +148,8 @@ def test_a_tiles_note_does_not_make_its_value_unreadable(console, line, sql, uni
     ("5/12 (note) extra [GREEN]", "SELECT 5, 12", "fraction"),
     ("11 (one) (two) [GREEN]", "SELECT 11", "count"),
     ("11 () [RED]", "SELECT 11", "count"),
+    ("11 () [RED]", "SELECT NULL", "count"),
+    ("5/12 (unfinished [RED]", "SELECT NULL, NULL", "fraction"),
     ("ready () [GREEN]", "SELECT 'ready'", "text"),
     ("ready (unfinished [GREEN]", "SELECT 'ready'", "text"),
     ("ready (note) extra [GREEN]", "SELECT 'ready'", "text"),
