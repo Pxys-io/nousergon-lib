@@ -33,5 +33,5 @@ def test_a_name_that_is_more_than_a_name_is_refused() -> None:
 
 
 def test_the_cost_ledger_admits_its_own_schema_statement() -> None:
-    sql = Statements("example", "example.cost", "example.usage")
+    sql = Statements("example", "example.cost", "example.usage", "example.allowance")
     sql.check(sql.create_schema)

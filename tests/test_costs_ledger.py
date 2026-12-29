@@ -862,15 +862,31 @@ def test_a_window_that_closes_during_the_run_does_not_flush(world: tuple[FakeS3,
 # ----------------------------------------------------------------------------- allowances
 
 
-def _plan_weeks(used: float | None, *, at: datetime, resets: datetime) -> list[tuple[str, datetime, list[tuple[object, ...]]]]:
+def _plan_weeks(
+    used: float | None, *, at: datetime, resets: datetime
+) -> list[tuple[str, datetime, list[tuple[object, ...]]]]:
     stored = [("alpha", at, resets, used, 60.0, at, "reading", "")]
     return [("alpha", resets, stored)]
 
 
-def _line_month(line_id: str, days: list[tuple[date, float]], through: date) -> list[tuple[object, ...]]:
+def _line_month(line_id: str, days: list[tuple[date, float]], through: date | None) -> list[tuple[object, ...]]:
     at = datetime(2026, 3, 20, tzinfo=UTC)
     return [
-        (line_id, line_id, line_id, day, None, mtd, None, None, "reading", at, through, 0.0, None)
+        (
+            line_id,
+            line_id,
+            line_id,
+            day,
+            None,
+            mtd,
+            None,
+            None,
+            "reading",
+            at,
+            min(day, through) if through else None,
+            0.0,
+            None,
+        )
         for day, mtd in days
     ]
 
@@ -901,7 +917,9 @@ def test_an_allowance_row_keeps_unknown_plan_values_null_and_skips_last_week() -
     spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100)
     resets = datetime(2026, 3, 21, tzinfo=UTC)
     now = resets - timedelta(hours=48)
-    [row] = allowance_rows([], _plan_weeks(None, at=now, resets=resets), now, None, spec)
+    weeks = _plan_weeks(40.0, at=now - timedelta(hours=1), resets=resets)
+    weeks[0][2].extend(_plan_weeks(None, at=now, resets=resets)[0][2])
+    [row] = allowance_rows([], weeks, now, None, spec)
     assert row["used"] is None and row["line"] is None and row["will_expire"] is None
     old = resets - timedelta(days=7)
     assert allowance_rows([], _plan_weeks(40.0, at=now, resets=old), now, None, spec) == []
@@ -936,9 +954,77 @@ def test_an_unknown_credit_split_keeps_nulls_and_outside_credits_add_no_row() ->
     outside = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=200.0, start=date(2026, 4, 1), end=date(2026, 4, 30))])
     assert allowance_rows(_line_month("vendor_b", missing, date(2026, 3, 10)), [], now, {"vendor_b": outside}) == []
     no_end = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=200.0, start=start)])
-    [row] = allowance_rows(_line_month("vendor_b", [(date(2026, 3, n), float(2 * n)) for n in range(1, 11)], date(2026, 3, 10)), [], now, {"vendor_b": no_end})
+    [row] = allowance_rows(
+        _line_month("vendor_b", [(date(2026, 3, n), float(2 * n)) for n in range(1, 11)], date(2026, 3, 10)),
+        [],
+        now,
+        {"vendor_b": no_end},
+    )
     assert row["used"] == 20.0 and row["ends"] is None and row["line"] is None and row["will_expire"] is None
     assert allowance_rows([], [], now) == []
+
+
+@pytest.mark.parametrize(
+    ("through", "used"),
+    [
+        pytest.param(date(2026, 3, 2), 2.0, id="exclude-partial-day"),
+        pytest.param(None, 2.0, id="exclude-today-without-cutoff"),
+        pytest.param(MARCH, 9.0, id="replace-yesterdays-partial-total"),
+    ],
+)
+def test_credit_counts_only_complete_days_by_coverage_date(through: date | None, used: float) -> None:
+    now = datetime(2026, 3, 2, 12, tzinfo=UTC)
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=31, start=MARCH, end=date(2026, 3, 31))])
+    month = _line_month("vendor_b", [(MARCH, 2.0), (now.date(), 9.0)], through)
+    [row] = allowance_rows(month, [], now, {"vendor_b": spec})
+    assert row["used"] == used and row["line"] == 1.0
+
+
+def test_a_credit_with_only_pre_window_spend_has_no_measured_day() -> None:
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=31, start=IN_WINDOW.date(), end=date(2026, 3, 31))])
+    month = _line_month("vendor_b", [(MARCH, 2.0)], MARCH)
+    [row] = allowance_rows(month, [], IN_WINDOW, {"vendor_b": spec})
+    assert row["used"] is None and row["line"] is None and row["will_expire"] is None
+
+
+def test_an_exhausted_credit_includes_what_it_paid_before_this_month() -> None:
+    credit = cfg.CreditSpec(amount_usd=10, start=date(2026, 2, 20), remaining_usd=2, end=date(2026, 3, 31))
+    month = _line_month("vendor_b", [(MARCH, 4.0)], MARCH)
+    [row] = allowance_rows(month, [], IN_WINDOW, {"vendor_b": cfg.LineSpec(credits=[credit])})
+    assert row["used"] == 10.0 and row["will_expire"] == 0.0
+
+
+@pytest.mark.parametrize("model_collision", [True, False])
+def test_duplicate_allowance_sources_fail_before_writing(
+    world: tuple[FakeS3, FakeDb, Path], model_collision: bool
+) -> None:
+    s3, db, tmp = world
+    lg = ledger(tmp, s3, db)
+    credits = lg.config.providers["vendor_b"].credits
+    if model_collision:
+        assert lg.config.usage is not None
+        lg.config.usage.labels["vendor_b:credit:2026-03-01"] = "Alpha"
+    else:
+        credits.append(credits[0])
+    with pytest.raises(ValueError, match="duplicate allowance source"):
+        run(lg)
+    assert s3.puts == [] and db.connects == 0
+    assert not (tmp / lg.config.state_file).exists()
+
+
+def test_aws_credit_uses_the_completed_export_even_when_a_partial_reading_is_stored(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    lg = ledger(tmp, s3, db)
+    lg.config.aws.services["Example Compute"].credits.append(cfg.CreditSpec(amount_usd=100, start=MARCH))
+    run(lg)
+    # Day 20 was partial. The next export revises its charge and includes a partial day 21.
+    rows = [cur_row(date(2026, 3, n), 2.0, "Example Compute") for n in range(1, 22)]
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet", parquet(rows))
+    lg.clock = lambda: IN_WINDOW + timedelta(days=1)
+    run(lg)
+    assert db.allowance["aws:Example Compute:credit:2026-03-01", lg.clock().date()]["used"] == 40.0
 
 
 def test_allowances_publish_and_persist_and_a_later_read_same_day_replaces_the_row(
@@ -1420,7 +1506,7 @@ def test_live_alerts_page_and_a_failing_transport_fails_the_run(world: tuple[Fak
 
 
 def test_the_fence_refuses_any_statement_outside_the_two_tables() -> None:
-    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow")
+    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow", "example.allowance_shadow")
     for query in sql.all():
         sql.check(query)
     for bad in (
@@ -1567,7 +1653,7 @@ def test_queued_health_lines_stop_at_a_week_of_runs() -> None:
 
 
 def test_the_fence_admits_the_console_statements_by_exact_text_only() -> None:
-    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow")
+    sql = Statements("example", "example.cost_line_day_shadow", "example.usage_meter_hour_shadow", "example.allowance_shadow")
     for query in sql.console_statements:
         sql.check(query)
     for bad in (

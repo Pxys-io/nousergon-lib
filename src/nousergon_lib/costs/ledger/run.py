@@ -23,7 +23,7 @@ The write window is the first five minutes of each UTC hour. The steps, in order
    budget (the pairs paged ride in the state file). Publish a closed month once per export revision. With a
    ``review``, review each closed month after its record (:mod:`.review`).
 
-While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and both tables carry the
+While ``shadow`` is true every S3 key is under ``<prefix>shadow/`` and the tables carry the
 ``_shadow`` suffix; a key outside the ledger's own prefix is refused before any request.
 """
 
@@ -56,7 +56,7 @@ from nousergon_lib.costs.ledger.cur import (
 from nousergon_lib.costs.ledger.expenses import provider_snapshot
 from nousergon_lib.costs.ledger.lines import (
     Line,
-    aws_backfill,
+    aws_daily,
     aws_export_through,
     backfill_rows,
     lines_from,
@@ -168,7 +168,12 @@ class Ledger:
     def statements(self) -> Statements:
         c = self.config
         return Statements(
-            c.schema_name, c.cost_relation, c.usage_relation, c.console_schema, "shadow" if c.shadow else "live"
+            c.schema_name,
+            c.cost_relation,
+            c.usage_relation,
+            c.allowance_relation,
+            c.console_schema,
+            "shadow" if c.shadow else "live",
         )
 
 
@@ -179,6 +184,7 @@ def collect_month(
     now: datetime,
     monitor: Mapping[str, object] | None,
     spend_document: Mapping[str, object] | None,
+    daily: Mapping[str, Mapping[date, float]],
 ) -> None:
     """Fold this run's lines into the readback and queue every change in the outbox."""
     config = ledger.config
@@ -215,7 +221,7 @@ def collect_month(
     _ = buffer(
         stored,
         pending,
-        backfill_rows(every, period, aws_backfill(doc), snapshots, held, day, now),
+        backfill_rows(every, period, daily, snapshots, held, day, now),
         COLUMNS,
         MONTH_FIELDS,
         keys,
@@ -324,10 +330,11 @@ def run(ledger: Ledger) -> dict[str, object]:
     ledger.step = "load state"
     state = LedgerState.load(path)
     ledger.step = "collect"
-    collect_month(state, ledger, doc, now, monitor, spend_document)
+    daily = aws_daily(doc)
+    collect_month(state, ledger, doc, now, monitor, spend_document, daily)
     if config.usage is not None:
         collect_usage(state, ledger.read, now, usage_readings(ledger), config.usage)
-    allowances = allowance_rows(state.month, state.weeks, now, credited_lines(config), config.usage)
+    allowances = allowance_rows(state.month, state.weeks, now, credited_lines(config), config.usage, daily)
     collect_allowances(state, allowances, now)
     window = write_window(now)
     first = window is not None and (state.window is None or state.window < window)

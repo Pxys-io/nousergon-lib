@@ -44,6 +44,7 @@ from nousergon_lib.costs.ledger.store import (
     Values,
     Week,
 )
+from nousergon_lib.costs.ledger.usage import WEEK
 
 UTC = timezone.utc
 Row = dict[str, object]
@@ -518,16 +519,21 @@ def console_spend(rows: Sequence[Row], doc: Mapping[str, object], now: datetime)
     return {"services": services, "providers": providers, "daily_charts": daily, "fleet_totals": fleet}
 
 
-WEEK = timedelta(hours=168)
-
-
-def _figure(value: object) -> float | None:
-    if value is None:
-        return None
-    try:
-        return num(float(str(value)))
-    except (TypeError, ValueError):
-        return None
+def _complete_daily(
+    recs: Sequence[Values], today: date, aws: Mapping[date, float] | None
+) -> Mapping[date, float | None]:
+    """Use the export's complete days directly. A provider reading can revise an earlier day's total."""
+    if aws is not None:
+        return {d: value for d, value in aws.items() if d < today}
+    trend: dict[date, float | None] = {}
+    for r in sorted(recs, key=lambda r: cast(date, r[DAY])):
+        through = cast(date, r[THROUGH] or r[DAY])
+        if today.replace(day=1) <= through < today:
+            trend[through] = num(r[MTD])
+    if trend:
+        for n in range(1, max(trend).day):
+            trend.setdefault(today.replace(day=n), None)
+    return trend_daily(trend)
 
 
 def allowance_rows(
@@ -536,6 +542,7 @@ def allowance_rows(
     now: datetime,
     credits: Mapping[str, LineSpec] | None = None,
     usage: UsageSpec | None = None,
+    aws: Mapping[str, Mapping[date, float]] | None = None,
 ) -> list[Row]:
     """One allowance row per active source for the run's UTC day.
 
@@ -547,23 +554,26 @@ def allowance_rows(
     today = now.astimezone(UTC).date()
     out: list[Row] = []
     if usage is not None:
-        plans: dict[str, tuple[datetime, list[Values]]] = {}
         for model, resets, stored in weeks:
-            if model not in usage.labels:
-                continue
             start = resets - WEEK
-            if start <= now < resets:
-                plans[model] = (resets, stored)
-        for model, (resets, stored) in plans.items():
-            rows = sorted(stored, key=lambda r: cast(datetime, r[1]))
-            newest = next((r for r in reversed(rows) if r[3] is not None), None)
-            used = _figure(newest[3]) if newest is not None else None
+            if model not in usage.labels or not start <= now < resets:
+                continue
+            newest = max(
+                (r for r in stored if start <= cast(datetime, r[5]) <= now),
+                key=lambda r: cast(datetime, r[5]),
+                default=None,
+            )
+            if newest is None:
+                continue
+            used = num(newest[3])
             line: float | None = None
             will_expire: float | None = None
-            if used is not None:
-                elapsed = max(timedelta(hours=1), now - (resets - WEEK)).total_seconds() / 3600
-                line = round(100.0 * elapsed / 168.0, 2)
-                will_expire = round(max(0.0, 100.0 - used * 168.0 / elapsed), 2)
+            if used is not None and 0 <= used <= 100:
+                elapsed = max(timedelta(hours=1), now - start)
+                line = round(100 * (elapsed / WEEK), 2)
+                will_expire = round(max(0.0, 100 - used * (WEEK / elapsed)), 2)
+            else:
+                used = None
             out.append(
                 {
                     "source": model,
@@ -577,38 +587,32 @@ def allowance_rows(
     by_line: dict[str, list[Values]] = {}
     for rec in month:
         by_line.setdefault(str(rec[LINE]), []).append(rec)
+    sources: set[str] = set(usage.labels) if usage is not None else set()
     for line_id, spec in (credits or {}).items():
-        if not spec.credits:
-            continue
-        recs = sorted(by_line.get(line_id, []), key=lambda r: cast(date, r[DAY]))
-        readings = [r for r in recs if r[SOURCE] == "reading"]
-        last = readings[-1] if readings else (recs[-1] if recs else None)
-        if last is None:
-            through = today - timedelta(days=1)
-            series: Mapping[date, float | None] = {}
-        else:
-            stored_through = last[THROUGH]
-            through = stored_through if isinstance(stored_through, date) else cast(date, last[DAY])
-            trend: dict[date, float | None] = {
-                cast(date, r[DAY]): _figure(r[MTD]) for r in recs if cast(date, r[DAY]) <= through
-            }
-            trend.setdefault(through, None)
-            series = trend_daily(trend)
+        daily = (aws or {}).get(line_id, {}) if line_id.startswith("aws:") else None
+        series = _complete_daily(by_line.get(line_id, []), today, daily)
+        through = max(series, default=None)
         for credit in spec.credits:
+            source = f"{line_id}:credit:{credit.start.isoformat()}"
+            if source in sources:
+                raise ValueError("duplicate allowance source")
+            sources.add(source)
             split = split_credit(series, Credit(credit.amount_usd, credit.start, credit.end, credit.remaining_usd))
             series = split.paid_daily
             if not (credit.start <= today and (credit.end is None or today <= credit.end)):
                 continue
-            used = split.credit_usd
+            used = split.credit_usd if through is not None and through >= credit.start else None
+            if used is not None and credit.start < today.replace(day=1) and credit.remaining_usd is not None:
+                used += credit.amount_usd - credit.remaining_usd
             line = will_expire = None
-            if used is not None and credit.end is not None:
+            if used is not None and through is not None and credit.end is not None:
                 window_days = (credit.end - credit.start).days + 1
-                elapsed_days = max(1, (through - credit.start).days + 1)
+                elapsed_days = (through - credit.start).days + 1
                 line = round(credit.amount_usd * elapsed_days / window_days, 2)
                 will_expire = round(max(0.0, credit.amount_usd - used * window_days / elapsed_days), 2)
             out.append(
                 {
-                    "source": f"{line_id}:credit:{credit.start.isoformat()}",
+                    "source": source,
                     "unit": "usd",
                     "used": None if used is None else round(used, 2),
                     "line": line,

@@ -150,11 +150,12 @@ class Connection(Protocol):
 
 @dataclass(frozen=True)
 class Statements:
-    """Every statement the ledger runs, for one pair of tables."""
+    """Every statement the ledger runs, for one set of tables."""
 
     schema: str
     cost: str
     usage: str
+    allowance: str
     #: The console's schema, which its read-only role reads. Views only: no table of the ledger's is there.
     console: str = "console"
     #: ``live`` or ``shadow``. A shadow ledger never replaces a view the live ledger made.
@@ -169,11 +170,6 @@ class Statements:
     def health(self) -> str:
         """One health line per run, beside the cost table, so a shadow ledger has its own."""
         return f"{self.cost}_health"
-
-    @property
-    def allowance(self) -> str:
-        """The daily allowance rows, in the ledger's schema, with its own shadow table."""
-        return f"{self.schema}.allowance{'_shadow' if self.mode == 'shadow' else ''}"
 
     @property
     def create_schema(self) -> str:

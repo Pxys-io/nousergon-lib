@@ -365,9 +365,9 @@ def lines_from(
     return out
 
 
-def aws_backfill(doc: Mapping[str, object]) -> dict[str, list[tuple[date, float]]]:
-    """line_id -> (day, month to date through that day), from the AWS document's daily series."""
-    out: dict[str, list[tuple[date, float]]] = {}
+def aws_daily(doc: Mapping[str, object]) -> dict[str, dict[date, float]]:
+    """Spend by line and complete day from the AWS document."""
+    out: dict[str, dict[date, float]] = {}
     for raw in cast(list[object], doc.get("daily_charts") or []):
         if not isinstance(raw, Mapping):
             continue
@@ -381,7 +381,7 @@ def aws_backfill(doc: Mapping[str, object]) -> dict[str, list[tuple[date, float]
             if usd is not None and d is not None:
                 daily[d] = usd
         if r.get("key"):
-            out[f"aws:{r['key']}"] = list(month_to_date(daily).items())
+            out[f"aws:{r['key']}"] = daily
     return out
 
 
@@ -481,7 +481,7 @@ def reading_rows(
 def backfill_rows(
     lines: Sequence[Line],
     period: str,
-    aws: Mapping[str, list[tuple[date, float]]],
+    aws: Mapping[str, Mapping[date, float]],
     providers: Mapping[date, Mapping[str, float]],
     stored: set[tuple[str, date]],
     before: date,
@@ -491,7 +491,7 @@ def backfill_rows(
     out: list[tuple[object, ...]] = []
     for ln in lines:
         if ln.provider == "aws":
-            points = aws.get(ln.line_id, [])
+            points = list(month_to_date(aws.get(ln.line_id, {})).items())
         else:
             points = [(d, vals[ln.line_id]) for d, vals in sorted(providers.items()) if ln.line_id in vals]
         for d, mtd in points:
