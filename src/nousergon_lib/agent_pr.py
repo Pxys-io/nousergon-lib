@@ -307,8 +307,9 @@ def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
         clone = Clone(Path(directory), repo)
         clone.git("fetch", "--quiet", "--no-tags", clone.url,
                   f"{head}:refs/heads/head", f"refs/heads/{BASE}:refs/heads/base", login=True)
-        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"),
-                                tested=clone.merged("base", head))
+        merged = clone.merged("base", head)
+        found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"), tested=merged)
+        policy_at(clone.root, merged)  # what the next change will be judged by
         return sorted({*lines_of(found), *declared(body)})
 
 
