@@ -64,10 +64,10 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Final, Literal, Protocol, TypedDict, cast, get_args
+from typing import Annotated, Final, Generic, Literal, Protocol, TypeVar, cast, get_args
 
-from pydantic import TypeAdapter
-from typing_extensions import Required
+from pydantic import Field, TypeAdapter
+from typing_extensions import Required, TypedDict
 
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
@@ -122,28 +122,11 @@ STARTED_BY: Final = re.compile(r"^[ \t]*(WantedBy|RequiredBy|UpheldBy)[ \t]*=[ \
 NAMING: Final = re.compile(r"(?:^|\0)[^\w#;\n\0]*(Alias|Also)\b", re.MULTILINE)
 #: A unit name that systemctl takes as it is written; it escapes any other character.
 UNIT_NAME: Final = re.compile(r"[A-Za-z0-9:_.\\@-]+")
-#: The monotonic timer settings of a `[Timer]` section (systemd.timer(5)).
-TIMER_MONOTONIC: Final = frozenset(
-    {"OnActiveSec", "OnBootSec", "OnStartupSec", "OnUnitActiveSec", "OnUnitInactiveSec"}
-)
-#: systemd's never-expiring time span, as `systemd-analyze timespan infinity` prints it.
+#: systemd's unset or infinite deadlines, as uint64 microseconds on D-Bus.
 USEC_INFINITY: Final = 2**64 - 1
-#: Virtualization identifiers systemd treats as a container, where OnBootSec= maps to OnStartupSec=.
-CONTAINER_VIRTUALIZATIONS: Final = frozenset(
-    {
-        "openvz",
-        "lxc",
-        "lxc-libvirt",
-        "systemd-nspawn",
-        "docker",
-        "podman",
-        "rkt",
-        "wsl",
-        "proot",
-        "pouch",
-        "private-users",
-    }
-)
+Usec = Annotated[int, Field(ge=0, le=USEC_INFINITY)]
+MonotonicBase = Literal["OnActiveUSec", "OnBootUSec", "OnStartupUSec", "OnUnitActiveUSec", "OnUnitInactiveUSec"]
+SYSTEMD_BUS: Final = "org.freedesktop.systemd1"
 #: CloudWatch's static comparisons that a 0 can breach and a 1 not.
 COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
     "LessThanThreshold": operator.lt,
@@ -217,69 +200,37 @@ def template(unit: str) -> str:
     return re.sub(r"@.+(?=\.)", "@", unit)
 
 
-@dataclass(frozen=True)
-class TimerFile:
-    """The schedule settings of a timer unit file, read with systemd's line continuation and reset rules."""
-
-    calendar: tuple[str, ...] = ()
-    monotonic: tuple[tuple[str, str], ...] = ()
-    unit: str | None = None
-    wake: bool = False
+T = TypeVar("T")
 
 
-def _unit_lines(text: str) -> list[str]:
-    """A unit file's logical lines: comments dropped and backslash continuations joined."""
-    lines: list[str] = []
-    pending: str | None = None
-    for raw in text.splitlines():
-        if pending is None:
-            if raw.lstrip().startswith(("#", ";")):
-                continue
-            line = raw
-        else:
-            line = pending + " " + raw
-            pending = None
-        if (len(line) - len(line.rstrip("\\"))) % 2:
-            pending = line[:-1]
-            continue
-        lines.append(line)
-    if pending is not None:
-        lines.append(pending)
-    return lines
+class BusValue(TypedDict, Generic[T]):
+    data: T
 
 
-def _boolean(value: str) -> bool:
-    return value.strip().lower() in {"1", "yes", "true", "on", "y", "t"}
+class TimerProperties(TypedDict):
+    """The loaded timer schedule and deadlines from org.freedesktop.systemd1.Timer."""
+
+    NextElapseUSecRealtime: BusValue[Usec]
+    NextElapseUSecMonotonic: BusValue[Usec]
+    TimersCalendar: BusValue[list[tuple[Literal["OnCalendar"], str, Usec]]]
+    TimersMonotonic: BusValue[list[tuple[MonotonicBase, Usec, Usec]]]
+    Unit: BusValue[str]
+    LastTriggerUSecMonotonic: BusValue[Usec]
+    RemainAfterElapse: BusValue[bool]
+    Result: BusValue[str]
 
 
-def timer_file(text: str) -> TimerFile:
-    """Read a timer unit's `[Timer]` schedule, honoring an empty setting's reset of every timer."""
-    section: str | None = None
-    calendar: list[str] = []
-    monotonic: list[tuple[str, str]] = []
-    unit: str | None = None
-    wake = False
-    for line in _unit_lines(text):
-        if (header := SECTION.match(line)) is not None:
-            section = header[1]
-            continue
-        if section != "Timer" or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip()
-        if key == "OnCalendar" or key in TIMER_MONOTONIC:
-            if not value:
-                calendar.clear()
-                monotonic.clear()
-            elif key == "OnCalendar":
-                calendar.append(value)
-            else:
-                monotonic.append((key, value))
-        elif key == "Unit":
-            unit = value or None
-        elif key == "WakeSystem":
-            wake = bool(value) and _boolean(value)
-    return TimerFile(tuple(calendar), tuple(monotonic), unit, wake)
+class TimerReply(TypedDict):
+    type: Literal["a{sv}"]
+    data: tuple[TimerProperties]
+
+
+TIMER_REPLY: Final = TypeAdapter(TimerReply)
+
+
+def timer_object(unit: str) -> str:
+    """The unit label escaped as systemd escapes it in a D-Bus object path."""
+    return "/org/freedesktop/systemd1/unit/" + re.sub(r"^[0-9]|[^A-Za-z0-9]", lambda c: f"_{ord(c[0]):02x}", unit)
 
 
 @dataclass(frozen=True)
@@ -569,9 +520,7 @@ def run_command(argv: Sequence[str], *, show_failure: bool = False) -> str:
                     fields = cast(dict[str, object], record)
                     if isinstance(fields.get("step"), str) and isinstance(fields.get("outcome"), str):
                         structured_lines.append(fields)
-        raise CommandFailed(
-            done.returncode, stdout=done.stdout[:STDOUT_KEPT_CHARS], structured_lines=structured_lines
-        )
+        raise CommandFailed(done.returncode, stdout=done.stdout[:STDOUT_KEPT_CHARS], structured_lines=structured_lines)
     return done.stdout.strip()
 
 
@@ -951,7 +900,9 @@ class Deployer:
         _ = self.run([python, "-m", "venv", str(target)])
         file = target / "host.lock"
         _ = file.write_bytes(lock)
-        _ = self.run([str(target / "bin/pip"), "install", "--no-cache-dir", "--no-deps", "--require-hashes", "-r", str(file)])
+        _ = self.run(
+            [str(target / "bin/pip"), "install", "--no-cache-dir", "--no-deps", "--require-hashes", "-r", str(file)]
+        )
 
     def venv(self, pin: ReleasePin) -> Path:
         """The virtualenv of the pinned lock, Python and `prepare` commands, built in place once (each
@@ -1116,28 +1067,15 @@ class Deployer:
             if state.unlogged and unit in desired:
                 add(unit)
         for unit, digest in sorted(desired.items()):
-            state = records.get(unit)
-            if state is None:
-                old = self.timer_digest(before, unit)
-                if old is None or old == digest:
-                    records[unit] = TimerState(armed=digest)
-                    changed = True
-                    continue
-                need = True
-            else:
-                if state.armed == digest:
-                    continue
-                if state.armed is None and before is not None:
-                    old = self.timer_digest(before, unit)
-                    if old is not None and old == digest:
-                        records[unit] = replace(state, armed=digest)
-                        changed = True
-                        continue
-                need = True
-            if not need:
+            state = records.get(unit, TimerState())
+            if state.armed == digest:
+                continue
+            if state.armed is None and self.timer_digest(before, unit) in (None, digest):
+                records[unit] = replace(state, armed=digest)
+                changed = True
                 continue
             invocation = self.show(unit, "InvocationID")[0]
-            records[unit] = replace(records.get(unit, TimerState()), pending=digest, before=invocation)
+            records[unit] = replace(state, pending=digest, before=invocation)
             TimerState.write(root, records)
             _ = self.run(["systemctl", "restart", unit])
             records[unit] = replace(records[unit], armed=digest, pending=None, before=None, unlogged=True)
@@ -1147,117 +1085,123 @@ class Deployer:
             TimerState.write(root, records)
         return restarted
 
-    def timer_span(self, text: str, place: str) -> int:
-        """A time span in microseconds, by systemd's own parser."""
-        try:
-            output = self.run(["systemd-analyze", "timespan", text])
-        except CommandFailed:
-            raise Drift(f"{place}: its time span cannot be read by systemd") from None
-        numbers = [int(found) for found in re.findall(r"^\s*[^:\n]*:\s*(\d+)\s*$", output, re.MULTILINE)]
-        if not numbers:
-            raise Drift(f"{place}: systemd-analyze timespan reported no time")
-        return max(numbers)
-
     def timer_calendar_future(self, expression: str, place: str) -> bool:
-        """Whether a calendar expression has an elapse still to come, by systemd's own reading."""
+        """Let systemd evaluate its normalized calendar expression at the current wall time."""
         try:
-            output = self.run(["systemd-analyze", "calendar", expression])
-        except CommandFailed:
-            raise Drift(f"{place}: its OnCalendar= cannot be read by systemd") from None
-        found = re.search(r"^\s*Next elapse:\s*(.*?)\s*$", output, re.MULTILINE)
+            output = self.run(["systemd-analyze", "calendar", "--", expression])
+        except (CommandFailed, OSError):
+            raise Drift(f"{place}: systemd cannot read its calendar schedule") from None
+        found = re.search(r"^\s*Next elapse:[ \t]+(.+)$", output, re.MULTILINE)
         if found is None:
             raise Drift(f"{place}: systemd-analyze calendar reported no next elapse")
-        return found[1].lower() != "never"
+        return found[1] != "never"
 
-    def timer_timestamp(self, unit: str, property: str, place: str) -> int:
-        value = self.show(unit, property)[0].strip()
-        if not value.isdigit():
-            raise Drift(f"{place}: systemd reports no {property}")
+    def timer_timestamp(self, unit: str | None, prop: str, place: str) -> int:
+        try:
+            value = (self.manager_show(prop) if unit is None else self.show(unit, prop))[0]
+        except (CommandFailed, OSError, Unproven):
+            raise Drift(f"{place}: systemd reports no usable {prop}") from None
+        if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= USEC_INFINITY:
+            raise Drift(f"{place}: systemd reports no usable {prop}")
         return int(value)
 
-    def containerized(self) -> bool:
-        value = self.manager_show("Virtualization")[0].strip()
-        return value in CONTAINER_VIRTUALIZATIONS or value.startswith("container-")
-
-    def manager_timestamp(self, property: str, place: str) -> int:
-        value = self.manager_show(property)[0].strip()
-        if not value.isdigit():
-            raise Drift(f"{place}: systemd reports no {property}")
-        return int(value)
-
-    def timer_has_future(self, unit: str, place: str, file: Path) -> bool:
-        """Whether the timer file names a time still to come, read with systemd's own parsers."""
-        schedule = timer_file(file.read_text(errors="replace"))
-        for expression in schedule.calendar:
-            if self.timer_calendar_future(expression, place):
-                return True
-        if not schedule.monotonic:
-            return False
-        clock = time.CLOCK_BOOTTIME if schedule.wake else time.CLOCK_MONOTONIC
-        now = time.clock_gettime(clock) * 1_000_000
-        for key, value in schedule.monotonic:
-            span = self.timer_span(value, place)
-            if span in (0, USEC_INFINITY):
+    def timer_has_future(self, unit: str, place: str, timer: TimerProperties) -> bool:
+        """Check the loaded schedule only when there is no next elapse to attest to it."""
+        future = False
+        for _, expression, _ in timer["TimersCalendar"]["data"]:
+            future |= self.timer_calendar_future(expression, place)
+        now = time.monotonic_ns() // 1000
+        # systemd shifts monotonic bases onto the wake clock using the current clock offset.
+        # This cancels out of the comparison, so both base and now can stay on CLOCK_MONOTONIC.
+        trigger = timer["LastTriggerUSecMonotonic"]["data"]
+        for key, span, _ in timer["TimersMonotonic"]["data"]:
+            if span == USEC_INFINITY:
                 continue
-            if key == "OnActiveSec":
-                base = self.timer_timestamp(unit, "ActiveEnterTimestampMonotonic", place)
-                if base == 0:
-                    continue
-            elif key == "OnBootSec":
-                base = self.manager_timestamp("UserspaceTimestampMonotonic", place) if self.containerized() else 0
-            elif key == "OnStartupSec":
-                base = self.manager_timestamp("UserspaceTimestampMonotonic", place)
-            elif key in ("OnUnitActiveSec", "OnUnitInactiveSec"):
-                target = schedule.unit or f"{unit.removesuffix('.timer')}.service"
-                substate, active, inactive = self.show(
-                    target,
-                    "SubState",
-                    "ActiveEnterTimestampMonotonic",
-                    "InactiveEnterTimestampMonotonic",
-                )
-                if substate == "running":  # systemd leaves a recurring timer unarmed while its service runs
-                    continue
-                raw = active if key == "OnUnitActiveSec" else inactive
-                if not raw.strip().isdigit():
-                    continue
-                base = int(raw.strip())
-                if base == 0:
-                    continue
+            if key == "OnBootUSec":
+                try:
+                    _ = self.run(["systemd-detect-virt", "--container", "--quiet"])
+                except CommandFailed as failure:
+                    if failure.returncode != 1:
+                        raise Drift(f"{place}: systemd cannot determine the boot clock base") from None
+                    base = 0
+                except OSError:
+                    raise Drift(f"{place}: systemd cannot determine the boot clock base") from None
+                else:
+                    base = self.timer_timestamp(None, "UserspaceTimestampMonotonic", place)
+            elif key == "OnStartupUSec":
+                base = self.timer_timestamp(None, "UserspaceTimestampMonotonic", place)
+            elif key == "OnActiveUSec":
+                base = self.timer_timestamp(unit, "InactiveExitTimestampMonotonic", place)
+                if not base:
+                    raise Drift(f"{place}: systemd reports no timer activation timestamp")
             else:
-                continue
-            if base + span > now:
-                return True
-        return False
+                target = timer["Unit"]["data"]
+                if not target or target.startswith("-"):
+                    raise Drift(f"{place}: systemd reports no usable triggered unit")
+                prop = (
+                    "InactiveExitTimestampMonotonic" if key == "OnUnitActiveUSec" else "InactiveEnterTimestampMonotonic"
+                )
+                base = max(self.timer_timestamp(target, prop, place), trigger)
+                if not base:  # never triggered and no matching event on the target yet
+                    continue
+            future |= now < base + span < USEC_INFINITY
+        return future
 
-    def check_timer_next(self, unit: str, place: str, file: Path) -> None:
-        """Fail an active timer that names a future time but has no next run in systemd."""
-        realtime, monotonic, substate = self.show(
-            unit, "NextElapseUSecRealtime", "NextElapseUSecMonotonic", "SubState"
+    def check_timer_next(self, unit: str, place: str, state: str) -> None:
+        """Use systemd's typed D-Bus values: systemctl show renders deadlines as human-readable text."""
+        if state not in ("active", "inactive"):
+            raise Drift(f"{place} is not active")
+        try:
+            output = self.run(
+                [
+                    "busctl",
+                    "--json=short",
+                    "call",
+                    SYSTEMD_BUS,
+                    timer_object(unit),
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    "s",
+                    f"{SYSTEMD_BUS}.Timer",
+                ]
+            )
+            (timer,) = TIMER_REPLY.validate_json(output, strict=True)["data"]
+        except (CommandFailed, OSError, ValueError):
+            raise Drift(f"{place}: systemd reports no usable timer schedule") from None
+        if timer["Result"]["data"] != "success":
+            raise Drift(f"{place}: systemd reports a timer failure")
+        scheduled = any(
+            timer[prop]["data"] not in (0, USEC_INFINITY)
+            for prop in ("NextElapseUSecRealtime", "NextElapseUSecMonotonic")
         )
-
-        def present(value: str) -> bool:
-            word = value.strip().lower()
-            if not word or word in {"0s", "infinity", "never", "n/a"}:
-                return False
-            if word.endswith("us") and word[:-2].isdigit():
-                return int(word[:-2]) not in (0, USEC_INFINITY)
-            return not word.isdigit() or int(word) not in (0, USEC_INFINITY)
-
-        if present(realtime) or present(monotonic):
-            return
-        if substate.strip() == "running":  # systemd re-arms a recurring timer when its service exits
-            return
-        if self.timer_has_future(unit, place, file):
-            raise Drift(f"{place}: {unit} names a time still to come but systemd has no next run")
+        if state == "active":
+            if scheduled:
+                return
+            try:
+                substate = self.show(unit, "SubState")[0]
+            except (CommandFailed, OSError, Unproven):
+                raise Drift(f"{place}: systemd reports no timer substate") from None
+            if substate == "running":
+                return  # systemd re-arms a recurring timer when its triggered unit exits
+        elif (
+            scheduled
+            or timer["RemainAfterElapse"]["data"]
+            or not (timer["TimersCalendar"]["data"] or timer["TimersMonotonic"]["data"])
+        ):
+            raise Drift(f"{place} is not active")
+        if self.timer_has_future(unit, place, timer):
+            raise Drift(f"{place} names a time still to come but systemd has no next run")
+        # An active timer may wait solely for a clock or timezone change; neither event has
+        # a deadline or a TimersCalendar/TimersMonotonic entry.
 
     def converge(self, release: Path | None, restart: Restart = "always") -> None:
         """Bring the unit directory and systemd to exactly what `release` declares; None or a staged
         release installs nothing. `current` already names it. The new timers are enabled and started
         before any old unit goes, so a renamed deploy timer never leaves the host without one. The
         workers are restarted as `restart` says; linking, reloading and enabling happen in every mode.
-        Restarting a changed timer re-arms it: a `Persistent=true` calendar timer triggers immediately
-        for a run missed while inactive, while an `OnUnitActiveSec=` timer's next run is still relative
-        to the triggered unit's last activation, so restarting does not fire a deadline already past."""
+        As described by systemd.timer(5), restarting a `Persistent=true` calendar timer can catch up
+        a missed run using its saved trigger timestamp, whereas `OnUnitActiveSec=` remains relative
+        to the triggered unit's last activation, not to the timer restart."""
         units = self.units(release) if release else None
         files = {path.name for path in (release / "systemd").iterdir()} if release and units else set[str]()
         enabled = units.enabled if units else ()
@@ -1324,12 +1268,12 @@ class Deployer:
             restart=restart,
             restarted=restarted,
         )
-        kept = {
-            unit: replace(state, unlogged=False) if state.unlogged else state
-            for unit, state in timer_records.items()
-            if unit in desired
-        }
-        if kept != timer_records or (not kept and TimerState.path(self.spec.root).exists()):
+        self.finish_timers(timer_records, desired)
+
+    def finish_timers(self, records: Mapping[str, TimerState], desired: Mapping[str, str]) -> None:
+        """Forget retired timers and acknowledge the restarts that have now been logged."""
+        kept = {unit: replace(state, unlogged=False) for unit, state in records.items() if unit in desired}
+        if kept != records:
             TimerState.write(self.spec.root, kept)
 
     def reloadable(self, origin: Path | None, release: Path) -> bool:
@@ -1523,20 +1467,17 @@ class Deployer:
             state, file = self.show(unit, "ActiveState", "FragmentPath")
             worker = units is not None and unit in units.workers
             expected = resolved / "systemd" / template(unit)
-            if state != "active":
-                past_only = (
-                    unit.endswith(".timer")
-                    and Path(file).resolve() == expected
-                    and not self.timer_has_future(unit, place, expected)
-                )
-                if not past_only:
-                    if worker and state in ("inactive", "failed"):
-                        raise Stopped(f"{place} is {state}")
-                    raise (Unproven if worker else Drift)(f"{place} is not active")
+            timer = unit.endswith(".timer")
+            if timer:
+                place = f"{place}: {unit}"
+            if state != "active" and not (timer and state == "inactive"):
+                if worker and state in ("inactive", "failed"):
+                    raise Stopped(f"{place} is {state}")
+                raise (Unproven if worker else Drift)(f"{place} is not active")
             if Path(file).resolve() != expected:
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
-            if unit.endswith(".timer"):
-                self.check_timer_next(unit, place, expected)
+            if timer:
+                self.check_timer_next(unit, place, state)
             if worker:  # only services have a main process
                 invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
                 if pid == "0":  # RemainAfterExit=, or a process systemd lost
@@ -1744,9 +1685,10 @@ class Deployer:
         results = {"previous": self.step("previous", lambda: point(root / "previous", record.prior))}
         if origin:
             results["current"] = self.step("current", lambda: point(root / "current", origin))
-        results["units"] = self.step("units", lambda: self.converge(origin, "never"))
-        if counted and results.get("current") is None:  # never under a stale link
-            results["restart"] = self.step("restart", lambda: self.restart(origin, "if_down"))
+        if results.get("current") is None:  # never install or arm units through a stale link
+            results["units"] = self.step("units", lambda: self.converge(origin, "never"))
+            if counted:
+                results["restart"] = self.step("restart", lambda: self.restart(origin, "if_down"))
         if origin:
             results["health"] = self.step("health", lambda: self.prove(origin))
         else:
@@ -2038,12 +1980,12 @@ class Deployer:
         Only while `current` names the target (its units run this deployer) does this one act: it
         finishes the activation forward, and a target that fails, or that deployer already held, is
         handed back. The handover is that deployer's own rollback without its restore: the
-        target's `.held` marker first, then `previous`, then `current` last, then a daemon reload, so
-        the next timer run is the replaced deployer's, which restarts and proves its release and
-        closes the record. That holds whichever deploy unit systemd still has loaded only because
-        both units run one command through `current` (Praxis: `praxis deploy`), so the deployer that
-        starts is always the one of the release `current` names. Its release's configuration is never read here. A record with no origin
-        has no deployer to hand back to and stays open for an operator."""
+        target's `.held` marker first, then `previous`, then `current` last. Changed timers must be
+        re-armed before handing over: their owned fragment links temporarily lead straight to the
+        origin. Both deploy units run the command through `current` (Praxis: `praxis deploy`), so a
+        stop before the handover still leaves this deployer in charge and a stop after it leaves the
+        old deployer to restore the ordinary links and close the record. The origin's configuration
+        is never read here. A record with no origin stays open for an operator."""
         root, target, origin = self.spec.root, record.target, record.origin
         if linked(root / "current") != target.resolve():
             self.log("activation", "left to the replaced deployer", release=target.name)
@@ -2073,37 +2015,38 @@ class Deployer:
         (target / ".held").touch()
         sync(target)
         point(root / "previous", record.prior)
-        point(root / "current", origin)
-        _ = self.run(["systemctl", "daemon-reload"])
-        timer_records = TimerState.read(root)
-        enabled_timers = sorted(
-            {
-                Path(link).name
-                for link in self.owned()
-                if "/" in link and Path(link).name.endswith(".timer")
-            }
-        )
+        timer_records, owned = TimerState.read(root), self.owned()
         desired = {
             unit: digest
-            for unit in enabled_timers
+            for link in owned
+            if "/" in link and (unit := Path(link).name).endswith(".timer")
             if (digest := self.timer_digest(origin, unit)) is not None
         }
-        timer_restarts = self.restart_timers(timer_records, desired, target) if desired or timer_records else []
+        fragments = {
+            name
+            for unit, digest in desired.items()
+            if digest != self.timer_digest(target, unit)
+            for name in (template(unit), unit)
+            if name in owned
+        }
+        for name in sorted(fragments):
+            file = origin / "systemd" / template(name)
+            if self.links().get(name) != str(file):
+                point(self.units_dir / name, file)
+        if fragments:
+            _ = self.run(["systemctl", "daemon-reload"])
+        timer_restarts = self.restart_timers(timer_records, desired, target)
         self.log(
             "activation",
-            "handed back",
+            "restoring timers",
             release=target.name,
             restoring=origin.name,
-            reason=problem,
             restarted=timer_restarts,
         )
-        kept = {
-            unit: replace(state, unlogged=False) if state.unlogged else state
-            for unit, state in timer_records.items()
-            if unit in desired
-        }
-        if kept != timer_records:
-            TimerState.write(root, kept)
+        self.finish_timers(timer_records, desired)
+        point(root / "current", origin)
+        _ = self.run(["systemctl", "daemon-reload"])
+        self.log("activation", "handed back", release=target.name, restoring=origin.name, reason=problem)
         return f"{problem}; handed back to the replaced deployer, whose next run restores {origin.name[:12]}"
 
     def settle(self, record: Activation, *, resumed: bool = False, reload: bool = False) -> str | None:

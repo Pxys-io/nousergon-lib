@@ -215,6 +215,22 @@ def test_each_release_is_installed_once_with_its_instance(host: Host) -> None:
         assert (tree(), show(WORKER, "InvocationID")) == before
 
 
+def test_a_release_with_a_new_calendar_rearms_the_elapsed_timer_only(host: Host) -> None:
+    """An elapsed one-shot must get a deadline without resetting the other timer."""
+    host.units[TICK] = TIMER.replace("yearly", "2020-01-01 00:00:00 UTC")
+    _ = host.commit()
+    assert host.deploy() == "ok"
+    assert show(TICK, "NextElapseUSecRealtime") in ("", "n/a")
+    tick, slot = show(TICK, "InvocationID"), show(SLOT, "InvocationID")
+    host.units[TICK] = TIMER
+    release = host.commit()
+    assert host.deploy() == "ok"
+    host.assert_runs(release)
+    assert show(TICK, "NextElapseUSecRealtime") not in ("", "n/a")
+    assert show(TICK, "InvocationID") != tick
+    assert show(SLOT, "InvocationID") == slot
+
+
 @pytest.mark.parametrize("failure", ["worker crash-loops into its start limit", "restart keeps the old program"])
 def test_a_release_whose_worker_does_not_run_it_is_rolled_back(host: Host, failure: str) -> None:
     """systemctl restart exits 0 in both cases. The start limit outlives a daemon-reload, so systemd
@@ -263,10 +279,20 @@ def test_no_run_is_ever_short_because_systemctl_answers_in_another_form(
     assert host.deploy() == "ok"
     monkeypatch.setattr(deploy_idle, "_remote_id", lambda *_: release.name)  # no GitHub here
     _ = (ROOT / "github-app.yaml").write_text("")  # host_deploy writes it before it fetches
-    deploy_idle.remember(ROOT, {
-        "component": PRODUCT, "started": time.time(), "folder": "", "token": "", "files": deploy_idle.files(ROOT),
-        "units": [WORKER, SLOT, TICK], "health": [], "report": ["cat", str(STATE)],
-        "config": str(release / "config/config.yaml")})
+    deploy_idle.remember(
+        ROOT,
+        {
+            "component": PRODUCT,
+            "started": time.time(),
+            "folder": "",
+            "token": "",
+            "files": deploy_idle.files(ROOT),
+            "units": [WORKER, SLOT, TICK],
+            "health": [],
+            "report": ["cat", str(STATE)],
+            "config": str(release / "config/config.yaml"),
+        },
+    )
     run = ["--config", f"{ROOT}/current/config/config.yaml", "deploy"]
     assert deploy_idle.unchanged(run), capfd.readouterr().out
     _ = sh("systemctl", "stop", SLOT)
@@ -285,8 +311,14 @@ def test_a_drop_in_that_still_uses_the_old_home_is_found_among_the_units_of_a_re
     (UNITS / f"{WORKER}.d").mkdir()
     _ = (UNITS / f"{WORKER}.d" / "old.conf").write_text("[Service]\nEnvironment=DATA=/srv/old-home/x\n")
     _ = sh("systemctl", "daemon-reload")
-    config = retired_uses.Config(check_id="retired-uses", bucket="example-bucket", cadence_minutes=1440,
-                                 grace_minutes=120, names=["old-home"], releases=["/opt/*/releases/*"])
+    config = retired_uses.Config(
+        check_id="retired-uses",
+        bucket="example-bucket",
+        cadence_minutes=1440,
+        grace_minutes=120,
+        names=["old-home"],
+        releases=["/opt/*/releases/*"],
+    )
     moved, others = retired_uses.measure(config, datetime.now(timezone.utc))
     assert moved.state == "attention" and f"{WORKER} (drop-in old.conf: old-home)" in moved.detail
     assert others.state == "ok" and " of 0 units" not in others.detail
