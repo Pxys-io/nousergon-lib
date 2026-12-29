@@ -136,10 +136,10 @@ Each line has a stable id. This rubric has {len(LINES)} lines. A new kind of fin
 
 **Pass or fail.** A change fails only when a defect is shown, with all three of these:
 1. **Real trigger:** a caller, file, setting or past event that exists today causes it. For a leak, lost data, a wrong trade or wrong spend, something normal use could plausibly cause is enough.
-2. **Real harm:** a silent wrong answer, one of those four, or something stuck until a person acts, and a rerun doesn't fix it.
+2. **Material harm:** something breaks or gives wrong results in use, a secret or private data gets out, money or trading is at risk, data is lost, a guard is loosened, or there is no way back.
 3. **This change causes it,** or the change doesn't do what it claims.
 
-Otherwise it passes. A missed section below is a note, with its file and line, so it isn't lost; it fails only when it does real harm under the rule above. The {len(LINES)} lines only say where to look; a review doesn't judge them one by one. A re-review looks only at the earlier findings and what changed since.
+Everything else goes into the answer as a note with its file and line, and the change passes. A missed section below is such a note unless it does material harm. The {len(LINES)} lines only say where to look; a review doesn't judge them one by one. A re-review looks only at the earlier findings and what changed since.
 
 ## How to answer
 The pull request body holds one fenced `yaml` block like this one, with an entry for every numbered line below. The example shows three of them. `python -m nousergon_lib.pr_rubric --blank` prints the whole block to fill in.
