@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import textwrap
@@ -25,12 +26,21 @@ class FakeS3:
     def __init__(self, error: Exception | None = None) -> None:
         self.calls: list[dict[str, Any]] = []
         self.error = error
+        self.read_error: Exception | None = None
 
     def put_object(self, **kwargs: Any) -> dict[str, Any]:
         if self.error is not None:
             raise self.error
         self.calls.append(kwargs)
         return {}
+
+    def get_object(self, **_: Any) -> dict[str, Any]:
+        """The last record written, as S3 gives it."""
+        if self.read_error is not None:
+            raise self.read_error
+        if not self.calls:
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": ""}}, "GetObject")
+        return {"Body": io.BytesIO(self.calls[-1]["Body"])}
 
 
 def script(tmp_path: Path, body: str) -> str:
@@ -220,6 +230,7 @@ def test_the_record_has_every_field_the_reader_needs(tmp_path: Path, monkeypatch
         "used_percent": 42.0,
         "resets_at": "2026-01-04T12:00:00+00:00",
         "week_start": "2025-12-28T12:00:00+00:00",
+        "first_seen": [[42.0, "2026-01-01T12:00:00Z"]],
     }
     assert isinstance(record["weekly"]["used_percent"], float)
     assert record["meter"] == {
@@ -330,3 +341,53 @@ def test_a_dry_run_does_not_write_a_valid_record(tmp_path: Path) -> None:
     assert measured["plan:codex"].state == "ok"
     assert measured["record"].detail == "dry run: not written"
     assert s3.calls == []
+
+
+def seen_after(s3: FakeS3, tmp_path: Path, hours: float, used: float, resets: datetime) -> list[list[Any]]:
+    """What the record says after a run at ``hours`` that reads this use and this reset time."""
+    window: dict[str, object] = {
+        "name": "primary", "used_percent": used, "window_minutes": float(WEEK), "resets_at": resets.isoformat()
+    }
+    now = NOW + timedelta(hours=hours)
+    measured = measure(config(tmp_path, "/codex"), now, "run", publish=True, read=lambda *_: [window], s3=s3)
+    assert [m.state for m in measured] == ["ok", "ok"]
+    return json.loads(s3.calls[-1]["Body"])["weekly"]["first_seen"]
+
+
+def test_the_hour_at_which_a_percent_was_reached_is_not_lost_with_the_next_reading(tmp_path: Path) -> None:
+    s3, resets = FakeS3(), NOW + timedelta(days=6)
+    assert seen_after(s3, tmp_path, 0, 49, resets) == [[49.0, "2026-01-01T12:00:00Z"]]
+    seen = seen_after(s3, tmp_path, 1, 52, resets + timedelta(seconds=40))
+    assert [percent for percent, _ in seen] == [49.0, 52.0]
+    later = seen_after(s3, tmp_path, 2, 52.6, resets)  # the same whole percent, so at most 101 entries in a week
+    assert [(p, datetime.fromisoformat(at)) for p, at in later] == [(49.0, NOW), (52.0, NOW + timedelta(hours=1))]
+
+
+def test_a_week_that_restarts_does_not_keep_the_hours_of_the_old_one(tmp_path: Path) -> None:
+    s3, resets = FakeS3(), NOW + timedelta(days=3)
+    seen_after(s3, tmp_path, 0, 40, resets)
+    seen_after(s3, tmp_path, 1, 60, resets)
+    given_back = seen_after(s3, tmp_path, 2, 45, resets)  # the use falls and the week stays
+    assert [percent for percent, _ in given_back] == [40.0, 45.0]
+    assert seen_after(s3, tmp_path, 3, 46, NOW + timedelta(days=7)) == [[46.0, "2026-01-01T15:00:00Z"]]
+
+
+@pytest.mark.parametrize("last", [
+    b"not json", b"[]", b'{"weekly": {"resets_at": "2026-01-07T12:00:00+00:00", "used_percent": 3}}',
+    b'{"weekly": {"resets_at": "2026-01-07T12:00:00+00:00", "first_seen": [[3]]}}'])
+def test_a_last_record_without_readable_hours_does_not_stop_the_meter(tmp_path: Path, last: bytes) -> None:
+    s3 = FakeS3()
+    s3.calls.append({"Body": last})
+    assert seen_after(s3, tmp_path, 0, 7, NOW + timedelta(days=6)) == [[7.0, "2026-01-01T12:00:00Z"]]
+
+
+def test_a_failed_read_of_the_last_record_does_not_wipe_its_hours(tmp_path: Path) -> None:
+    s3, resets = FakeS3(), NOW + timedelta(days=6)
+    seen_after(s3, tmp_path, 0, 49, resets)
+    s3.read_error = ClientError({"Error": {"Code": "SlowDown", "Message": ""}}, "GetObject")
+    window: dict[str, object] = {
+        "name": "primary", "used_percent": 50.0, "window_minutes": float(WEEK), "resets_at": resets.isoformat()
+    }
+    measured = by_key(measure(config(tmp_path, "/codex"), NOW, "run", publish=True, read=lambda *_: [window], s3=s3))
+    assert (measured["record"].state, measured["record"].detail) == ("unknown", "S3 answered SlowDown")
+    assert len(s3.calls) == 1

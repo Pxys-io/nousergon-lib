@@ -4,6 +4,10 @@ Sources: ``codex_plan`` (the Codex app-server), ``claude_plan`` (republishes a m
 reads no login or token) and ``claude_oauth`` (reads the Claude plan's usage endpoint with a file-backed
 sign-in it refreshes; see :mod:`nousergon_lib.spend.claude_oauth`).
 
+The Codex record's ``weekly.first_seen`` tells when this week's use grew: ``[percent, UTC time]`` of the first reading at
+or above each whole percent, oldest first, so the last entry is at most one percent below the use now. Each run carries
+it over from the record it replaces, and a new week starts it again.
+
 ``python -m nousergon_lib.spend.plan --config FILE [--publish]`` makes no model call. Without
 ``--publish`` no record is written, and ``claude_oauth`` sends no refresh and writes nothing beside its
 sign-in file: it reads with the stored access token while that is still valid.
@@ -23,11 +27,12 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import IO, Literal, Protocol, TypedDict, cast
+from typing import IO, Annotated, Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
 import boto3  # pyright: ignore[reportMissingTypeStubs] - boto3 has no inline types
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
@@ -51,6 +56,7 @@ class Weekly(TypedDict):
     used_percent: float
     resets_at: str
     week_start: str
+    first_seen: NotRequired[list[tuple[float, str]]]
 
 
 class PlanRecord(TypedDict):
@@ -398,11 +404,51 @@ def _measurement(
     return Measurement(key=key, state=state, detail=detail, observed_at=now, final_at=now, max_age=max_age)
 
 
+#: Two readings of one week may give reset times that differ by this much.
+SAME_WEEK = timedelta(minutes=5)
+
+
+class _LastWeek(BaseModel):
+    resets_at: AwareDatetime
+    first_seen: list[tuple[Annotated[float, Field(ge=0, le=100)], AwareDatetime]]
+
+
+class _LastRecord(BaseModel):
+    weekly: _LastWeek
+
+
+def first_seen(last: bytes | None, record: PlanRecord) -> list[tuple[float, str]]:
+    """When this week's use first reached each whole percent, from the ``last`` record and this reading."""
+    weekly = record["weekly"]
+    seen: list[tuple[float, str]] = []
+    try:
+        old = _LastRecord.model_validate_json(last).weekly if last is not None else None
+    except ValidationError:
+        old = None  # An older or damaged record: the list starts again with this reading.
+    if old and abs(old.resets_at - datetime.fromisoformat(weekly["resets_at"])) <= SAME_WEEK:
+        # A use that fell was given back, so what it had reached no longer counts.
+        seen = [(percent, _utc(at)) for percent, at in old.first_seen if percent <= weekly["used_percent"]]
+    if not seen or int(weekly["used_percent"]) > int(seen[-1][0]):
+        seen.append((weekly["used_percent"], record["utc"]))
+    return seen
+
+
+def _last_record(s3: S3Reader, bucket: str, key: str) -> bytes | None:
+    try:
+        return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    except ClientError as exc:
+        if _code(exc) == "NoSuchKey":
+            return None
+        raise  # Writing now would lose the times that the last record still holds.
+
+
 def _write(config: PlanConfig, record: PlanRecord, run_id: str, now: datetime, s3: S3 | None) -> Measurement:
     """Keep write failures in the check, including failures to construct the client."""
     try:
         client = s3 or cast(S3, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType] - SDK boundary
         bucket, _, key = config.record[len("s3://") :].partition("/")
+        if isinstance(config.source, CodexPlanSource):
+            record["weekly"]["first_seen"] = first_seen(_last_record(cast(S3Reader, client), bucket, key), record)
         client.put_object(
             Bucket=bucket, Key=key, Body=json.dumps(record, sort_keys=True).encode(), ContentType="application/json"
         )
