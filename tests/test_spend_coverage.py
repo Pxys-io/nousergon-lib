@@ -85,16 +85,16 @@ def test_a_listed_parameter_that_no_longer_exists_is_reported_as_stale() -> None
 def test_slack_patterns_track_each_agent_without_crossing_path_segments() -> None:
     cfg = {
         **CONFIG,
-        "spend_sources": {"slack": ["/alpha-engine/teammates/*/SLACK_*_TOKEN"]},
-        "no_cost": {"/alpha-engine/teammates/kit/SLACK_BOT_*": "free bot"},
+        "spend_sources": {"slack": ["/example/agents/*/SLACK_*_TOKEN"]},
+        "no_cost": {"/example/agents/beta/SLACK_BOT_*": "free bot"},
     }
     names = [
-        "/alpha-engine/teammates/scrum/SLACK_APP_TOKEN",
-        "/alpha-engine/teammates/kit/SLACK_BOT_TOKEN",
+        "/example/agents/alpha/SLACK_APP_TOKEN",
+        "/example/agents/beta/SLACK_BOT_TOKEN",
     ]
     assert _evaluate(names, cfg=cfg) == ("ok", {})
-    nested = "/alpha-engine/teammates/kit/sub/SLACK_APP_TOKEN"
-    secret = "/alpha-engine/teammates/kit/SLACK_SIGNING_SECRET"
+    nested = "/example/agents/beta/sub/SLACK_APP_TOKEN"
+    secret = "/example/agents/beta/SLACK_SIGNING_SECRET"
     status, findings = _evaluate([*names, nested, secret], cfg=cfg)
     assert status == "attention"
     assert findings == {"untracked": f"2 untracked credential(s): {secret}, {nested}"}
@@ -110,7 +110,7 @@ def test_only_patterns_matching_no_discovered_name_are_stale() -> None:
     assert "HOST_ID" not in findings["stale"]
 
 
-@pytest.mark.parametrize("pattern", ["/*", "**", "/*/*", "/alpha-engine/**/x"])
+@pytest.mark.parametrize("pattern", ["/*", "**", "/*/*", "/example/**/x"])
 def test_invalid_patterns_are_refused_at_load(pattern: str) -> None:
     with pytest.raises(ValueError):
         CoverageConfig.model_validate({**CONFIG, "no_cost": {pattern: "free"}})
