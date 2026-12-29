@@ -933,6 +933,28 @@ def test_a_stale_claim_record_keeps_its_issue_and_still_records_other_work(
 
 
 @mock_aws
+def test_a_stale_claim_record_keeps_an_item_at_a_review_that_is_over_or_from_one_that_is_open(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    settings = issue_ledger.Settings.model_validate({**REVIEWED.model_dump(), "claim_records": {"shipru": "claims.json"}})
+    world.add("a", 1)
+    pull = world.ask(2, body="Tracker: #1")
+    alone = world.add("a", 3, pull=True)
+    record = {"ran_at": iso(world.now + timedelta(minutes=50)), "rows": [
+        {"table": "issue", "item": f"example/a#{number}", "taken": iso(world.now), "ended": None} for number in (1, 3)]}
+    write_record("claims.json", record)
+    assert ledger.run(settings=settings)["open_reviews"].value == 1
+    world.close(pull, reason=None)  # from here on the record is stale
+    world.ask(3)
+    assert ledger.run(hours=2, settings=settings)["books"].state == "attention"
+    assert {name: row[1:] for name, row in ledger.items().items()} == {
+        "a#1": ("a new owner", None), "a#3": ("a review", alone["html_url"])}
+    world.requests["a", 3] = None
+    assert ledger.run(settings=settings)["open_reviews"].value == 0
+
+
+@mock_aws
 def test_a_stale_record_does_not_move_its_issue_to_an_older_waiting_comment(
     world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch
 ) -> None:

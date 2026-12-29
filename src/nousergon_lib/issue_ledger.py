@@ -84,7 +84,7 @@ out of both counts.
 
 **The books.** The measurement ``books`` is ``attention`` and names the items when a move does not start where the last
 one ended, an item disagrees with GitHub, or a claim record cannot be read or is more than an hour old. A failed
-record does not change the state of an issue that only it holds. The other measurements carry the day's figures. A run
+record does not change the state of an issue that only it holds, unless the issue stands at a review. The other measurements carry the day's figures. A run
 that can't read everything fails and writes nothing.
 
 It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata) and, with ``--publish``,
@@ -998,7 +998,9 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
                       and (found := reading.things.get(key) or github.one(key)) and found.merged), None)
         named = sorted((pull for pull in naming.values() if pull.author not in settings.ignored_authors
                         and ours(pull.key)), key=lambda pull: pull.created)
-        if (item.key in frozen_keys and row is not None and row.state not in ENDED and item.is_open
+        # GitHub alone says where a review stands, so a failed claim record can't keep an item at one, or from one.
+        reviewed = reviews.may_ask(item) or (row is not None and row.event_id.startswith(REVIEW_EVENT))
+        if (item.key in frozen_keys and row is not None and row.state not in ENDED and item.is_open and not reviewed
                 and not _holding(item, named, item_claims, settings)[0]):
             return []
         begun = starts(item, past, named, item_claims, settings, row.started if row else None)
