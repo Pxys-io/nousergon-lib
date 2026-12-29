@@ -66,7 +66,6 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, Literal, Protocol, TypedDict, cast, get_args
-from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
 from typing_extensions import Required
@@ -130,44 +129,14 @@ COMPARISONS: Final[Mapping[object, Callable[[float, float], bool]]] = {
     "LessThanOrEqualToThreshold": operator.le,
 }
 #: The `[Timer]` settings that name an elapse (systemd.timer(5)).
-TIMER_SETTINGS: Final = frozenset(
-    {"OnActiveSec", "OnBootSec", "OnStartupSec", "OnUnitActiveSec", "OnUnitInactiveSec", "OnCalendar"}
-)
-#: A concrete calendar date and optional time, as opposed to a wildcard or named recurring expression.
-CALENDAR_DATE: Final = re.compile(
-    r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?"
-)
-#: Time-span units systemd accepts (systemd.time(7)).
-TIME_UNITS: Final[Mapping[str, float]] = {
-    "us": 1e-6,
-    "usec": 1e-6,
-    "µs": 1e-6,
-    "ms": 1e-3,
-    "msec": 1e-3,
-    "s": 1,
-    "sec": 1,
-    "second": 1,
-    "seconds": 1,
-    "m": 60,
-    "min": 60,
-    "minute": 60,
-    "minutes": 60,
-    "h": 3600,
-    "hr": 3600,
-    "hour": 3600,
-    "hours": 3600,
-    "d": 86400,
-    "day": 86400,
-    "days": 86400,
-    "w": 604800,
-    "week": 604800,
-    "weeks": 604800,
-    "month": 2629800,
-    "months": 2629800,
-    "y": 31557600,
-    "year": 31557600,
-    "years": 31557600,
-}
+BOOT_TIMER_SETTINGS: Final = frozenset({"OnBootSec", "OnStartupSec"})
+ACTIVE_TIMER_SETTINGS: Final = frozenset({"OnActiveSec", "OnUnitActiveSec", "OnUnitInactiveSec"})
+TIMER_SETTINGS: Final = frozenset({"OnCalendar", *BOOT_TIMER_SETTINGS, *ACTIVE_TIMER_SETTINGS})
+#: What systemd 252 prints for a NextElapse property that has no run, and for a timestamp property
+#: that was never entered.
+UNSET_SYSTEMD_VALUE: Final = frozenset({"", "0", "infinity", "n/a"})
+#: systemd's time span for "never" (`USEC_INFINITY`), as systemd-analyze timespan prints it.
+INFINITY_USEC: Final = (1 << 64) - 1
 
 
 @dataclass(frozen=True)
@@ -261,18 +230,27 @@ def timer_directives(file: Path) -> list[tuple[str, str]]:
     return found
 
 
-def timespan_seconds(text: str) -> float | None:
-    """A systemd time span in seconds, or None when it cannot be read."""
-    total, position = 0.0, 0
-    for match in re.finditer(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-zµ]+)?", text):
-        if match.start() != position:
-            return None
-        number, unit = match[1], match[2] or "s"
-        if unit not in TIME_UNITS:
-            return None
-        total += float(number) * TIME_UNITS[unit]
-        position = match.end()
-    return total if text[position:].strip() == "" and position else None
+def has_next_run(realtime: str, monotonic: str) -> bool:
+    """Whether systemctl's NextElapse properties name a scheduled run. systemd 252 formats an unset
+    monotonic deadline as the time span `0` or `infinity`, and an unset realtime one as `n/a` or
+    empty; none of these is a run."""
+    return any(value.strip().lower() not in UNSET_SYSTEMD_VALUE for value in (realtime, monotonic))
+
+
+def timespan_seconds(text: str, run: Run | None = None) -> float | None:
+    """A systemd time span in seconds, as systemd-analyze reads it, or None when it cannot be read."""
+    runner = run or run_command
+    try:
+        output = runner(["systemd-analyze", "timespan", text])
+    except CommandFailed:
+        return None
+    found = re.search(r"^\s*\S?s: (\d+)$", output, re.M)
+    if found is None:
+        return None
+    micros = int(found[1])
+    if micros == INFINITY_USEC:
+        return math.inf
+    return micros / 1_000_000
 
 
 def boot_time() -> float | None:
@@ -286,67 +264,58 @@ def boot_time() -> float | None:
     return None
 
 
-def calendar_is_future(expression: str, now: float) -> bool:
-    """Whether a systemd calendar expression has an elapse after `now`."""
+def calendar_is_future(expression: str, now: float, run: Run | None = None) -> bool:
+    """Whether a systemd calendar expression has an elapse after `now`, as systemd-analyze reads it.
+    An expression systemd cannot read counts as future, so a missing next run is never accepted."""
     value = expression.strip()
     if not value:
         return False
-    # Wildcards, ranges and lists with wildcards recur; a concrete date is the only one that ends.
-    if any(token in value for token in ("*", "..", "~")):
+    runner = run or run_command
+    base = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    try:
+        output = runner(["systemd-analyze", "calendar", "--iterations=1", f"--base-time={base}", value])
+    except CommandFailed:
         return True
-    matches = list(CALENDAR_DATE.finditer(value))
-    if not matches:
-        return True  # a named alias or a weekday/time expression recurs
-    zone: object = None
-    if value.rstrip().endswith(("Z", "z")):
-        zone = timezone.utc
-    else:
-        trailing = re.search(r"\s([A-Za-z][A-Za-z0-9_+/-]*)\s*$", value)
-        if trailing:
-            name = trailing[1]
-            if name.upper() in ("UTC", "GMT"):
-                zone = timezone.utc
-            else:
-                with suppress(Exception):
-                    zone = ZoneInfo(name)
-    tzinfo = zone or datetime.now().astimezone().tzinfo
-    for match in matches:
-        year, month, day, hour, minute, second, fraction = match.groups()
-        try:
-            moment = datetime(
-                int(year),
-                int(month),
-                int(day),
-                int(hour or 0),
-                int(minute or 0),
-                int(second or 0),
-                int((fraction or "0").ljust(6, "0")[:6]),
-                tzinfo=tzinfo,  # type: ignore[arg-type]
-            ).timestamp()
-        except ValueError:
-            return True
-        if moment > now:
-            return True
-    return False
+    found = re.search(r"^\s*Next elapse:(.*)$", output, re.M)
+    if found is None:
+        return True
+    return found[1].strip().lower() not in {"", "never", "n/a"}
 
 
-def timer_names_future(file: Path, now: float | None = None) -> bool:
-    """Whether a timer unit file names an elapse still to come, read without asking systemd."""
+def timer_names_future(
+    file: Path,
+    now: float | None = None,
+    *,
+    run: Run | None = None,
+    since: Mapping[str, float | None] | None = None,
+) -> bool:
+    """Whether a timer unit file names an elapse still to come. `since` holds the epoch a monotonic
+    setting counts from (the timer's activation, or its unit's last activation or deactivation), or
+    None when that unit never entered the state; None for `since` itself means the state is unknown
+    and a positive deadline counts as future."""
+    runner = run or run_command
     now = time.time() if now is None else now
     booted = boot_time()
     for key, value in timer_directives(file):
         if key == "OnCalendar":
-            if calendar_is_future(value, now):
+            if calendar_is_future(value, now, runner):
                 return True
             continue
-        seconds = timespan_seconds(value)
+        seconds = timespan_seconds(value, runner)
         if seconds is None:
             return True
-        if seconds > 0:
-            if key == "OnBootSec" and booted is not None:
-                if booted + seconds > now:
-                    return True
-                continue
+        if seconds <= 0:
+            continue
+        if key in BOOT_TIMER_SETTINGS:
+            if booted is None or booted + seconds > now:
+                return True
+        elif key in ACTIVE_TIMER_SETTINGS:
+            if since is None:
+                return True
+            base = since.get(key)
+            if base is not None and base + seconds > now:
+                return True
+        else:
             return True
     return False
 
@@ -1090,6 +1059,75 @@ class Deployer:
             raise Unproven(f"systemd reports no {', '.join(missing)}")
         return [found[name] for name in properties]
 
+    def rearmed(self) -> dict[str, str]:
+        """The digest of each timer unit file last restarted by `converge`, by unit name, so a
+        resumed activation or a repeated rollback does not restart it and postpone its deadline."""
+        try:
+            text = (self.spec.root / "rearmed.json").read_text()
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            raise Unproven("the timer restart record cannot be read") from None
+        try:
+            data = cast(object, json.loads(text))
+        except ValueError:
+            raise Unproven("the timer restart record cannot be read") from None
+        if not isinstance(data, dict):
+            raise Unproven("the timer restart record cannot be read")
+        found: dict[str, str] = {}
+        for key, value in cast(dict[object, object], data).items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise Unproven("the timer restart record cannot be read")
+            found[key] = value
+        return found
+
+    def mark_rearmed(self, unit: str, digest: str) -> None:
+        """Remember that `unit`'s file with `digest` has been restarted."""
+        rearmed = self.rearmed()
+        if rearmed.get(unit) == digest:
+            return
+        rearmed[unit] = digest
+        write_record(self.spec.root / "rearmed.json", json.dumps(rearmed, sort_keys=True))
+
+    def _timer_base(self, unit: str, key: str) -> float | None:
+        """The epoch an `OnActiveSec`, `OnUnitActiveSec` or `OnUnitInactiveSec` setting counts from,
+        or None when that unit has never entered the state; unknown systemd data is an error."""
+        if key == "OnActiveSec":
+            subject, prop = unit, "ActiveEnterTimestampMonotonic"
+        else:
+            triggered = self.show(unit, "Unit")[0].strip() or f"{unit.removesuffix('.timer')}.service"
+            subject = triggered
+            prop = "ActiveEnterTimestampMonotonic" if key == "OnUnitActiveSec" else "InactiveEnterTimestampMonotonic"
+        value = self.show(subject, prop)[0].strip()
+        if value.lower() in UNSET_SYSTEMD_VALUE:
+            return None
+        if re.fullmatch(r"\d+", value):
+            micros = int(value)
+            if micros <= 0 or micros >= INFINITY_USEC:
+                return None
+            seconds = micros / 1_000_000
+        else:
+            parsed = timespan_seconds(value, self.run)
+            if parsed is None:
+                raise Unproven(f"systemd reports no readable {prop} for {subject}")
+            if parsed <= 0 or math.isinf(parsed):
+                return None
+            seconds = parsed
+        booted = boot_time()
+        if booted is None:
+            raise Unproven(f"{prop} for {subject} cannot be placed on the clock")
+        return booted + seconds
+
+    def _timer_names_future(self, unit: str, file: Path, now: float | None = None) -> bool:
+        """Whether `unit`'s timer file names an elapse still to come, from systemd's clock and unit
+        states."""
+        directives = timer_directives(file)
+        since: dict[str, float | None] = {}
+        for key, _ in directives:
+            if key in ACTIVE_TIMER_SETTINGS and key not in since:
+                since[key] = self._timer_base(unit, key)
+        return timer_names_future(file, now, run=self.run, since=since)
+
     def converge(self, release: Path | None, restart: Restart = "always") -> None:
         """Bring the unit directory and systemd to exactly what `release` declares; None or a staged
         release installs nothing. `current` already names it. The new timers are enabled and started
@@ -1115,16 +1153,19 @@ class Deployer:
             if before is None and (previous := self.spec.root / "previous").is_symlink():
                 with suppress(OSError):
                     before = previous.resolve()
-        changed_timers = [
-            unit
-            for unit in enabled
-            if unit.endswith(".timer")
-            and release
-            and before is not None
-            and (old := before / "systemd" / template(unit)).is_file()
-            and (new := release / "systemd" / template(unit)).is_file()
-            and old.read_bytes() != new.read_bytes()
-        ]
+        rearmed = self.rearmed()
+        changed_timers: list[tuple[str, str]] = []
+        for unit in enabled:
+            if not unit.endswith(".timer") or release is None or before is None:
+                continue
+            old = before / "systemd" / template(unit)
+            new = release / "systemd" / template(unit)
+            if not old.is_file() or not new.is_file():
+                continue
+            content = new.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            if old.read_bytes() != content and rearmed.get(unit) != digest:
+                changed_timers.append((unit, digest))
 
         def stale() -> dict[str, str]:
             def kept(link: str, target: str) -> bool:
@@ -1144,8 +1185,9 @@ class Deployer:
             self.link(name, shipped / name)
         if files:
             _ = self.run(["systemctl", "daemon-reload"])
-        for unit in changed_timers:
+        for unit, digest in changed_timers:
             _ = self.run(["systemctl", "restart", unit])
+            self.mark_rearmed(unit, digest)
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
         starts = units.enable if units else ()
@@ -1161,15 +1203,17 @@ class Deployer:
         # Not waited for: a unit may be, or start, the one this deploy runs in.
         if timers := [unit for unit in starts if unit.endswith(".timer")]:
             _ = self.run(["systemctl", "start", "--no-block", *timers])
+        restarted_timers = [unit for unit, _ in changed_timers]
         if active_before and release:
             for unit in timers:
                 if unit not in active_before:
                     continue
                 realtime, monotonic = self.show(unit, "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
                 file = release / "systemd" / template(unit)
-                if not realtime and not monotonic and file.is_file() and timer_names_future(file):
+                if not has_next_run(realtime, monotonic) and file.is_file() and self._timer_names_future(unit, file):
                     _ = self.run(["systemctl", "restart", unit])
-                    changed_timers.append(unit)
+                    restarted_timers.append(unit)
+                    self.mark_rearmed(unit, hashlib.sha256(file.read_bytes()).hexdigest())
 
         retired, owned = stale(), self.owned()
         for unit in sorted({Path(link).name for link in retired} - set(enabled)):
@@ -1181,7 +1225,7 @@ class Deployer:
             _ = self.run(["systemctl", "daemon-reload"])
 
         restarted = self.reload(release) if restart == "reload" and release else self.restart(release, restart)
-        restarted.extend(changed_timers)
+        restarted.extend(restarted_timers)
         if late := [unit for unit in starts if unit not in timers]:  # may need the address of a retired one
             _ = self.run(["systemctl", "start", "--no-block", *late])
         self.log(
@@ -1391,7 +1435,7 @@ class Deployer:
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
             if unit.endswith(".timer"):
                 realtime, monotonic = self.show(unit, "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
-                if not realtime and not monotonic and timer_names_future(Path(file)):
+                if not has_next_run(realtime, monotonic) and self._timer_names_future(unit, Path(file)):
                     raise Drift(f"{place}: {unit} has no next run")
             if worker:  # only services have a main process
                 invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
