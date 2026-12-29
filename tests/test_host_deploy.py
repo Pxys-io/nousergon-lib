@@ -1002,6 +1002,73 @@ def test_a_home_that_the_deploy_unit_can_see_passes(repository: Repository, home
 
 
 @pytest.mark.parametrize(
+    ("service", "command", "conf"),
+    [
+        ("DynamicUser=yes\n", "aws sts get-caller-identity", ""),
+        ("DynamicUser=true\n", "/bin/sh -ec 'aws s3 ls'", ""),
+        ("DynamicUser=on\n", "/bin/sh -c 'echo $(aws s3 ls)'", ""),
+        ("DynamicUser=1\n", "/bin/sh -c 'true | aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'true; aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'true && aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c '! aws s3 ls'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c '(aws s3 ls)'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'if aws s3 ls; then true; fi'", ""),
+        ("DynamicUser=yes\n", "/bin/sh -c 'exec aws s3 ls'", ""),
+        ("DynamicUser=yes\n# Environment=HOME=/tmp\n", "", "aws s3 ls\n"),
+        ("DynamicUser=yes\nEnvironment=OTHER=HOME=/tmp\n", "", "exec aws s3 ls\n"),
+        ("DynamicUser=yes\nEnvironment=HOME=/tmp\nEnvironment=\n", "aws s3 ls", ""),
+        ("DynamicUser=yes\n[Unit]\nEnvironment=HOME=/tmp\n", "aws s3 ls", ""),
+    ],
+)
+def test_a_dynamic_user_that_runs_aws_needs_a_home(
+    repository: Repository, capsys: pytest.CaptureFixture[str], service: str, command: str, conf: str
+) -> None:
+    repository.put("repository.yaml", {"allowed_files": ["*"], "refusal": "configuration only"})
+    if conf:
+        repository.put("example/scripts/job.conf", conf)
+        command = f"/bin/sh {repository.host.root}/current/config/scripts/job.conf"
+    repository.put(f"example/units/{WORKER}", f"[Service]\nExecStart={command}\n{service}{INSTALL}")
+
+    assert repository.check() == 1
+    assert (
+        f"{WORKER}: runs as a dynamic user and sets no HOME; the aws command does not start without one"
+        in capsys.readouterr().err
+    )
+
+
+def test_aws_in_one_unit_requires_a_home_in_every_dynamic_service(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository.put(f"example/units/{WORKER}", f"[Service]\nDynamicUser=yes\nExecStart=/bin/true\n{INSTALL}")
+    repository.put("example/units/example-deploy.service", "[Service]\nType=oneshot\nExecStart=aws s3 ls\n")
+
+    assert repository.check() == 1
+    assert f"{WORKER}: runs as a dynamic user and sets no HOME" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("service", "commands", "conf"),
+    [
+        ("DynamicUser=yes\nEnvironment=HOME=/tmp\n", "ExecStart=aws s3 ls\n", ""),
+        ("DynamicUser=yes\nEnvironment=A=b HOME=%C/%N\n", "ExecStart=aws s3 ls\n", ""),
+        ('DynamicUser=yes\nEnvironment="HOME=/some folder"\n', "ExecStart=aws s3 ls\n", ""),
+        ("", "ExecStart=aws s3 ls\n", ""),
+        ("DynamicUser=no\n", "ExecStart=aws s3 ls\n", ""),
+        ("DynamicUser=yes\n", "# ExecStart=aws s3 ls\n; ExecStart=aws s3 ls\nExecStart=/bin/true\n", ""),
+        ("DynamicUser=yes\n", "ExecStart=/bin/true\n", "  # aws s3 ls\n  ; aws s3 ls\n"),
+        ("DynamicUser=yes\n", "ExecStart=curl https://example.org/aws path\n", ""),
+    ],
+)
+def test_a_home_or_no_aws_passes(repository: Repository, service: str, commands: str, conf: str) -> None:
+    if conf:
+        repository.put("repository.yaml", {"allowed_files": ["*"], "refusal": "configuration only"})
+        repository.put("example/job.conf", conf)
+    repository.put(f"example/units/{WORKER}", f"[Service]\n{commands}{service}{INSTALL}")
+
+    assert repository.check() == 0
+
+
+@pytest.mark.parametrize(
     ("files", "block", "reason"),
     [
         ({"tools/run.py": "x = 1\n"}, {}, "tools/run.py: configuration only"),
