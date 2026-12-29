@@ -36,14 +36,15 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.aws_region import resolve_region
 
+from nousergon_lib import rehearsal
 from nousergon_lib.config_refusal import config_refusal
-from nousergon_lib.fleet_check_result import failure_location
+from nousergon_lib.fleet_check_result import failure_location, key_for
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend.balance import read_balance, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import Secret, deepinfra
@@ -60,6 +61,7 @@ from nousergon_lib.spend.models import (
     SpendError,
 )
 from nousergon_lib.spend.store import DocumentStore
+from nousergon_lib.spend.values import iso_time
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -145,12 +147,53 @@ def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: 
     )
 
 
+def _latest_record(config: SpendConfig, store: DocumentStore) -> dict[str, object] | None:
+    key = rehearsal.namespaced_key(key_for(config.check_id), rehearsal.rehearsal_token())
+    try:
+        found: object = json.loads(store.fetch(f"s3://{config.checks_bucket}/{key}"))
+    except Exception:  # noqa: BLE001 - an absent or unreadable record cannot confirm a page
+        return None
+    return cast("dict[str, object]", found) if isinstance(found, dict) else None
+
+
+def _pending_published(record: dict[str, object] | None, finding_key: str, pending_at: datetime) -> bool:
+    """Whether the latest record is an attention record published at or after the pending page."""
+    if record is None or record.get("status") != "attention":
+        return False
+    ran_at = iso_time(record.get("ran_at"), assume_utc=True)
+    if ran_at is None or ran_at < pending_at:
+        return False
+    findings = record.get("findings")
+    if not isinstance(findings, list):
+        return False
+    for finding in cast("list[object]", findings):
+        if isinstance(finding, dict) and cast("dict[str, object]", finding).get("key") == finding_key:
+            return True
+    return False
+
+
+def _marked_balances(balances: list[BalanceRow], credits: dict[str, Measurement]) -> list[BalanceRow]:
+    marked: list[BalanceRow] = []
+    for row in balances:
+        measurement = credits.get(f"balance:{row.key}")
+        if measurement is None:
+            marked.append(row)
+        elif measurement.state == "ok":
+            marked.append(row.model_copy(update={"low_paged": False, "low_pending_at": None}))
+        elif measurement.state == "attention":
+            marked.append(row.model_copy(update={"low_paged": True, "low_pending_at": None}))
+        else:
+            marked.append(row)
+    return marked
+
+
 def measure(
     config: SpendConfig, store: DocumentStore, now: datetime, run_id: str, secret: Secret, *, publish: bool
 ) -> tuple[list[Measurement], Document | None]:
     """Read every line, write the document, then state each line and the document. ``now`` is taken
     before any read, so no figure is given a newer time than it has. Also returns the document to store
-    once the check's record is published, if a line passed a threshold: the same one, marked as reported."""
+    once the check's record is published, if a line passed a threshold or a low spell has paged: the
+    same one, marked as reported."""
     stored: Document | None = None
     unread = unwritten = ""
     try:
@@ -169,6 +212,33 @@ def measure(
         if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
             balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
+    record_checked = False
+    latest: dict[str, object] | None = None
+    for source in config.balances:
+        if not isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
+            continue
+        row = balances.get(source.line)
+        if row is None or row.low_paged or row.low_pending_at is None:
+            continue
+        if not record_checked:
+            latest = _latest_record(config, store)
+            record_checked = True
+        if _pending_published(latest, f"balance:{source.line}", row.low_pending_at):
+            balances[source.line] = row.model_copy(update={"low_paged": True, "low_pending_at": None})
+    credits = [
+        state_recorded(source, now)
+        if isinstance(source, RecordedBalanceSource)
+        else state_deepinfra(
+            source, balances.get(source.line), now, fetch=store.fetch, list_keys=store.list_keys
+        )
+        for source in config.balances
+    ]
+    for source, measurement in zip(config.balances, credits, strict=True):
+        if isinstance(source, RecordedBalanceSource):
+            continue
+        row = balances.get(source.line)
+        if row is not None and measurement.state == "attention" and measurement.pages and not row.low_paged:
+            balances[source.line] = row.model_copy(update={"low_pending_at": now})
     document = Document(
         period=_period(now),
         as_of=now,
@@ -193,13 +263,14 @@ def measure(
         else row
         for source, row in pairs
     ]
-    reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
-    credits = [
-        state_recorded(source, now)
-        if isinstance(source, RecordedBalanceSource)
-        else state_deepinfra(source, balances.get(source.line), now)
-        for source in config.balances
-    ]
+    credit_by_key = {measurement.key: measurement for measurement in credits}
+    marked_balances = _marked_balances(document.balances, credit_by_key)
+    changed = marked != rows or marked_balances != document.balances
+    reported = (
+        document.model_copy(update={"providers": marked, "balances": marked_balances})
+        if changed and not problem
+        else None
+    )
     return [
         *lines,
         *credits,

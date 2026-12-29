@@ -61,9 +61,13 @@ class World:
 
     def run(self, cfg: SpendConfig, now: datetime) -> tuple[str, str]:
         store = DocumentStore(cfg, self.s3)
-        measured, _ = monitor.measure(cfg, store, now, "run-1", lambda name: f"value-of-{name}", publish=True)
+        measured, reported = monitor.measure(
+            cfg, store, now, "run-1", lambda name: f"value-of-{name}", publish=True
+        )
         mine = [m for m in measured if m.key == "balance:chat-credit"]
         status, _, findings = derive(mine, ("balance:chat-credit",), now, now)
+        if reported and status != "error":
+            store.save(reported)
         return status, " ".join(str(finding["detail"]) for finding in findings) or mine[0].detail
 
 
@@ -196,3 +200,19 @@ balances:
 def test_a_published_document_that_is_not_an_s3_json_object_is_refused(document: str) -> None:
     with pytest.raises(ValidationError):
         config(document=document)
+
+def test_a_stale_published_top_up_is_rejected_without_clearing_the_low_spell(world: World) -> None:
+    """A rejected stale reading must not persist spell state: the old spell is still the one stored."""
+    cfg = config(warn_days=30, floor_usd=5.0, max_unread_hours=3.0)
+    world.left(50.0, NOW)
+    assert world.run(cfg, NOW)[0] == "ok"
+    world.left(47.0, NOW + 6 * HOUR)
+    assert world.run(cfg, NOW + 6 * HOUR)[0] == "attention"
+    world.left(500.0, NOW + 7 * HOUR)
+    status, _ = world.run(cfg, NOW + 12 * HOUR)
+    assert status == "error"
+    stored = json.loads(
+        world.s3.get_object(Bucket=BUCKET, Key="spend/2031-12.json")["Body"].read()
+    )
+    assert stored["balances"][0]["low_paged"] is True
+
