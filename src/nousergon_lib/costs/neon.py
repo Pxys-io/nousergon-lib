@@ -216,7 +216,7 @@ class _Org(_Answer):
 
 class _Metric(_Answer):
     metric_name: str
-    value: float = 0
+    value: float
 
 
 class _Frame(_Answer):
@@ -355,12 +355,8 @@ def billing_month(now: datetime) -> tuple[datetime, datetime]:
     return start, end
 
 
-def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
-    """Compute and transfer of each project's current billing period: whole days daily, then today's whole
-    hours hourly, because a daily query leaves out the current day. The window opens at this month's
-    start. A period may begin mid-month (a plan change, for one), so only the latest period counts; one
-    that began before the window is marked not whole, because its earlier part was not read."""
-    start, _ = billing_month(now)
+def _consumption_periods(api: Api, org_id: str, start: datetime, now: datetime) -> dict[str, list[Usage]]:
+    """Read whole days daily and today's whole hours hourly; the daily report omits today."""
     day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
     totals: dict[str, dict[datetime, dict[str, float]]] = {}
@@ -396,14 +392,50 @@ def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
                     if metric.metric_name in (*V2_METRICS.values(), *STORAGE_METRICS):
                         if not math.isfinite(metric.value):
                             raise NeonError("consumption history returned a value that is not a number")
+                        if metric.value < 0:
+                            raise NeonError("consumption history returned a negative usage metric")
                         entry[metric.metric_name] = entry.get(metric.metric_name, 0.0) + metric.value
-    usage: dict[str, Usage] = {}
-    for pid, by_period in totals.items():
-        if not by_period:
-            continue
-        begun = max(by_period)
-        usage[pid] = Usage(period_start=_iso(begun), whole=begun >= start, **by_period[begun])
-    return usage
+    return {
+        pid: [Usage(period_start=_iso(begun), whole=begun >= start, **by_period[begun]) for begun in sorted(by_period)]
+        for pid, by_period in totals.items() if by_period
+    }
+
+
+def consumption(api: Api, org_id: str, now: datetime) -> dict[str, Usage]:
+    """Each project's latest billing period. One begun before the window is marked partly read."""
+    periods = _consumption_periods(api, org_id, billing_month(now)[0], now)
+    return {pid: readings[-1] for pid, readings in periods.items()}
+
+
+def billing_cost(
+    api: Api, org_id: str, now: datetime, *, compute_usd_per_cu_hour: float, transfer_usd_per_gb: float,
+    storage_usd_per_gb_month: float, start: datetime,
+) -> dict[str, object]:
+    """Price discovered and metered projects, including usage from deleted projects in the window."""
+    projects = discover(api, org_id)
+    usage = _consumption_periods(api, org_id, start, now)
+    if set(projects) - usage.keys():
+        raise NeonError("a discovered project has no billing period")
+    by_project: dict[str, dict[str, float]] = {}
+    for pid, readings in usage.items():
+        if any(not found.whole or _parse(found.period_start) >= now for found in readings):
+            raise NeonError("a project's billing period is outside the window")
+        compute = math.fsum(_number(found.compute_unit_seconds) for found in readings) / SECONDS_PER_HOUR
+        transfer = math.fsum(_number(found.public_network_transfer_bytes) for found in readings) / BYTES_PER_GB
+        storage = math.fsum(_billed_storage(found.storage_bytes_month()) for found in readings) / BYTES_PER_GB
+        by_project[pid] = {
+            "compute_cu_hours": compute,
+            "data_transfer_gb": transfer,
+            "storage_gb_month": storage,
+            "compute_cost_usd": compute * compute_usd_per_cu_hour,
+            "data_transfer_cost_usd": transfer * transfer_usd_per_gb,
+            "storage_cost_usd": storage * storage_usd_per_gb_month,
+        }
+    costs = {
+        key: math.fsum(project[key] for project in by_project.values())
+        for key in ("compute_cost_usd", "data_transfer_cost_usd", "storage_cost_usd")
+    }
+    return {**costs, "total_cost_usd": math.fsum(costs.values()), "by_project": by_project}
 
 
 class Reading(BaseModel):
@@ -452,17 +484,12 @@ class Reading(BaseModel):
                     f"the billing period began {self.usage.period_start}, before this month, so its billed "
                     "storage was only partly read"
                 )
-            value = found
-        else:
-            value = _number(self.project.synthetic_storage_size)
-            if value <= 0:
-                raise NeonError(
-                    "consumption history names no storage metric, and the project's synthetic_storage_size reads "
-                    "0, which Neon reports on this plan whatever the size"
-                )
+            return _billed_storage(found) / BYTES_PER_GB
+        value = _number(self.project.synthetic_storage_size)
         if value <= 0:
             raise NeonError(
-                "billed storage reads 0 or less, and a database is never empty: Neon did not give the figure"
+                "consumption history names no storage metric, and the project's synthetic_storage_size reads "
+                "0, which Neon reports on this plan whatever the size"
             )
         return value / BYTES_PER_GB
 
@@ -476,6 +503,13 @@ class Reading(BaseModel):
 def _number(value: float | None) -> float:
     if value is None or not math.isfinite(value):
         raise NeonError("a usage counter is missing from Neon's answer")
+    return value
+
+
+def _billed_storage(value: float | None) -> float:
+    value = _number(value)
+    if value <= 0:
+        raise NeonError("billed storage reads 0 or less, and a database is never empty: Neon did not give the figure")
     return value
 
 
