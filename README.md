@@ -26,7 +26,7 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `costs-ledger` | `costs.ledger` |
 | `gates` | Validating a ladder document in `gates` |
 | `github_app` | `github_app`, `agent_pr`, `issue_expiry`, `open_asks`, `workflow_dispatch` |
-| `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share` |
+| `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share`, `work_days` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
 | `quant-stats` | `quant.stats` |
@@ -102,6 +102,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `issue_ledger` †: Keep every started issue on one ledger in Postgres until it is done with proof or dropped with a reason.
 - `review_wait` †: The open pull requests that wait for a review, and for how long.
 - `success_share` †: The share of each job's runs that finished correctly, reruns included.
+- `work_days` †: Keep daily figures per model in Postgres (tried, merged, paid, and the same tokens at API price) for any period.
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
 - `box_units` †: The state, memory and CPU of a host's systemd units.
