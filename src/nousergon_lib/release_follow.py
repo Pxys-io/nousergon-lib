@@ -14,6 +14,9 @@ home, the same one the deployer reads:
 * ``lock_path``: the newest release of ``package`` on PyPI. The lock file is compiled again with the ``uv pip
   compile`` command its own header records, with only the package's version changed, and hashed.
 
+The optional ``versions`` mapping limits each named file to versions matching its case-sensitive shell pattern
+(e.g. ``0.0.1.post*``), including when counting time behind. No matching published release is a failure.
+
 When the pin is behind, the release line (``version`` and ``lock_sha256``; every other key kept) and, for a
 ``lock_path``, the lock are committed to ``release-follow/<product>`` from ``GITHUB_SHA`` through the REST git
 data API, and the operator's agent-pr function (:mod:`nousergon_lib.agent_pr_lambda`) is asked to open
@@ -63,6 +66,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Annotated, Final, Protocol, cast
 
@@ -133,11 +137,16 @@ class Settings(BaseModel):
     follow: Annotated[tuple[str, ...], Field(min_length=1)]
     #: Those of `follow` whose green pull requests the follower may merge. The others wait for a person.
     merge: tuple[str, ...] = ()
+    #: Shell-style version patterns keyed by configuration file in `follow`.
+    versions: dict[str, str] = {}
 
     @model_validator(mode="after")
-    def _merge_is_followed(self) -> Settings:
-        if not set(self.merge) <= set(self.follow):
+    def _only_followed_files(self) -> Settings:
+        followed = set(self.follow)
+        if not followed.issuperset(self.merge):
             raise ValueError("merge names a file that follow does not")
+        if not followed.issuperset(self.versions):
+            raise ValueError("versions names a file that follow does not")
         return self
 
 
@@ -214,7 +223,11 @@ def github_release_repo(template: str, package: str) -> tuple[str, re.Pattern[st
     return found[1], re.compile(re.escape(before) + r"(?P<version>.+)" + re.escape(after))
 
 
-def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> Newest:
+def _matches_version(version: str, pattern: str | None) -> bool:
+    return VERSION.fullmatch(version) is not None and (pattern is None or fnmatchcase(version, pattern))
+
+
+def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch, *, pattern: str | None = None) -> Newest:
     repo, tag = github_release_repo(deploy.release_url_template, deploy.package)
     pinned = version_key(deploy.release.version)
     published: dict[str, Json] = {}
@@ -222,7 +235,7 @@ def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> N
         rows = _rows(github.get(f"/repos/{repo}/releases?per_page=100&page={page}"))
         for release in rows:
             match = tag.fullmatch(str(release.get("tag_name")))
-            if release.get("draft") or release.get("prerelease") or not match or not VERSION.fullmatch(match["version"]):
+            if release.get("draft") or release.get("prerelease") or not match or not _matches_version(match["version"], pattern):
                 continue
             published[match["version"]] = release
         if not rows or any(version_key(version) <= pinned for version in published):
@@ -242,13 +255,14 @@ def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> N
     return Newest(version, lock, since)
 
 
-def newest_pypi(deploy: host_deploy.Deploy, root: Path, fetch_json: FetchJson, compile_lock: Compile) -> Newest:
+def newest_pypi(deploy: host_deploy.Deploy, root: Path, fetch_json: FetchJson, compile_lock: Compile, *,
+                pattern: str | None = None) -> Newest:
     assert deploy.lock_path is not None  # noqa: S101 -- host_deploy.LockSource takes exactly one lock source
     project = _obj(fetch_json(PYPI_JSON.format(package=urllib.parse.quote(deploy.package))))
     uploaded: dict[str, datetime] = {}
     for name, files in _obj(project.get("releases")).items():
         live = [row for row in _rows(files) if not row.get("yanked")]
-        if live and VERSION.fullmatch(name):
+        if live and _matches_version(name, pattern):
             uploaded[name] = min(_when(row.get("upload_time_iso_8601")) for row in live)
     if not uploaded:
         raise Failed("no_published_release")
@@ -350,10 +364,11 @@ class Follower:
         branch = f"{BRANCH_PREFIX}{deploy.product}"
         if self.merge_only:
             return {**result, "branch": branch, "outcome": self.merge_proposal(config, branch)}
+        pattern = self.settings.versions.get(config)
         if deploy.lock_path is None:
-            newest = newest_github(self.github, deploy, self.fetch)
+            newest = newest_github(self.github, deploy, self.fetch, pattern=pattern)
         else:
-            newest = newest_pypi(deploy, self.root, self.fetch_json, self.compile_lock)
+            newest = newest_pypi(deploy, self.root, self.fetch_json, self.compile_lock, pattern=pattern)
         result["newest"] = newest.version
         if newest.behind_since is None:
             if sha256(newest.lock) != deploy.release.lock_sha256 and newest.version == deploy.release.version:
