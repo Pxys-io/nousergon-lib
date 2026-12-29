@@ -3,6 +3,7 @@ are invented."""
 
 from __future__ import annotations
 
+import gzip
 import json
 from datetime import date, datetime, timedelta, timezone
 
@@ -12,7 +13,7 @@ import requests
 from moto import mock_aws
 from pydantic import ValidationError
 
-from nousergon_lib.run_check import derive
+from nousergon_lib.run_check import Measurement, derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.balance import burn_per_day, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL
@@ -22,6 +23,7 @@ from nousergon_lib.spend.models import (
     DeepInfraBalanceSource,
     RecordedBalanceSource,
     SpendConfig,
+    SpendError,
 )
 from nousergon_lib.spend.store import DocumentStore
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -103,12 +105,22 @@ class World:
         }
         self.checklist = (401, b"") if dollars_left is None else (200, json.dumps(body).encode())
 
-    def run(self, cfg: SpendConfig, now: datetime) -> tuple[str, dict[str, str]]:
+    def run_measured(
+        self, cfg: SpendConfig, now: datetime
+    ) -> tuple[str, list[Measurement], dict[str, str]]:
         store = DocumentStore(cfg, self.s3)
-        measured, _ = monitor.measure(cfg, store, now, "run-1", lambda name: f"value-of-{name}", publish=True)
+        measured, reported = monitor.measure(
+            cfg, store, now, "run-1", lambda name: f"value-of-{name}", publish=True
+        )
         expected = ("line:models", *(f"balance:{source.line}" for source in cfg.balances), "document")
         status, _, findings = derive(measured, expected, now, now)
-        return status, {finding["key"]: finding["detail"] for finding in findings}
+        if reported and status != "error":
+            store.save(reported)
+        return status, measured, {finding["key"]: finding["detail"] for finding in findings}
+
+    def run(self, cfg: SpendConfig, now: datetime) -> tuple[str, dict[str, str]]:
+        status, _, findings = self.run_measured(cfg, now)
+        return status, findings
 
 
 @pytest.fixture
@@ -415,3 +427,160 @@ def test_a_recorded_credit_with_no_burn_does_not_claim_a_measurement(world: Worl
 def test_a_burn_window_shorter_than_the_unread_window_is_refused() -> None:
     with pytest.raises(ValidationError, match="burn_days must cover max_unread_hours"):
         config(credit={**CREDIT, "burn_days": 0.1})
+
+
+def _pages(measured: list[Measurement]) -> bool:
+    return next(item.pages for item in measured if item.key == "balance:models-credit")
+
+
+def test_a_low_credit_pages_once_and_stays_attention_while_low(world: World) -> None:
+    """The incident: a low credit paged on every hourly run until it was topped up."""
+    cfg = config(credit={**CREDIT, "warn_days": 30})
+    world.credit(50)
+    assert world.run(cfg, NOW)[0] == "ok"
+    for hours, dollars, expected_pages in ((6, 47, True), (7, 46, False), (8, 45, False)):
+        world.credit(dollars)
+        status, measured, _ = world.run_measured(cfg, NOW + hours * HOUR)
+        assert status == "attention"
+        assert _pages(measured) is expected_pages
+
+
+def test_a_top_up_ends_the_low_spell_and_the_next_low_run_pages_again(world: World) -> None:
+    cfg = config(credit={**CREDIT, "warn_days": 30})
+    world.credit(50)
+    world.run(cfg, NOW)
+    world.credit(47)
+    assert _pages(world.run_measured(cfg, NOW + 6 * HOUR)[1]) is True
+    world.credit(500)
+    assert world.run(cfg, NOW + 7 * HOUR)[0] == "ok"
+    world.credit(440)
+    status, measured, _ = world.run_measured(cfg, NOW + 13 * HOUR)
+    assert status == "attention"
+    assert _pages(measured) is True
+
+
+def test_a_floor_crossed_while_low_pages_on_every_run(world: World) -> None:
+    cfg = config(credit={**CREDIT, "warn_days": 30})
+    world.credit(50)
+    world.run(cfg, NOW)
+    world.credit(47)
+    assert _pages(world.run_measured(cfg, NOW + 6 * HOUR)[1]) is True
+    for hours, dollars in ((7, 4.0), (8, 3.9)):
+        world.credit(dollars)
+        status, measured, _ = world.run_measured(cfg, NOW + hours * HOUR)
+        assert status == "attention"
+        assert _pages(measured) is True
+
+
+def test_a_low_run_that_was_not_published_pages_again(world: World) -> None:
+    """A kill or failed publish after the first document write must not consume the only page."""
+    cfg = config(credit={**CREDIT, "warn_days": 30})
+    world.credit(50)
+    world.run(cfg, NOW)
+    world.credit(47)
+    store = DocumentStore(cfg, world.s3)
+    measured, reported = monitor.measure(
+        cfg, store, NOW + 6 * HOUR, "run-1", lambda name: f"value-of-{name}", publish=True
+    )
+    assert _pages(measured) is True
+    stored = json.loads(world.s3.get_object(Bucket="example-bucket", Key="spend/2031-12.json")["Body"].read())
+    assert stored["balances"][0]["low_paged"] is False
+    assert reported is not None
+    # The record was never published, so the reported document was never stored.
+    world.credit(46)
+    status, measured, _ = world.run_measured(cfg, NOW + 7 * HOUR)
+    assert status == "attention"
+    assert _pages(measured) is True
+    world.credit(45)
+    status, measured, _ = world.run_measured(cfg, NOW + 8 * HOUR)
+    assert status == "attention"
+    assert _pages(measured) is False
+
+
+def _export(*records: object) -> bytes:
+    return gzip.compress(json.dumps({"spend_records": list(records)}).encode())
+
+
+def _record(
+    consumer: object,
+    spend: object,
+    *,
+    status: str = "success",
+    served: str = "deepinfra/model",
+) -> dict[str, object]:
+    return {
+        "consumer": consumer,
+        "model_served": served,
+        "started_at": (NOW + HOUR).isoformat(),
+        "status": status,
+        "spend_usd": spend,
+    }
+
+
+def _attribution(
+    records: list[object],
+    *,
+    burn: float = 12.0,
+    keys: list[str] | None = None,
+    fetch: object = None,
+    list_keys: object = None,
+) -> Measurement:
+    source = DeepInfraBalanceSource.model_validate(
+        {
+            **CREDIT,
+            "by_caller": {"prefix": "s3://example-bucket/router/", "provider_match": "deepinfra"},
+        }
+    )
+    points = [
+        BalanceReading(at=NOW, usd=50.0, suspended=False),
+        BalanceReading(at=NOW + 12 * HOUR, usd=50.0 - burn, suspended=False),
+    ]
+    row = BalanceRow(key="models-credit", label="Models credit", status="ok", error=None, readings=points)
+    reader = fetch if callable(fetch) else (lambda _uri: _export(*records))
+    default_keys = ["router-spend-2031-12-14.json.gz"]
+    lister = list_keys if callable(list_keys) else (lambda _uri: keys if keys is not None else default_keys)
+    return state_deepinfra(source, row, NOW + 12 * HOUR, fetch=reader, list_keys=lister)
+
+
+def test_caller_spend_names_the_top_callers_and_the_rest_in_whole_dollars() -> None:
+    measurement = _attribution([_record("Praxis", 5.3), _record("Shipru", 1.4)])
+    assert measurement.state == "attention"
+    assert "Praxis $5, Shipru $1, not through the router $6" in measurement.detail
+
+
+def test_caller_spend_with_no_records_in_the_window_puts_the_whole_burn_outside_the_router() -> None:
+    measurement = _attribution([])
+    assert "not through the router $12" in measurement.detail
+
+
+def test_caller_spend_names_a_null_consumer_and_ignores_a_failed_record() -> None:
+    measurement = _attribution(
+        [_record(None, 2.0), _record("Failed", 100.0, status="error")]
+    )
+    assert "(unnamed) $2" in measurement.detail
+    assert "Failed" not in measurement.detail
+
+
+def test_caller_spend_never_reports_negative_spend_outside_the_router() -> None:
+    records = [_record(name, 0.4) for name in ("a", "b", "c")]
+    measurement = _attribution(records, burn=1.0)
+    assert "not through the router $0" in measurement.detail
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"list_keys": lambda _uri: (_ for _ in ()).throw(SpendError("S3 answered AccessDenied"))},
+        {"fetch": lambda _uri: (_ for _ in ()).throw(SpendError("S3 answered AccessDenied"))},
+        {"fetch": lambda _uri: b"not a gzip export"},
+        {"keys": []},
+        {"keys": ["router-spend-2031-12-01.json.gz"]},
+        {"records": [_record("Bad", 10**400)]},
+    ],
+    ids=["list fails", "fetch fails", "corrupt export", "no exports", "stale export", "oversized spend"],
+)
+def test_caller_spend_fails_closed_when_the_export_is_missing_or_unreadable(failure: dict[str, object]) -> None:
+    kwargs = {key: value for key, value in failure.items() if key != "records"}
+    measurement = _attribution(failure.get("records", []), **kwargs)
+    assert measurement.state == "unknown"
+    assert "caller spend could not be read" in measurement.detail

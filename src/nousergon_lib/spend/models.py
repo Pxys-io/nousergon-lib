@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
@@ -76,20 +76,6 @@ class _MeasuredBalance(_Balance):
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Optional router spend export to break the measured burn down by caller.
     by_caller: ByCaller | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _flat_by_caller(cls, data: object) -> object:
-        # Also accept the prefix on by_caller itself and its match beside it.
-        if not isinstance(data, dict):
-            return data
-        raw = cast("dict[str, object]", data)
-        prefix, match = raw.get("by_caller"), raw.get("provider_match")
-        if not (isinstance(prefix, str) and isinstance(match, str)):
-            return raw
-        converted: dict[str, object] = {key: value for key, value in raw.items() if key != "provider_match"}
-        converted["by_caller"] = {"prefix": prefix, "provider_match": match}
-        return converted
 
     @model_validator(mode="after")
     def _readings_outlast_the_unread_window(self) -> Self:
