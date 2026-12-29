@@ -1,6 +1,6 @@
 """Open a pull request that moves a release pin when the product it follows has published a newer release.
 
-    python -m nousergon_lib.release_follow --config release-follow.yaml [--merge-only] [--dry-run]
+    python -m nousergon_lib.release_follow --config release-follow.yaml [--wait-minutes N] [--dry-run]
 
 Run at the root of a checkout of the configuration repository, with ``GITHUB_TOKEN``, ``GITHUB_REPOSITORY``
 (``owner/name``) and ``GITHUB_SHA`` (the checked-out commit) set, as GitHub Actions sets them. The settings file
@@ -26,31 +26,26 @@ a base that moved, checks that never started. It is never updated in place, beca
 of a push made with a workflow's own token until a person approves them. One that holds somebody else's commit
 is left to that person. A version whose pull request a person closed unmerged is not offered again.
 
-To merge as soon as checks finish, run with ``--merge-only`` on GitHub Actions' ``workflow_run`` event.
-Use the name of the workflow that checks the proposals in place of ``CI``::
-
-    on:
-      workflow_run:
-        workflows: [CI]
-        types: [completed]
-        branches: ['release-follow/**']
-
-Run this job from the trusted default-branch checkout, not the proposal branch. This run only looks for open
-proposals for files listed under ``merge``. It applies the same ownership and merge checks, without looking
-up releases, opening or replacing proposals, or judging ``max_behind_hours``. It reports ``merged``,
-``pull_open`` if a proposal is not ready to merge, or ``none`` if there is no open proposal.
-With ``--dry-run`` it reports ``would_merge`` without adding the label or requesting the merge.
+With ``--wait-minutes N``, the same run then looks at open proposals for files listed under ``merge`` once
+per minute, applying the same ownership and merge checks without opening or replacing proposals. It stops
+when no proposals of its own are left open or at the deadline measured by ``time.monotonic()``, which is
+unaffected by wall-clock changes. It never requests a merge after that deadline. An open proposal that has
+not merged by then fails with ``not_merged_in_time``, or ``pull_not_merged`` if the final merge was refused.
+The default is not to wait, and ``--dry-run`` never waits.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
-reason code, never ``current``. Each processed product logs one JSON line; the exit status is 1 when any failed.
+reason code, never ``current``. Each processed product logs one JSON line and, while waiting, logs only
+changes in its outcome. The exit status is 1 when any failed.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import shlex
@@ -60,11 +55,12 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Final, Protocol, cast
+from typing import Annotated, Final, ParamSpec, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -93,6 +89,9 @@ MERGEABLE_READS: Final = 6
 MERGEABLE_SECONDS: Final = 5
 #: A pull request opened more recently than this may still be under test.
 TESTING: Final = timedelta(hours=1)
+POLL_SECONDS: Final = 60
+MERGE_REFUSED: Final = "pull_not_merged"
+MERGE_TIMEOUT: Final = "not_merged_in_time"
 LOW: Final = f"{COMPLEXITY_LABEL_PREFIX}low"
 
 Json = dict[str, object]
@@ -101,6 +100,7 @@ Fetch = Callable[[str], bytes]
 Compile = Callable[[Path, Path, str, str], bytes]
 OpenPull = Callable[[str, str, str], bool]
 MergePull = Callable[[int, str], bool]
+_P = ParamSpec("_P")
 
 
 class Failed(Exception):
@@ -338,18 +338,19 @@ class Follower:
     dry_run: bool = False
     now: datetime | None = None
     sleep: Callable[[float], None] = time.sleep
-    merge_only: bool = False
+    wait_minutes: int = 0
+    monotonic: Callable[[], float] = time.monotonic
 
-    def follow(self, config: str) -> Json:
-        path = self.root / config
+    def load_config(self, config: str) -> host_deploy.Deploy:
         try:
-            deploy = _load(path)
+            return _load(self.root / config)
         except (Refused, OSError):
             raise Failed("config_unreadable") from None
+
+    def follow(self, config: str) -> Json:
+        deploy = self.load_config(config)
         result: Json = {"product": deploy.product, "pinned": deploy.release.version}
         branch = f"{BRANCH_PREFIX}{deploy.product}"
-        if self.merge_only:
-            return {**result, "branch": branch, "outcome": self.merge_proposal(config, branch)}
         if deploy.lock_path is None:
             newest = newest_github(self.github, deploy, self.fetch)
         else:
@@ -386,7 +387,7 @@ class Follower:
         if number is not None:
             pull = self.read_pull(number)
             if (outcome := self.proposal_outcome(config, pull)) is not None:
-                return outcome
+                return "pull_open" if outcome == "left_alone" else outcome
             if pull.get("mergeable") is None or now - _when(pull.get("created_at")) < TESTING:
                 return "pull_open"  # GitHub did not say, or not yet
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
@@ -412,16 +413,22 @@ class Follower:
             raise Failed("pull_not_opened")
         return "opened" if number is None else "replaced"
 
-    def merge_proposal(self, config: str, branch: str) -> str:
+    def look(self, config: str, previous: Json, deadline: float) -> Json:
+        branch = previous.get("branch")
+        if not isinstance(branch, str):
+            branch = f"{BRANCH_PREFIX}{self.load_config(config).product}"
         number = self.open_number(self.pulls(branch, state="open"))
         if number is None:
-            return "none"
-        pull = self.read_pull(number)
-        if pull.get("number") != number or pull.get("state") not in ("open", "closed"):
+            return {"outcome": "pull_closed", "branch": branch}
+        # Let GitHub calculate mergeability between looks rather than sleeping inside one.
+        pull = self.read_pull(number, reads=1)
+        if type(pull.get("number")) is not int or pull["number"] != number or pull.get("state") not in ("open", "closed"):
             raise Failed("answer_malformed")
-        if pull.get("state") == "closed":  # another run or a person already took care of it
-            return "none"
-        return self.proposal_outcome(config, pull) or "pull_open"
+        if pull["state"] == "closed":  # another run or a person already took care of it
+            return {"outcome": "pull_closed", "branch": branch}
+        if not isinstance(pull.get("mergeable_state"), str):
+            raise Failed("answer_malformed")
+        return {"outcome": self.proposal_outcome(config, pull, deadline=deadline) or "pull_open", "branch": branch}
 
     def pulls(self, branch: str, *, state: str) -> list[Json]:
         owner = self.repository.split("/")[0]
@@ -439,23 +446,25 @@ class Follower:
             return number
         return None
 
-    def proposal_outcome(self, config: str, pull: Json) -> str | None:
+    def proposal_outcome(self, config: str, pull: Json, *, deadline: float | None = None) -> str | None:
         """The outcome for a proposal that stands, or ``None`` if it is ours but not green."""
         head = _obj(pull.get("head")).get("sha")
         if not isinstance(head, str) or not head:
             raise Failed("answer_malformed")
         if not self.own(pull, head):
-            return "pull_open"
+            return "left_alone"
         if pull.get("mergeable_state") == "clean":
-            return self.merge(pull, head) if config in self.settings.merge else "pull_open"
+            return self.merge(pull, head, deadline=deadline) if config in self.settings.merge else "pull_open"
         return None
 
-    def read_pull(self, number: int) -> Json:
-        """The pull request once GitHub has worked out whether it can merge. It forgets that whenever the base moves,
-        and only a read starts the work, so the first answer after a quiet time is always ``null``."""
+    def read_pull(self, number: int, *, reads: int = MERGEABLE_READS) -> Json:
+        """Read the pull request, optionally giving GitHub time to calculate mergeability.
+
+        It forgets that whenever the base moves, and only a read starts the work.
+        """
         path = f"/repos/{self.repository}/pulls/{number}"
         pull = _obj(self.github.get(path))
-        for _ in range(MERGEABLE_READS - 1):
+        for _ in range(reads - 1):
             if pull.get("mergeable") is not None:
                 break
             self.sleep(MERGEABLE_SECONDS)
@@ -468,17 +477,23 @@ class Follower:
         commit = _obj(self.github.get(f"/repos/{self.repository}/commits/{head}"))
         verification = _obj(_obj(commit.get("commit")).get("verification"))
         signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
-        return (pull.get("commits") == 1 and verification.get("verified") is True
-                and signed_by == ["github-actions[bot]", "web-flow"])
+        commits, verified = pull.get("commits"), verification.get("verified")
+        if type(commits) is not int or type(verified) is not bool:
+            raise Failed("answer_malformed")
+        return commits == 1 and verified and signed_by == ["github-actions[bot]", "web-flow"]
 
-    def merge(self, pull: Json, head: str) -> str:
+    def merge(self, pull: Json, head: str, *, deadline: float | None = None) -> str:
         if self.dry_run:
             return "would_merge"
+        if deadline is not None and self.monotonic() > deadline:
+            raise Failed(MERGE_TIMEOUT)
         number = pull.get("number")
         # The workflow asks for a review of anything not labelled low.
         _ = self.github.post(f"/repos/{self.repository}/issues/{number}/labels", {"labels": [LOW]})
+        if deadline is not None and self.monotonic() > deadline:
+            raise Failed(MERGE_TIMEOUT)
         if self.merge_pull is None or not isinstance(number, int) or not self.merge_pull(number, head):
-            raise Failed("pull_not_merged")
+            raise Failed(MERGE_REFUSED)
         return "merged"
 
     def proposes(self, sha: object) -> str | None:
@@ -516,7 +531,9 @@ def ask(settings: Settings, repository: str, action: str, *request: str) -> bool
     """Ask for one action as the GitHub App and wait for the answer. A merge that is not green or on a red line is refused."""
     given = [action, "--repo", repository.split("/")[1], *request]
     function = settings.agent_pr_function
-    return agent_pr_lambda.main(["--function", function.name, "--region", function.region, *given]) == 0
+    # Report the follower's fixed outcomes, not the function's raw answer.
+    with redirect_stdout(io.StringIO()):
+        return agent_pr_lambda.main(["--function", function.name, "--region", function.region, *given]) == 0
 
 
 def request_open(settings: Settings, repository: str) -> OpenPull:
@@ -533,26 +550,85 @@ def request_merge(settings: Settings, repository: str) -> MergePull:
     return lambda pull, head: ask(settings, repository, "merge", "--pull", str(pull), "--head", head)
 
 
+def _checked(action: Callable[_P, Json], *args: _P.args, **kwargs: _P.kwargs) -> Json:
+    try:
+        return action(*args, **kwargs)
+    except Failed as stop:
+        return {"outcome": "failed", "reason": stop.reason}
+    except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or a token; the location is enough
+        return {"outcome": "failed", "reason": failure_location(exc)}
+
+
+def _wait_for_proposals(follower: Follower, pending: dict[str, Json]) -> Iterator[tuple[str, Json]]:
+    start = look_at = follower.monotonic()
+    deadline = start + follower.wait_minutes * POLL_SECONDS
+    while pending:
+        delay = look_at - follower.monotonic()
+        if delay > 0:
+            follower.sleep(delay)
+        last = look_at == deadline
+        for config, previous in list(pending.items()):
+            if look_at == start and previous["outcome"] == "merge_refused":
+                continue  # normal work already tried; give the checks a minute
+            line: Json = _checked(follower.look, config, previous, deadline)
+            if not last and line.get("reason") == MERGE_REFUSED:
+                line = {"outcome": "merge_refused"}
+            elif last and line["outcome"] == "pull_open":
+                line = {"outcome": "failed", "reason": MERGE_TIMEOUT}
+            if line["outcome"] in ("pull_open", "merge_refused"):
+                pending[config] = line
+            else:
+                del pending[config]
+            if line["outcome"] == "pull_closed" and previous.get("pull", previous["outcome"]) not in (
+                    "opened", "replaced", "pull_open", "merge_refused"):
+                continue  # no proposal was observed in this run
+            if (line["outcome"], line.get("reason")) != (previous["outcome"], previous.get("reason")):
+                yield config, line
+        if last:
+            break
+        # Anchor the cadence to the start, without making up missed looks after a slow request.
+        elapsed = follower.monotonic() - start
+        look_at = min(deadline, max(look_at + POLL_SECONDS, start + math.ceil(elapsed / POLL_SECONDS) * POLL_SECONDS))
+
+
 def run(follower: Follower, run_id: str) -> int:
-    failed = 0
-    for config in follower.settings.merge if follower.merge_only else follower.settings.follow:
-        try:
-            line = follower.follow(config)
-        except Failed as stop:
-            line = {"outcome": "failed", "reason": stop.reason}
-        except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or a token; the location is enough
-            line = {"outcome": "failed", "reason": failure_location(exc)}
-        failed += line["outcome"] == "failed"
+    def report(config: str, line: Json) -> None:
         print(json.dumps({"component": COMPONENT, "run_id": run_id, "step": "follow", "config": config, **line},
                          sort_keys=True), flush=True)
-    return 1 if failed else 0
+
+    failed = False
+    pending: dict[str, Json] = {}
+    wait = follower.wait_minutes > 0 and not follower.dry_run
+    for config in follower.settings.follow:
+        line: Json = _checked(follower.follow, config)
+        if wait and config in follower.settings.merge and line["outcome"] != "merged":
+            if line.get("reason") == MERGE_REFUSED:
+                line = {"outcome": "merge_refused"}
+            pending[config] = line
+        report(config, line)
+        failed |= line["outcome"] == "failed"
+    if pending:
+        for config, line in _wait_for_proposals(follower, pending):
+            report(config, line)
+            failed |= line["outcome"] == "failed"
+    return int(failed)
+
+
+def _wait_minutes(value: str) -> int:
+    try:
+        minutes = int(value)
+        if minutes >= 0 and math.isfinite(minutes * POLL_SECONDS):
+            return minutes
+    except (ValueError, OverflowError):
+        pass
+    raise argparse.ArgumentTypeError("expected a nonnegative number of whole minutes")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.release_follow",
                                      description=(__doc__ or "").splitlines()[0])
     _ = parser.add_argument("--config", required=True, type=Path, help="the settings file (Settings)")
-    _ = parser.add_argument("--merge-only", action="store_true", help="only merge existing green proposals")
+    _ = parser.add_argument("--wait-minutes", type=_wait_minutes, default=0, help="minutes to wait for proposals to merge")
     _ = parser.add_argument("--dry-run", action="store_true", help="write nothing and open nothing")
     args = parser.parse_args(argv)
     run_id = f"{COMPONENT}:{os.environ.get('GITHUB_RUN_ID', 'local')}"
@@ -566,7 +642,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     follower = Follower(settings, Path.cwd(), repository, base_sha, RestGitHub(token),
                         open_pull=request_open(settings, repository),
-                        merge_pull=request_merge(settings, repository), dry_run=args.dry_run, merge_only=args.merge_only)
+                        merge_pull=request_merge(settings, repository), dry_run=args.dry_run, wait_minutes=args.wait_minutes)
     return run(follower, run_id)
 
 
