@@ -490,3 +490,8 @@ def test_a_date_once_covered_keeps_the_missing_range_open(db: Connection) -> Non
     stored = store(db, given, {"router": work_days.priced(given, ROUTER, [
         DayRow(date=date(2026, 12, 27), caller="neo", model="model-a")], TODAY)})
     assert stored.missing["router"][0] == date(2026, 12, 20)
+
+
+def test_shipru_cannot_give_the_routers_pricing_fields() -> None:
+    [found] = rows({"days": [row("2026-12-24", sessions=1, tokens_in=1_000_000, tokens_out=0, priced_sessions=0)]})
+    assert (found.api_usd, found.api_unpriced_sessions) == (Decimal(2), 0)

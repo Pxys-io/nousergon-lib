@@ -140,11 +140,10 @@ MISSING = """SELECT d::date FROM generate_series(
     (SELECT min(date) FROM {schema}.work_source_date WHERE source = %s), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
 MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
-#: The router's rows, on the dates it lists now, of a named caller that another source has a row for on that date,
-#: kept rows included: those calls are counted there. A date the router no longer lists keeps its rows.
+#: The router's rows, on the dates it lists now, of a named caller that another source has rows for, kept rows
+#: included: that caller's calls are counted there, as in ``measure``. A date the router no longer lists keeps its rows.
 COUNTED_ELSEWHERE = """DELETE FROM {schema}.work_day r WHERE r.source = %s AND r.date = ANY(%s) AND r.caller <> '(none)'
-    AND EXISTS (SELECT 1 FROM {schema}.work_day o WHERE NOT o.source = ANY(%s) AND o.date = r.date
-                AND o.caller = r.caller)"""
+    AND EXISTS (SELECT 1 FROM {schema}.work_day o WHERE NOT o.source = ANY(%s) AND o.caller = r.caller)"""
 #: Every date a source has covered, rows or not, so the missing range keeps its start when a source drops a date.
 COVERED = """CREATE TABLE IF NOT EXISTS {schema}.work_source_date (
     source text NOT NULL, date date NOT NULL, PRIMARY KEY (source, date))"""
@@ -397,7 +396,10 @@ def shipru_rows(document: object) -> list[DayRow]:
     if not isinstance(days, list):
         raise RefusedError("the record has no list days")
     try:
-        return [DayRow.model_validate(row) for row in cast("list[object]", days)]
+        # The router's own fields are not Shipru's to give.
+        return [DayRow.model_validate({key: value for key, value in cast("Mapping[str, object]", row).items()
+                                       if not key.startswith("priced_")} if isinstance(row, dict) else row)
+                for row in cast("list[object]", days)]
     except ValidationError as exc:
         places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors()[:3])
         raise RefusedError(f"a row that is not valid ({places})") from None
