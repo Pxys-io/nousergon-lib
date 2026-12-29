@@ -335,3 +335,10 @@ def test_a_dry_run_reads_every_source_and_writes_nothing(capsys: pytest.CaptureF
     assert [(m.key, m.state) for m in found] == [("load", "ok"), ("kept", "unknown"), ("missing_shipru", "unknown")]
     printed = json.loads(_json_block(capsys))
     assert {name: len(v) for name, v in printed.items()} == {"shipru": 1, "praxis": 0}
+
+
+def test_a_plan_row_with_only_unknown_cost_sessions_makes_the_day_unknown(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [
+        row("2026-12-24", model="plan-model", sessions=1, tokens_in=500, tokens_out=0),
+        row("2026-12-24", model="plan-model", role="reviewer", unknown_cost_sessions=1)]})})
+    assert [paid for *_, paid, _ in table(db)] == [None, None]

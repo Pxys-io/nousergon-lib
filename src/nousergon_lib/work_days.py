@@ -110,7 +110,8 @@ PLAN_SHARE = """WITH t AS (
            tokens_in + tokens_out AS tokens,
            sum(tokens_in + tokens_out) OVER (PARTITION BY date, plan) AS plan_tokens,
            bool_or((tokens_in IS NULL OR tokens_out IS NULL)
-                   AND NOT (tokens_in IS NULL AND tokens_out IS NULL AND coalesce(sessions, 0) = 0))
+                   AND NOT (tokens_in IS NULL AND tokens_out IS NULL
+                            AND coalesce(sessions, unknown_cost_sessions, 0) = 0))
                OVER (PARTITION BY date, plan) AS unknown_tokens
     FROM {schema}.work_day WHERE payment = 'plan' AND date = ANY(%s))
 UPDATE {schema}.work_day w
