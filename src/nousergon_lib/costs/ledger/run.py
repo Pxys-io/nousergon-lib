@@ -68,8 +68,9 @@ from nousergon_lib.costs.ledger.lines import (
     ts,
     uncapped_windows,
 )
-from nousergon_lib.costs.ledger.page import artifact, is_stale, page_rows
+from nousergon_lib.costs.ledger.page import allowance_rows, artifact, is_stale, page_rows
 from nousergon_lib.costs.ledger.store import (
+    ALLOWANCE_COLUMNS,
     COLUMNS,
     DAY,
     LINE,
@@ -80,6 +81,7 @@ from nousergon_lib.costs.ledger.store import (
     RowKey,
     Statements,
     Values,
+    allowance_values,
     buffer,
     flush,
     month_end_lines,
@@ -284,6 +286,20 @@ def credited_lines(config: cfg.LedgerConfig) -> dict[str, cfg.LineSpec]:
     }
 
 
+def collect_allowances(state: LedgerState, rows: Sequence[Mapping[str, object]], now: datetime) -> None:
+    """Queue today's allowance rows, a later read of the same source and day replacing an earlier one."""
+    day = now.astimezone(UTC).date()
+    read_at = ALLOWANCE_COLUMNS.index("read_at")
+    pending: dict[RowKey, Values] = {(r[1], r[0]): r for r in state.allowances}
+    for row in rows:
+        values = allowance_values(row, day, now)
+        key = (values[1], values[0])
+        old = pending.get(key)
+        if old is None or cast(datetime, old[read_at]) <= now:
+            pending[key] = values
+    state.allowances = list(pending.values())
+
+
 def closed_months(now: datetime) -> list[date]:
     previous = (now.date().replace(day=1) - timedelta(days=1)).replace(day=1)
     return [previous, (previous - timedelta(days=1)).replace(day=1)]
@@ -311,6 +327,8 @@ def run(ledger: Ledger) -> dict[str, object]:
     collect_month(state, ledger, doc, now, monitor, spend_document)
     if config.usage is not None:
         collect_usage(state, ledger.read, now, usage_readings(ledger), config.usage)
+    allowances = allowance_rows(state.month, state.weeks, now, credited_lines(config), config.usage)
+    collect_allowances(state, allowances, now)
     window = write_window(now)
     first = window is not None and (state.window is None or state.window < window)
     if first:
@@ -323,21 +341,23 @@ def run(ledger: Ledger) -> dict[str, object]:
     errors: list[str] = []
     with ExitStack() as held:
         conn: Connection | None = None
-        postgres = "buffered" if state.costs or state.usage else "unchanged"
+        postgres = "buffered" if state.costs or state.usage or state.allowances else "unchanged"
         # The window's first run connects even with an empty outbox: it still writes the console's rows.
         if first and write_window(ledger.clock()) == window:
             ledger.step = "flush"
             try:
                 conn = ledger.connect()
                 _ = held.callback(conn.close)
-                if state.costs or state.usage:
+                if state.costs or state.usage or state.allowances:
                     flush(conn, ledger.statements, state)
                     state.save(path)
                     postgres = "written"
             except Exception as exc:  # noqa: BLE001 - publish and alert from the local view; the run fails
                 errors.append(f"flush: {type(exc).__name__}")
                 postgres = "failed"
-        summary, rows = _publish(ledger, state, doc, checks, provider_note, ref, previous, export, now, errors)
+        summary, rows = _publish(
+            ledger, state, doc, checks, provider_note, ref, previous, export, now, allowances, errors
+        )
         console = "buffered"
         # Still inside the window: the steps before can take minutes, and rows are written only in it.
         if conn is not None and write_window(ledger.clock()) == window:
@@ -362,6 +382,7 @@ def _publish(
     previous: Mapping[str, object] | None,
     export: CurExport,
     now: datetime,
+    allowances: Sequence[dict[str, object]],
     errors: list[str],
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Steps 4 to 6 but the console write: the page, the health line, alerts and closed months.
@@ -382,7 +403,7 @@ def _publish(
     )
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
-    ledger.put(config.table_key, artifact(rows, usage, doc, now, source))
+    ledger.put(config.table_key, artifact(rows, usage, doc, now, source, allowances))
     aws = next((c for c in checks if c.check_id == "aws"), None)
     ledger.step = "publish health"
     h = health(
@@ -437,6 +458,7 @@ def _publish(
         "rows": len(rows),
         "over": [str(r["service"]) for r in rows if r["status"] in ("over now", "going over")],
         "usage": len(usage),
+        "allowances": len(allowances),
         "health": h["status"],
         "conditions": h["conditions"],
         "alerts": sent,

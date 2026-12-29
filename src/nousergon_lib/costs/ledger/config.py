@@ -297,6 +297,10 @@ class LedgerConfig(_Model):
         return self._table(self.usage_table)
 
     @property
+    def allowance_relation(self) -> str:
+        return self._table("allowance")
+
+    @property
     def state_file(self) -> str:
         """The local readback and outbox, apart for a shadow ledger so the two never share one."""
         return "ledger-state-v2.shadow.json" if self.shadow else "ledger-state-v2.json"

@@ -20,12 +20,12 @@ from __future__ import annotations
 
 from calendar import monthrange
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from math import fsum
 from typing import cast
 
-from nousergon_lib.costs import HOLD_DAYS, LineSpend, aws_subtotal, fleet_paid_total, line_verdict
-from nousergon_lib.costs.ledger.config import LineSpec
+from nousergon_lib.costs import HOLD_DAYS, Credit, LineSpend, aws_subtotal, fleet_paid_total, line_verdict, split_credit
+from nousergon_lib.costs.ledger.config import LineSpec, UsageSpec
 from nousergon_lib.costs.ledger.lines import fell_from, num, paid_series, trend_daily
 from nousergon_lib.costs.ledger.store import (
     BUDGET,
@@ -42,8 +42,10 @@ from nousergon_lib.costs.ledger.store import (
     SOURCE,
     THROUGH,
     Values,
+    Week,
 )
 
+UTC = timezone.utc
 Row = dict[str, object]
 STALE_AFTER_DAYS = 2
 TOTAL_ID = "total"
@@ -516,7 +518,115 @@ def console_spend(rows: Sequence[Row], doc: Mapping[str, object], now: datetime)
     return {"services": services, "providers": providers, "daily_charts": daily, "fleet_totals": fleet}
 
 
-def artifact(rows: Sequence[Row], usage: Sequence[Row], doc: Mapping[str, object], now: datetime, source: str) -> Row:
+WEEK = timedelta(hours=168)
+
+
+def _figure(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return num(float(str(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def allowance_rows(
+    month: Sequence[Values],
+    weeks: Sequence[Week],
+    now: datetime,
+    credits: Mapping[str, LineSpec] | None = None,
+    usage: UsageSpec | None = None,
+) -> list[Row]:
+    """One allowance row per active source for the run's UTC day.
+
+    A plan row reads the newest meter value of the week whose window holds ``now``; a credit row reads
+    the credit consumed through its line's last complete day. Unknown inputs keep the row with the
+    figures unknown, never zero. A plan with no reading this week and a credit outside its window add
+    no row.
+    """
+    today = now.astimezone(UTC).date()
+    out: list[Row] = []
+    if usage is not None:
+        plans: dict[str, tuple[datetime, list[Values]]] = {}
+        for model, resets, stored in weeks:
+            if model not in usage.labels:
+                continue
+            start = resets - WEEK
+            if start <= now < resets:
+                plans[model] = (resets, stored)
+        for model, (resets, stored) in plans.items():
+            rows = sorted(stored, key=lambda r: cast(datetime, r[1]))
+            newest = next((r for r in reversed(rows) if r[3] is not None), None)
+            used = _figure(newest[3]) if newest is not None else None
+            line: float | None = None
+            will_expire: float | None = None
+            if used is not None:
+                elapsed = max(timedelta(hours=1), now - (resets - WEEK)).total_seconds() / 3600
+                line = round(100.0 * elapsed / 168.0, 2)
+                will_expire = round(max(0.0, 100.0 - used * 168.0 / elapsed), 2)
+            out.append(
+                {
+                    "source": model,
+                    "unit": "pct",
+                    "used": used,
+                    "line": line,
+                    "will_expire": will_expire,
+                    "ends": resets.isoformat(),
+                }
+            )
+    by_line: dict[str, list[Values]] = {}
+    for rec in month:
+        by_line.setdefault(str(rec[LINE]), []).append(rec)
+    for line_id, spec in (credits or {}).items():
+        if not spec.credits:
+            continue
+        recs = sorted(by_line.get(line_id, []), key=lambda r: cast(date, r[DAY]))
+        readings = [r for r in recs if r[SOURCE] == "reading"]
+        last = readings[-1] if readings else (recs[-1] if recs else None)
+        if last is None:
+            through = today - timedelta(days=1)
+            series: Mapping[date, float | None] = {}
+        else:
+            stored_through = last[THROUGH]
+            through = stored_through if isinstance(stored_through, date) else cast(date, last[DAY])
+            trend: dict[date, float | None] = {
+                cast(date, r[DAY]): _figure(r[MTD]) for r in recs if cast(date, r[DAY]) <= through
+            }
+            trend.setdefault(through, None)
+            series = trend_daily(trend)
+        for credit in spec.credits:
+            split = split_credit(series, Credit(credit.amount_usd, credit.start, credit.end, credit.remaining_usd))
+            series = split.paid_daily
+            if not (credit.start <= today and (credit.end is None or today <= credit.end)):
+                continue
+            used = split.credit_usd
+            line = will_expire = None
+            if used is not None and credit.end is not None:
+                window_days = (credit.end - credit.start).days + 1
+                elapsed_days = max(1, (through - credit.start).days + 1)
+                line = round(credit.amount_usd * elapsed_days / window_days, 2)
+                will_expire = round(max(0.0, credit.amount_usd - used * window_days / elapsed_days), 2)
+            out.append(
+                {
+                    "source": f"{line_id}:credit:{credit.start.isoformat()}",
+                    "unit": "usd",
+                    "used": None if used is None else round(used, 2),
+                    "line": line,
+                    "will_expire": will_expire,
+                    "ends": None if credit.end is None else credit.end.isoformat(),
+                }
+            )
+    return out
+
+
+def artifact(
+    rows: Sequence[Row],
+    usage: Sequence[Row],
+    doc: Mapping[str, object],
+    now: datetime,
+    source: str,
+    allowances: Sequence[Row] = (),
+) -> Row:
     """``table.json``: the same top-level fields the page reads from the ops ledger."""
     return {
         "schema_version": 1,
@@ -524,6 +634,7 @@ def artifact(rows: Sequence[Row], usage: Sequence[Row], doc: Mapping[str, object
         "source": source,
         "rows": list(rows),
         "usage": list(usage),
+        "allowances": list(allowances),
         "billing_period": doc.get("billing_period"),
         "aws": doc.get("totals"),
         **console_spend(rows, doc, now),

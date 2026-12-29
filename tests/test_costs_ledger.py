@@ -32,9 +32,10 @@ from nousergon_lib.costs.ledger.lines import (
     trend_daily,
     trend_line,
 )
-from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, daily_spend, page_rows
+from nousergon_lib.costs.ledger.page import AWS_SUBTOTAL_ID, GROUP, TOTAL_ID, allowance_rows, daily_spend, page_rows
 from nousergon_lib.costs.ledger.run import Ledger, OutsidePrefix, exclusive, main, run, usage_readings
 from nousergon_lib.costs.ledger.store import (
+    ALLOWANCE_COLUMNS,
     COLUMNS,
     HEALTH_COLUMNS,
     LINE_COLUMNS,
@@ -135,6 +136,7 @@ class FakeDb:
     def __init__(self) -> None:
         self.cost: dict[tuple[object, object], dict[str, object]] = {}
         self.usage: dict[tuple[object, object], dict[str, object]] = {}
+        self.allowance: dict[tuple[object, object], dict[str, object]] = {}
         self.lines: dict[object, dict[str, object]] = {}
         self.health: dict[object, dict[str, object]] = {}
         #: Each console view by name: its statement and its comment.
@@ -188,6 +190,12 @@ class FakeCursor:
         elif query.startswith("INSERT") and query.split()[2].endswith("_health"):
             row = dict(zip(HEALTH_COLUMNS, values))
             _ = staged["health"].setdefault(row["checked_at"], row)
+        elif query.startswith("INSERT") and query.split()[2].split(".")[-1].startswith("allowance"):
+            row = dict(zip(ALLOWANCE_COLUMNS, values))
+            key = (row["source"], row["day"])
+            current = staged["allowance"].get(key)
+            if current is None or ("DO UPDATE" in query and current["read_at"] <= row["read_at"]):
+                staged["allowance"][key] = row
         elif query.startswith("ALTER"):
             db.columns.add(query.split("ADD COLUMN IF NOT EXISTS ")[1].split()[0])
         elif "information_schema" in query:
@@ -231,6 +239,7 @@ class FakeConn:
         self.staged: dict[str, dict[Any, Any]] = {
             "cost": dict(db.cost),
             "usage": dict(db.usage),
+            "allowance": dict(db.allowance),
             "lines": dict(db.lines),
             "health": dict(db.health),
             "views": {k: dict(v) for k, v in db.views.items()},
@@ -243,7 +252,11 @@ class FakeConn:
     def commit(self) -> None:
         if self.db.fail_commit:
             raise RuntimeError("injected commit failure")
-        self.db.cost, self.db.usage = self.staged["cost"], self.staged["usage"]
+        self.db.cost, self.db.usage, self.db.allowance = (
+            self.staged["cost"],
+            self.staged["usage"],
+            self.staged["allowance"],
+        )
         self.db.lines, self.db.health, self.db.views = self.staged["lines"], self.staged["health"], self.staged["views"]
         self.db.commits += 1
         if self.db.lose_commit_answer:
@@ -846,6 +859,119 @@ def test_a_window_that_closes_during_the_run_does_not_flush(world: tuple[FakeS3,
     assert run(lg)["postgres"] == "buffered" and db.connects == 0
 
 
+# ----------------------------------------------------------------------------- allowances
+
+
+def _plan_weeks(used: float | None, *, at: datetime, resets: datetime) -> list[tuple[str, datetime, list[tuple[object, ...]]]]:
+    stored = [("alpha", at, resets, used, 60.0, at, "reading", "")]
+    return [("alpha", resets, stored)]
+
+
+def _line_month(line_id: str, days: list[tuple[date, float]], through: date) -> list[tuple[object, ...]]:
+    at = datetime(2026, 3, 20, tzinfo=UTC)
+    return [
+        (line_id, line_id, line_id, day, None, mtd, None, None, "reading", at, through, 0.0, None)
+        for day, mtd in days
+    ]
+
+
+def test_allowance_plan_rows_follow_the_even_line_and_what_will_expire() -> None:
+    spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100)
+    resets = datetime(2026, 3, 21, tzinfo=UTC)
+    start = resets - timedelta(hours=168)
+    now = start + timedelta(days=3, hours=12)
+    [row] = allowance_rows([], _plan_weeks(40.0, at=now, resets=resets), now, None, spec)
+    assert row == {
+        "source": "alpha",
+        "unit": "pct",
+        "used": 40.0,
+        "line": 50.0,
+        "will_expire": 20.0,
+        "ends": resets.isoformat(),
+    }
+    # Less than an hour into the week still counts as an hour: no division by zero.
+    early = start + timedelta(minutes=30)
+    [row] = allowance_rows([], _plan_weeks(0.0, at=early, resets=resets), early, None, spec)
+    assert row["line"] == 0.6 and row["will_expire"] == 100.0
+    [row] = allowance_rows([], _plan_weeks(100.0, at=now, resets=resets), now, None, spec)
+    assert row["will_expire"] == 0.0
+
+
+def test_an_allowance_row_keeps_unknown_plan_values_null_and_skips_last_week() -> None:
+    spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100)
+    resets = datetime(2026, 3, 21, tzinfo=UTC)
+    now = resets - timedelta(hours=48)
+    [row] = allowance_rows([], _plan_weeks(None, at=now, resets=resets), now, None, spec)
+    assert row["used"] is None and row["line"] is None and row["will_expire"] is None
+    old = resets - timedelta(days=7)
+    assert allowance_rows([], _plan_weeks(40.0, at=now, resets=old), now, None, spec) == []
+
+
+def test_allowance_credit_rows_use_the_consumed_credit_and_the_window() -> None:
+    start, end = date(2026, 3, 1), date(2026, 3, 31)
+    now = datetime(2026, 3, 11, tzinfo=UTC)
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=200.0, start=start, end=end)])
+    days80 = [(date(2026, 3, n), float(8 * n)) for n in range(1, 11)]
+    [row] = allowance_rows(_line_month("vendor_b", days80, date(2026, 3, 10)), [], now, {"vendor_b": spec})
+    assert row == {
+        "source": "vendor_b:credit:2026-03-01",
+        "unit": "usd",
+        "used": 80.0,
+        "line": 64.52,
+        "will_expire": 0.0,
+        "ends": "2026-03-31",
+    }
+    days20 = [(date(2026, 3, n), float(2 * n)) for n in range(1, 11)]
+    [row] = allowance_rows(_line_month("vendor_b", days20, date(2026, 3, 10)), [], now, {"vendor_b": spec})
+    assert row["used"] == 20.0 and row["line"] == 64.52 and row["will_expire"] == 138.0
+
+
+def test_an_unknown_credit_split_keeps_nulls_and_outside_credits_add_no_row() -> None:
+    start, end = date(2026, 3, 1), date(2026, 3, 31)
+    now = datetime(2026, 3, 11, tzinfo=UTC)
+    spec = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=200.0, start=start, end=end)])
+    missing = [(date(2026, 3, n), float(8 * n)) for n in range(1, 11) if n != 5]
+    [row] = allowance_rows(_line_month("vendor_b", missing, date(2026, 3, 10)), [], now, {"vendor_b": spec})
+    assert row["used"] is None and row["line"] is None and row["will_expire"] is None
+    outside = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=200.0, start=date(2026, 4, 1), end=date(2026, 4, 30))])
+    assert allowance_rows(_line_month("vendor_b", missing, date(2026, 3, 10)), [], now, {"vendor_b": outside}) == []
+    no_end = cfg.LineSpec(credits=[cfg.CreditSpec(amount_usd=200.0, start=start)])
+    [row] = allowance_rows(_line_month("vendor_b", [(date(2026, 3, n), float(2 * n)) for n in range(1, 11)], date(2026, 3, 10)), [], now, {"vendor_b": no_end})
+    assert row["used"] == 20.0 and row["ends"] is None and row["line"] is None and row["will_expire"] is None
+    assert allowance_rows([], [], now) == []
+
+
+def test_allowances_publish_and_persist_and_a_later_read_same_day_replaces_the_row(
+    world: tuple[FakeS3, FakeDb, Path],
+) -> None:
+    s3, db, tmp = world
+    summary = run(ledger(tmp, s3, db))
+    assert summary["errors"] == []
+    table = s3.json("ops/checks/ledger/shadow/table.json")
+    assert {r["source"] for r in table["allowances"]} == {"alpha", "vendor_b:credit:2026-03-01"}
+    key = ("alpha", date(2026, 3, 20))
+    assert db.allowance[key]["unit"] == "pct"
+    assert db.allowance[key]["used"] == 40.0
+    assert db.allowance[key]["line"] == 85.73
+    assert db.allowance[key]["ends"] == "2026-03-21T00:00:00+00:00"
+    assert LedgerState.load(tmp / settings().state_file).allowances == []
+    later = IN_WINDOW + timedelta(hours=1)
+    assert run(ledger(tmp, s3, db, later))["postgres"] == "written"
+    assert db.allowance[key]["read_at"] == later
+    assert db.allowance[key]["line"] > 85.73
+    assert s3.json("ops/checks/ledger/shadow/table.json")["allowances"][0]["line"] == db.allowance[key]["line"]
+
+
+def test_empty_input_publishes_no_allowance_rows(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    base = settings().model_dump(mode="python")
+    base["usage"] = None
+    base["providers"] = {k: v for k, v in base["providers"].items() if k != "vendor_b"}
+    lg = ledger(tmp, s3, db, **base)
+    assert run(lg)["errors"] == []
+    assert s3.json("ops/checks/ledger/shadow/table.json")["allowances"] == []
+
+
 # ----------------------------------------------------------------------------- projection to table.json
 
 
@@ -1375,12 +1501,11 @@ def test_unchanged_views_are_not_made_again_and_every_run_keeps_a_health_line(
     # Outside the window nothing connects: the run's health line waits for the next window.
     assert run(ledger(tmp, s3, db, OUT_OF_WINDOW))["console"] == "buffered" and db.connects == 1
     assert len(LedgerState.load(tmp / settings().state_file).health) == 1
-    # The next window connects with nothing in the outbox, rewrites the page rows and adds both health lines.
+    # The next window replaces the day's allowance row, rewrites the page rows and adds both health lines.
     later = run(ledger(tmp, s3, db, IN_WINDOW + timedelta(hours=1)))
-    assert (later["postgres"], later["console"]) == ("unchanged", "written")
+    assert (later["postgres"], later["console"]) == ("written", "written")
     assert len(db.health) == 3
-    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "DO $$ BEGIN")) for q in db.sql)
-    assert not any(q.startswith("ALTER") or "information_schema" in q for q in db.sql)
+    assert not any(q.startswith(("CREATE OR REPLACE VIEW", "COMMENT", "ALTER")) for q in db.sql)
 
 
 def test_the_live_ledger_takes_the_views_at_cutover_and_a_shadow_never_takes_them_back(
