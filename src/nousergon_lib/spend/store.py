@@ -1,16 +1,16 @@
-"""Keep the monitor's one document per month in S3."""
+"""Keep the monitor's monthly documents and first daily readings in S3."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Protocol, TypedDict, cast
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]
-from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
+from botocore.exceptions import BotoCoreError, ClientError  # pyright: ignore[reportMissingTypeStubs]
 
 from nousergon_lib import rehearsal
 from nousergon_lib.fleet_check_result import decode_record, key_for
-from nousergon_lib.spend.models import Document, SpendConfig, SpendError
+from nousergon_lib.spend.models import Document, LastRead, SpendConfig, SpendError
 from nousergon_lib.spend.values import code as _code
 
 
@@ -34,8 +34,7 @@ class S3Client(Protocol):
 
 class DocumentStore:
     """``<prefix>YYYY-MM.json``. ``load`` notes the version it found and ``save`` replaces only that one,
-    so a run that was overtaken fails instead of putting its older figures back. Nothing is retried or
-    merged: the next run reads and derives everything again."""
+    so a run that was overtaken fails instead of putting its older figures back."""
 
     def __init__(self, config: SpendConfig, client: S3Client | None = None) -> None:
         self._check_id = config.check_id
@@ -67,6 +66,37 @@ class DocumentStore:
         self._condition = {"IfMatch": current[1]} if current else {"IfNoneMatch": "*"}
         found = current or previous
         return found[0] if found else None
+
+    def day_start(self, line: str, reading: LastRead, *, publish: bool) -> float:
+        """Keep the first reading independently of the monthly write. Concurrent runs cannot replace it."""
+        day = reading.at.astimezone(timezone.utc).date()
+        key = f"{self._prefix}daily/{self._check_id}/{day}/{line}.json"
+        if publish:
+            def create() -> None:
+                self._client.put_object(
+                    Bucket=self._bucket, Key=key, Body=reading.model_dump_json().encode(),
+                    ContentType="application/json", IfNoneMatch="*",
+                )
+
+            try:
+                create()
+                return reading.mtd_cost_usd
+            except (BotoCoreError, ClientError) as exc:
+                if not isinstance(exc, ClientError) or _code(exc) != "PreconditionFailed":
+                    # A transient failure must not move the baseline. Retry the same conditional
+                    # create with the original reading, but still report the failed run.
+                    create()
+                    raise
+        try:
+            found = self._client.get_object(Bucket=self._bucket, Key=key)
+        except ClientError as exc:
+            if not publish and _code(exc) == "NoSuchKey":
+                return reading.mtd_cost_usd
+            raise
+        first = LastRead.model_validate_json(found["Body"].read())
+        if first.at.astimezone(timezone.utc).date() != day or first.at > reading.at:
+            raise SpendError("the first daily reading has an inconsistent time")
+        return first.mtd_cost_usd
 
     def read_check(self) -> dict[str, object] | None:
         """Read the receipt and fence the next publish against that exact version."""

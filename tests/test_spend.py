@@ -336,6 +336,67 @@ def daily(world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Dail
     return DailyRuns(world, monkeypatch, tmp_path / "daily.yaml")
 
 
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("fail_first_put", [False, True])
+def test_failed_write_does_not_move_the_first_daily_reading(
+    daily: DailyRuns, existing: bool, fail_first_put: bool,
+) -> None:
+    if existing:
+        assert daily.run(NOW - timedelta(days=1), models=3500) == 0
+    real = BaseClient._make_api_call
+    failed = False
+
+    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
+        nonlocal failed
+        if operation == "PutObject" and not failed and (fail_first_put or params["Key"] == "spend/2031-12.json"):
+            failed = True
+            raise ClientError({"Error": {"Code": "SlowDown"}}, operation)
+        return real(client, operation, params)
+
+    with patch.object(BaseClient, "_make_api_call", call):
+        assert daily.run(NOW, models=4000) == 1
+    assert daily.record()["status"] == "error"
+    assert daily.run(NOW + HOUR, models=5000) == PAGING_EXIT
+    assert daily.row()["day_start_mtd_usd"] == 40
+    assert daily.daily() == ["Models: $10.00 spent today (UTC), over the $10.00 daily warning"]
+    assert daily.run(NOW + 2 * HOUR, models=5100) == 0
+
+
+def test_a_dry_run_cannot_set_the_daily_baseline(daily: DailyRuns) -> None:
+    daily.world.bill(NOW, models=4000)
+    assert monitor.main(["--config", str(daily.path)]) == 1
+    assert "Contents" not in daily.world.s3.list_objects_v2(Bucket="example-bucket")
+    assert daily.run(NOW + HOUR, models=5000) == 0
+    assert daily.row()["day_start_mtd_usd"] == 50
+
+
+def test_a_damaged_first_reading_cannot_be_replaced_with_a_later_baseline(daily: DailyRuns) -> None:
+    key = "spend/daily/example-spend/2031-12-14/models.json"
+    daily.world.s3.put_object(Bucket="example-bucket", Key=key, Body=b"{}")
+    assert daily.run(NOW, models=5000) == 1
+    assert daily.daily() == ["Models: today's spend is unknown"]
+    assert daily.world.s3.get_object(Bucket="example-bucket", Key=key)["Body"].read() == b"{}"
+
+
+def test_legacy_document_error_is_published_without_read_access_to_latest(daily: DailyRuns) -> None:
+    daily.path.write_text(json.dumps(CONFIG))
+    assert daily.run(NOW) == 0
+    real = BaseClient._make_api_call
+    reads = []
+
+    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
+        if operation == "GetObject":
+            reads.append(params["Key"])
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, operation)
+        return real(client, operation, params)
+
+    with patch.object(BaseClient, "_make_api_call", call):
+        assert daily.run(NOW + HOUR) == 1
+    assert reads == ["spend/2031-12.json"]
+    assert daily.record()["status"] == "error"
+    assert any(finding["key"] == "document" for finding in daily.record()["findings"])
+
+
 @pytest.mark.parametrize("baseline", [4000, 5402])
 def test_daily_threshold_fires_at_the_exact_cent_once_and_restarts_at_utc_rollover(
     daily: DailyRuns, baseline: int,

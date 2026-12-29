@@ -16,8 +16,9 @@ publishes the record and sets the exit status. This module states:
   baseline (zero on the first of the month). A failed read is unknown, independently of monthly
   thresholds. Crossings wait in the spend document until a complete check record reports them.
   The latest record is a receipt until the spend document acknowledges it. Conditional S3 writes
-  prevent two runs from publishing against the same receipt version. A reading lost before it
-  reaches S3 cannot be recovered from the meter's next month-to-date total.
+  prevent two runs from publishing against the same receipt version. Before writing the monthly
+  document on days after the first, the monitor saves the day's first reading under
+  daily/CHECK/DATE/LINE.json in the document prefix. A rerun can recover it if the monthly write fails.
 * ``balance:NAME``, each configured prepaid credit: :mod:`nousergon_lib.spend.balance` says when it is
   ``attention``. Its readings are kept in the same document.
 * ``document``. ``unknown`` when it could not be read or written. The figures are in the lines anyway.
@@ -31,7 +32,7 @@ row in this month's document could be lost state. A monthly threshold passed aft
 last run is not reported.
 
 A figure below one read earlier in the month counts as unread. If the provider really corrected its bill, delete the
-month's document: every line then reports again each threshold that it is past.
+month's document and any affected daily baseline: every line then reports again each threshold that it is past.
 
 While the check already fails, a service that sends a message only when the status changes says nothing about a new
 threshold. Read the record.
@@ -162,10 +163,11 @@ def _acknowledge(row: DailyRow, received: set[date]) -> DailyRow:
 
 def _daily_row(
     source: DeepInfraSource, row: Row, before: Row | None, now: datetime, received: set[date],
+    store: DocumentStore, *, publish: bool,
 ) -> tuple[DailyRow | Row, float | None]:
     previous = _acknowledge(before, received) if isinstance(before, DailyRow) else None
     pending = previous.daily_pending if previous else []
-    if row.mtd_cost_usd is None:
+    if row.last_read is None or row.mtd_cost_usd is None:
         if previous is None:
             return row, None
         return DailyRow(
@@ -174,7 +176,12 @@ def _daily_row(
         ), None
     day = now.date()
     same_day = previous is not None and previous.day == day
-    start = previous.day_start_mtd_usd if previous and same_day else 0.0 if day.day == 1 else row.mtd_cost_usd
+    if previous and same_day:
+        start = previous.day_start_mtd_usd
+    elif day.day == 1:
+        start = 0.0
+    else:
+        start = store.day_start(source.line, row.last_read, publish=publish)
     reported = day in received or (previous is not None and same_day and previous.daily_reported)
     daily = DailyRow(
         **row.model_dump(), day=day, day_start_mtd_usd=start, daily_reported=reported, daily_pending=pending,
@@ -290,7 +297,7 @@ def measure(
     before = {row.key: row for row in stored.providers} if stored else {}
     receipts: dict[str, set[date]] = {}
     acknowledged_condition: dict[str, str] | None = None
-    if unread or daily_enabled or any(isinstance(row, DailyRow) for row in before.values()):
+    if daily_enabled or any(isinstance(row, DailyRow) for row in before.values()):
         try:
             record = store.read_check()
             acknowledged_condition, store.check_condition = store.check_condition, None
@@ -305,15 +312,20 @@ def measure(
             unread = unread or f"daily state cannot be reconciled: {failure_location(exc)}"
     else:
         store.check_condition = {}
+    comparable = not unread
     rows: list[Row | DailyRow] = []
     daily: list[tuple[DeepInfraSource, Row, float | None]] = []
     for source in config.sources:
         prior = before.get(source.line)
         row = read_line(source, prior, now, secret)
         spent = None
-        if not unread and (source.daily_alert_usd is not None or isinstance(prior, DailyRow)):
-            daily_key = _daily_key(source.line)
-            row, spent = _daily_row(source, row, prior, now, receipts.get(daily_key, set()))
+        if comparable and (source.daily_alert_usd is not None or isinstance(prior, DailyRow)):
+            try:
+                row, spent = _daily_row(
+                    source, row, prior, now, receipts.get(_daily_key(source.line), set()), store, publish=publish,
+                )
+            except Exception as exc:  # noqa: BLE001 - do not replace a missing or inconsistent baseline
+                unread = f"the first daily reading cannot be established: {failure_location(exc)}"
         if source.daily_alert_usd is not None:
             daily.append((source, row, spent))
         rows.append(row)
