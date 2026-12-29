@@ -29,6 +29,10 @@ SETTINGS = issue_ledger.Settings.model_validate({
     "ignored_authors": ["helper"]})
 
 
+REVIEWED = issue_ledger.Settings.model_validate({
+    **SETTINGS.model_dump(), "review_label": "judge me", "reviewer": "judge[bot]", "review_hours": 3})
+
+
 def iso(at: datetime) -> str:
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -70,6 +74,8 @@ class World:
         self.incomplete_counts = False
         self.priorities: str | None = "Not a rank: #1\n"
         self.archived = {"past"}
+        self.pushes: dict[tuple[str, int], list[dict[str, str]]] = {}
+        self.votes: dict[tuple[str, int], list[dict[str, Any]]] = {}
 
     def add(self, repo: str, number: int, *, body: str = "", pull: bool = False) -> dict[str, Any]:
         item = {
@@ -104,6 +110,21 @@ class World:
         if merged:
             item["pull_request"]["merged_at"] = iso(self.now)
         self.event(item, "closed")
+
+    def push(self, item: dict[str, Any], sha: str) -> None:
+        """GitHub lists the newest push first."""
+        item["updated_at"] = iso(self.now)
+        self.pushes.setdefault(self._place(item), []).insert(0, {"after": sha, "timestamp": iso(self.now)})
+
+    def vote(self, item: dict[str, Any], state: str, *, who: str = "judge[bot]", sha: str | None = None) -> None:
+        """It leaves ``updated_at`` alone: the ledger must not count on it."""
+        place = self._place(item)
+        self.votes.setdefault(place, []).append({
+            "user": {"login": who}, "state": state, "submitted_at": iso(self.now),
+            "commit_id": sha or self.pushes[place][0]["after"]})
+
+    def _place(self, item: dict[str, Any]) -> tuple[str, int]:
+        return item["repository_url"].rsplit("/", 1)[-1], item["number"]
 
     def _search(self, query: str) -> list[dict[str, Any]]:
         span = re.search(r"merged:(\S+)", query)
@@ -143,6 +164,18 @@ class World:
             return {"content": base64.b64encode(self.priorities.encode()).decode()}, ""
         if timeline := re.search(r"/repos/example/(\w+)/issues/(\d+)/timeline", path):
             return self.events[self.items[timeline[1], int(timeline[2])]["node_id"]], ""
+        if review := re.search(r"/repos/example/(\w+)/(?:pulls|issues)/(\d+)(/reviews|/events|$)", path.partition("?")[0]):
+            place = (review[1], int(review[2]))
+            if review[3] == "/reviews":
+                return self.votes.get(place, []), ""
+            item = self.items[place]
+            if review[3] == "/events":
+                return [one for one in self.events[item["node_id"]] if one["event"] != "commented"], ""
+            base = {"repo": {"full_name": f"example/{place[0]}"}}
+            return {"state": item["state"], "draft": item.get("draft", False), "base": base,
+                    "head": {"sha": self.pushes[place][0]["after"], "ref": f"topic/{place[1]}", **base, **item.get("head", {})}}, ""
+        if activity := re.search(r"/repos/example/(\w+)/activity\?.*ref=refs%2Fheads%2Ftopic%2F(\d+)$", path):
+            return self.pushes[activity[1], int(activity[2])], ""
         if path.startswith("/search/issues?"):
             params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
             query = params["q"][0]
@@ -178,6 +211,9 @@ class Ledger:
         """A pass, ``hours`` after whatever happened last."""
         self.world.now += timedelta(hours=hours)
         return {one.key: one for one in issue_ledger.measure(settings, "issue-ledger", "console", "bucket", True, self.world.now)}
+
+    def moves(self) -> list[tuple[Any, ...]]:
+        return self.ask("SELECT repo || '#' || number, to_state, waits_for, owner, event_id, at FROM nousergon.issue_move ORDER BY item, seq")
 
     def ask(self, query: str) -> list[tuple[Any, ...]]:
         with closing(psycopg2.connect(self.url)) as conn, conn, conn.cursor() as cursor:
@@ -240,6 +276,165 @@ def test_finished_and_dropped_issues_leave_the_books_out_of_balance(world: World
     assert second["proven_percent"].value == 75
     with pytest.raises(psycopg2.errors.RaiseException):
         ledger.ask("DELETE FROM nousergon.issue_move RETURNING 1")
+
+
+def asked(world: World, number: int, *, body: str = "", sha: str = "one") -> dict[str, Any]:
+    pull = world.add("a", number, body=body, pull=True)
+    world.push(pull, sha)
+    world.label(pull, "judge me")
+    return pull
+
+
+def test_an_open_review_or_a_verdict_on_an_old_commit_shows_as_work_in_progress(world: World, ledger: Ledger) -> None:
+    world.add("a", 1)
+    pull, alone = asked(world, 2, body="Closes #1"), asked(world, 3)
+    open_since, url = world.now, pull["html_url"]
+    ledger.run(settings=REVIEWED)
+    assert ledger.items() == {"a#1": ("waiting", "a review", url), "a#3": ("waiting", "a review", alone["html_url"])}
+    assert [row[4:] for row in ledger.moves() if row[2]] == [(f"review@one@{open_since.isoformat()}", open_since)] * 2
+    for one in (pull, alone):
+        world.vote(one, "APPROVED", who="somebody")
+        world.vote(one, "APPROVED")
+        world.vote(one, "COMMENTED")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items() == {"a#1": ("waiting", "its merge", url), "a#3": ("waiting", "its merge", alone["html_url"])}
+    pushed = world.now
+    for one in (pull, alone):
+        world.push(one, "two")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items()["a#1"] == ("waiting", "a review", url)
+    assert ledger.items()["a#3"] == ("waiting", "a review", alone["html_url"])
+    assert {row[4:] for row in ledger.moves()[-1:]} == {(f"review@two@{pushed.isoformat()}", pushed)}
+    pushed = world.now
+    world.push(pull, "three")  # while the review of the commit before is still open
+    ledger.run(settings=REVIEWED)
+    assert [row for row in ledger.moves() if row[0] == "example/a#1"][-1][4:] == (f"review@three@{pushed.isoformat()}", pushed)
+
+
+def test_a_refused_change_waits_for_the_reviewer_instead_of_its_author(world: World, ledger: Ledger) -> None:
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    pull = asked(world, 2, body="Closes #1")
+    ledger.run(settings=REVIEWED)
+    refused = world.now
+    world.vote(pull, "CHANGES_REQUESTED")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items() == {"a#1": ("in progress", None, pull["html_url"])}
+    assert ledger.moves()[-1][3:] == ("ann", f"review@one@{refused.isoformat()}", refused)
+    # A second opinion on the same commit, and a refusal that somebody took back, are open reviews.
+    world.label(pull, "judge me", on=False)
+    world.label(pull, "judge me")
+    asked_again = world.now
+    ledger.run(settings=REVIEWED)
+    assert (ledger.items()["a#1"][1], ledger.moves()[-1][5]) == ("a review", asked_again)
+
+
+def test_a_refusal_after_a_quiet_day_sends_the_change_to_a_new_owner_instead_of_its_author(world: World, ledger: Ledger) -> None:
+    pull = asked(world, 1)
+    ledger.run(hours=30, settings=REVIEWED)
+    world.vote(pull, "CHANGES_REQUESTED")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items() == {"a#1": ("in progress", None, pull["html_url"])}
+    ledger.run(hours=24, settings=REVIEWED)
+    assert ledger.items()["a#1"][:2] == ("waiting", "a new owner")
+
+
+def test_a_change_that_asks_for_no_review_shows_one(world: World, ledger: Ledger) -> None:
+    for number, over in ((1, {"draft": True}), (2, {"labels": []}), (3, {"head": {"repo": {"full_name": "outsider/a"}}})):
+        asked(world, number).update(over)
+    found = ledger.run(settings=REVIEWED)
+    assert {row[:2] for row in ledger.items().values()} == {("in progress", None)}
+    assert (found["open_reviews"].value, found["oldest_review_hours"].state) == (0, "ok")
+
+
+def test_a_lost_review_raises_no_alarm_or_a_young_one_does(world: World, ledger: Ledger) -> None:
+    late = asked(world, 1)
+    world.now += timedelta(hours=2)
+    issue = world.add("a", 2)
+    asked(world, 4, body="Closes #2")
+    asked(world, 3, body="Closes #2")
+    young = ledger.run(settings=REVIEWED)
+    assert (young["oldest_review_hours"].state, young["oldest_review_hours"].value, young["open_reviews"].value) == ("ok", 3, 2)
+    old = ledger.run(settings=REVIEWED)
+    assert (old["oldest_review_hours"].state, old["oldest_review_hours"].detail) == (
+        "attention", "1 waited more than 3 hours for a review: a#1")
+    # Quiet for longer than a day: still the review, never a new owner. The oldest comes first.
+    both = ledger.run(hours=30, settings=REVIEWED)
+    assert both["oldest_review_hours"].detail == "2 waited more than 3 hours for a review: a#1, a#2"
+    assert {row[1] for row in ledger.items().values()} == {"a review"}
+    # A draft that was marked ready has waited since then.
+    world.event(late, "ready_for_review")
+    world.say(issue, "Waiting for: the vendor")
+    after = ledger.run(settings=REVIEWED)
+    assert (after["oldest_review_hours"].state, ledger.items()["a#2"][1]) == ("ok", "the vendor")
+    world.say(issue, "Waiting for: a review")
+    assert ledger.run(settings=REVIEWED)["open_reviews"].value == 1  # a person's words are no request
+    world.say(issue, "Waiting for: the vendor")
+    world.push(world.items["a", 3], "two")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items()["a#2"][1] == "the vendor"  # the other review is older than the comment and open longer
+
+
+def test_an_unchanged_review_adds_a_row_every_hour(world: World, ledger: Ledger) -> None:
+    for number, vote in ((1, None), (2, "APPROVED"), (3, "CHANGES_REQUESTED")):
+        pull = asked(world, number)
+        if vote:
+            world.vote(pull, vote)
+    ledger.run(settings=REVIEWED)
+    before = ledger.moves()
+    ledger.run(settings=REVIEWED)
+    assert ledger.moves() == before
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+def test_a_commit_answered_between_two_runs_keeps_the_verdict_and_time_of_the_one_before(
+        world: World, ledger: Ledger, state: str) -> None:
+    pull = asked(world, 1)
+    for sha in ("one", "two"):
+        if sha == "two":
+            world.push(pull, sha)
+        world.vote(pull, state)
+        answered = world.now
+        ledger.run(settings=REVIEWED)
+        assert ledger.moves()[-1][4:] == (f"review@{sha}@{answered.isoformat()}", answered)
+
+
+def test_a_review_that_opens_again_is_as_young_as_what_it_followed(world: World, ledger: Ledger) -> None:
+    dismissed, talked = asked(world, 1), asked(world, 2)
+    since = world.now
+    world.now += timedelta(hours=1)
+    world.vote(dismissed, "APPROVED")
+    world.say(talked, "Waiting for: the vendor")
+    ledger.run(settings=REVIEWED)
+    assert {row[1] for row in ledger.items().values()} == {"its merge", "the vendor"}
+    world.votes["a", 1][0]["state"] = "DISMISSED"  # GitHub changes the vote itself
+    world.events[talked["node_id"]].pop()
+    talked["updated_at"] = iso(world.now)
+    found = ledger.run(settings=REVIEWED)
+    assert found["oldest_review_hours"].value == 3
+    assert ledger.ask("SELECT DISTINCT moved_at FROM console.issue_item WHERE waits_for = 'a review'") == [(since,)]
+
+
+@pytest.mark.parametrize("missing", ["push", "label", "label time", "verdict time"])
+def test_an_unknown_time_gives_a_made_up_wait(world: World, ledger: Ledger, missing: str) -> None:
+    pull = asked(world, 1)
+    if missing == "push":
+        pull["head"] = {"sha": "unknown"}
+    elif missing == "label":
+        world.events[pull["node_id"]].clear()
+    elif missing == "label time":
+        world.events[pull["node_id"]][-1]["created_at"] = None
+    else:
+        world.vote(pull, "APPROVED")
+        world.votes["a", 1][0]["submitted_at"] = None
+    with pytest.raises((LookupError, ValueError), match="GitHub"):
+        ledger.run(settings=REVIEWED)
+
+
+@pytest.mark.parametrize("half", [{"review_label": "judge me"}, {"reviewer": "judge[bot]"}, {"review_hours": 3}])
+def test_half_of_the_review_settings_turns_the_alarm_off_unseen(half: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="go together"):
+        issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), **half})
 
 
 def test_an_archived_repository_keeps_its_unfinished_items_open_on_the_books_forever(world: World, ledger: Ledger) -> None:
@@ -889,7 +1084,7 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
 
     settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
     with issue_ledger.ThreadPoolExecutor(2) as pool:
-        rows = issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+        rows = issue_ledger.cycle(Stub(), settings, pool)
     seen = {row["item"]: (row["milestone"], row["track"], row["state"], row["added"]) for row in rows}
     assert len(rows) == len(seen)
     assert seen == {"a#1": ("Week 2026-12-28", "plans#9", "finished", False),
@@ -910,7 +1105,7 @@ def test_a_plan_whose_title_github_search_cannot_quote_fails_the_run_rather_than
 
     settings = SETTINGS.model_copy(update={"cycle_prefix": "Week "})
     with issue_ledger.ThreadPoolExecutor(1) as pool, pytest.raises(ValueError, match="double quote"):
-        issue_ledger.cycle(Stub(), settings, pool)  # type: ignore[arg-type]
+        issue_ledger.cycle(Stub(), settings, pool)
 
 
 def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:
