@@ -43,10 +43,8 @@ _NUMBERS = {
     "count": re.compile(rf"(-?)({_WHOLE})"),
 }
 _FRACTION = re.compile(rf"({_WHOLE})(?: of |/)({_WHOLE})")
-_COLOUR = re.compile(r" [\[(](?:🟢|🟡|🔴|⚪|(?:green|yellow|amber|red|gr[ae]y)\b)", re.IGNORECASE)
-# Without a declaration for a longer label, a colon before a numeric value still
-# identifies that line as another tile, not as a malformed number on this tile.
-_LABEL_SUFFIX = re.compile(r"^[^0-9$–-].*: [-$0-9–]")
+# What a tile shows for a number that the page doesn't have, as ne-console writes it.
+_MISSING = frozenset({"–", "– of –", "not known"})
 _NonEmpty = Annotated[str, Field(min_length=1)]
 _ToleranceAmount = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 _Number = int | float
@@ -90,11 +88,25 @@ class _Judged(BaseModel):
     check: Literal["judged"]
 
 
-_FIGURES = TypeAdapter(list[Annotated[_Figure | _Judged, Field(discriminator="check")]])
+class _Figures(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    about: str
+    figures: list[Annotated[_Figure | _Judged, Field(discriminator="check")]]
+
+
+class _Tile(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    label: str
+    value: str
+
+
+_TILES = TypeAdapter(list[_Tile])
 
 
 def _load(path: Path) -> list[_Figure]:
-    figures = [item for item in _FIGURES.validate_python(json_document(path.read_text(encoding="utf-8")), strict=True)
+    figures = [item for item in _Figures.model_validate(json_document(path.read_text(encoding="utf-8"))).figures
                if isinstance(item, _Figure)]
     if not figures:
         raise ValueError("no scripted figures")
@@ -103,22 +115,11 @@ def _load(path: Path) -> list[_Figure]:
     return figures
 
 
-def _tile(text: str, figure: _Figure, prefixes: set[str]) -> str:
-    prefix = _prefix(figure)
-    longer = tuple(other for other in prefixes if other != prefix and other.startswith(prefix))
-    matches: list[str | None] = []
-    for line in text.splitlines():
-        if not line.startswith(prefix) or line.startswith(longer):
-            continue
-        rest = line.removeprefix(prefix)
-        colours = list(_COLOUR.finditer(rest))
-        shown = rest[:colours[-1].start()] if colours else None
-        if shown is not None and figure.unit != "text" and _LABEL_SUFFIX.search(shown):
-            continue
-        matches.append(shown)
-    if len(matches) != 1 or matches[0] is None:
-        raise ValueError("page has no unique tile with a colour")
-    return matches[0]
+def _tile(tiles: list[_Tile], label: str) -> str:
+    shown = [tile.value for tile in tiles if tile.label == label]
+    if len(shown) != 1:
+        raise ValueError("page has no single tile of this label")
+    return shown[0]
 
 
 def _query(figure: _Figure, documents: dict[str, object]) -> tuple[object, ...]:
@@ -169,12 +170,12 @@ def _compare(figure: _Figure, shown: str, row: tuple[object, ...]) -> tuple[bool
         expected = None if all(part is None for part in row) else [_number(part) for part in row]
         match = _FRACTION.fullmatch(shown)
         if match is None:
-            return expected is None, "–" if shown == "–" else None, expected
+            return expected is None and shown in _MISSING, shown if shown in _MISSING else None, expected
         return [int(part.replace(",", "")) for part in match.groups()] == expected, shown, expected
     expected = None if row[0] is None else _number(row[0])
     match = _NUMBERS[figure.unit].fullmatch(shown)
     if match is None:
-        return expected is None, "–" if shown == "–" else None, expected
+        return expected is None and shown in _MISSING, shown if shown in _MISSING else None, expected
     if expected is None:
         return False, shown, expected
     sign, digits = match.groups()
@@ -201,7 +202,7 @@ def _read(keys: Iterable[str], reader: Callable[[str], _T]) -> dict[str, _T | _U
     return found
 
 
-def _look(figure: _Figure, page: str | _Unread, prefixes: set[str], sources: dict[str, object]) -> dict[str, object] | None:
+def _look(figure: _Figure, page: list[_Tile] | _Unread, sources: dict[str, object]) -> dict[str, object] | None:
     row: dict[str, object] = {"page": figure.page, "label": figure.label, "shown": None, "expected": None}
     if isinstance(page, _Unread):
         return {**row, "outcome": "unread", "why": f"page: {page.why}"}
@@ -209,7 +210,7 @@ def _look(figure: _Figure, page: str | _Unread, prefixes: set[str], sources: dic
         if isinstance(source, _Unread):
             return {**row, "outcome": "unread", "why": f"source: {source.why}"}
     try:
-        shown = _tile(page, figure, prefixes)
+        shown = _tile(page, figure.label)
         right, shown_value, expected = _compare(figure, shown, _query(figure, sources))
     except (ValueError, sqlite3.Error, RecursionError) as exc:
         return {**row, "outcome": "unread", "why": failure_location(exc)}
@@ -219,17 +220,9 @@ def _look(figure: _Figure, page: str | _Unread, prefixes: set[str], sources: dic
             "why": "shown figure differs from the query"}
 
 
-def _prefix(figure: _Figure) -> str:
-    return f"- {figure.label}: "
-
-
-def compare(figures: Sequence[_Figure], read_page: Callable[[str], str], read_source: Callable[[str], object],
+def compare(figures: Sequence[_Figure], read_page: Callable[[str], list[_Tile]], read_source: Callable[[str], object],
             sleep: Callable[[float], None]) -> list[dict[str, object]]:
     """Read each needed input once per look and report only the final look of unresolved figures."""
-    # A longer declared label owns its tile, even when it is no longer pending.
-    prefixes: dict[str, set[str]] = {}
-    for item in figures:
-        prefixes.setdefault(item.page, set()).add(_prefix(item))
     pending = list(figures)
     rows: list[dict[str, object]] = []
     for attempt in range(3):
@@ -240,7 +233,7 @@ def compare(figures: Sequence[_Figure], read_page: Callable[[str], str], read_so
         rows = []
         retry: list[_Figure] = []
         for item in pending:
-            if row := _look(item, pages[item.page], prefixes[item.page],
+            if row := _look(item, pages[item.page],
                             {name: sources[key] for name, key in item.sources.items()}):
                 rows.append(row)
                 retry.append(item)
@@ -259,12 +252,12 @@ class _S3(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, _Body]: ...  # noqa: N803 - boto3's names
 
 
-def _page(url: str) -> str:
+def _page(url: str) -> list[_Tile]:
     with request_with_retry(url, label="console page", max_attempts=1) as response:
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError("page response is not a complete document")
-        return response.content.decode("utf-8")
+        return _TILES.validate_python(json_document(response.content.decode("utf-8")))
 
 
 def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, now: datetime) -> list[Measurement]:
@@ -296,7 +289,7 @@ def _measure(path: Path, pages: str, bucket: str, check_id: str, publish: bool, 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nousergon_lib.console_figures", description=__doc__)
     _ = parser.add_argument("--figures", required=True, type=Path, help="path to figures.json")
-    _ = parser.add_argument("--pages", required=True, help="base URL for the console pages")
+    _ = parser.add_argument("--pages", required=True, help="base URL that gives each page's tiles as JSON, a list of label and value")
     add_arguments(parser, check_id=_CHECK_ID)
     args = parser.parse_args(argv)
     path, pages, bucket = cast(Path, args.figures), cast(str, args.pages), cast(str, args.bucket)
