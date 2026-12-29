@@ -3,17 +3,9 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
-from pydantic import (
-    AwareDatetime,
-    BaseModel,
-    ConfigDict,
-    Field,
-    SerializerFunctionWrapHandler,
-    model_serializer,
-    model_validator,
-)
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.check_settings import CheckSettings
@@ -44,8 +36,6 @@ class DeepInfraSource(_Model):
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
     alert_at_percent: Annotated[list[Positive], Field(min_length=1)]
-    #: A warning once a UTC day when that day's spend reaches this many dollars.
-    daily_alert_usd: Positive | None = None
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
@@ -214,16 +204,6 @@ class LastRead(_Model):
         return round(self.mtd_cost_usd / self.budget_usd * 100, 6)
 
 
-def _utc_day(value: str | None) -> bool:
-    if value is None or len(value) != 10:
-        return False
-    try:
-        parsed = date.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.isoformat() == value
-
-
 class Row(_Model):
     """One line, in the field names the fleet's cost rollup readers already use."""
 
@@ -238,44 +218,6 @@ class Row(_Model):
     last_read: LastRead | None
     #: The share of the budget up to which passed thresholds are in a published record this month.
     reported_percent: Usd
-    #: The UTC day whose daily warning is tracked; ``YYYY-MM-DD``.
-    day: str | None = None
-    #: Month-to-date dollars at the day's first read, or ``None`` when the day's figure is unknown.
-    day_start_mtd_usd: Usd | None = None
-    #: Whether the daily warning for ``day`` is in a published record.
-    daily_reported: bool | None = None
-    #: A daily warning that has crossed but is not yet known to be published, and its UTC day.
-    daily_pending_day: str | None = None
-    #: Dollars spent on ``daily_pending_day`` when the warning first crossed.
-    daily_pending_usd: Usd | None = None
-
-    @model_validator(mode="after")
-    def _daily_state_complete(self) -> Self:
-        daily = (self.day, self.day_start_mtd_usd, self.daily_reported)
-        if any(value is not None for value in daily):
-            if any(value is None for value in daily):
-                raise ValueError("the daily state must be complete")
-            if not _utc_day(self.day):
-                raise ValueError("day must be a UTC date")
-        pending = (self.daily_pending_day, self.daily_pending_usd)
-        if any(value is not None for value in pending):
-            if any(value is None for value in pending):
-                raise ValueError("the pending daily warning must be complete")
-            if not any(value is not None for value in daily):
-                raise ValueError("a pending daily warning needs the daily state")
-            if not _utc_day(self.daily_pending_day):
-                raise ValueError("daily_pending_day must be a UTC date")
-            if self.daily_reported:
-                raise ValueError("a pending daily warning cannot already be reported")
-        return self
-
-    @model_serializer(mode="wrap")
-    def _omit_unset_daily(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        data = cast("dict[str, object]", handler(self))
-        for field in ("day", "day_start_mtd_usd", "daily_reported", "daily_pending_day", "daily_pending_usd"):
-            if data.get(field) is None:
-                data.pop(field, None)
-        return data
 
 
 class BalanceReading(_Model):
