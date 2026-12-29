@@ -415,6 +415,18 @@ def test_a_review_that_opens_again_is_as_young_as_what_it_followed(world: World,
     assert ledger.ask("SELECT DISTINCT moved_at FROM console.issue_item WHERE waits_for = 'a review'") == [(since,)]
 
 
+def test_an_issue_that_its_pull_request_no_longer_names_waits_for_that_review_for_ever(world: World, ledger: Ledger) -> None:
+    issue = world.add("a", 1)
+    world.label(issue, "started")
+    pull = asked(world, 2, body="Tracker: a-I1")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items()["a#1"][1] == "a review"
+    pull["body"] = ""
+    world.push(pull, "two")
+    found = ledger.run(settings=REVIEWED)
+    assert (ledger.items()["a#1"][0], ledger.items()["a#2"][1], found["open_reviews"].value) == ("in progress", "a review", 1)
+
+
 @pytest.mark.parametrize("missing", ["push", "label", "label time", "verdict time"])
 def test_an_unknown_time_gives_a_made_up_wait(world: World, ledger: Ledger, missing: str) -> None:
     pull = asked(world, 1)

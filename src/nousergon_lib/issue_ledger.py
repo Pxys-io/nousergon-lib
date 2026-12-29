@@ -43,7 +43,7 @@ asks for one. The review is worked out from GitHub on every run, so no program r
 ==================  ============================================================================================
 no verdict          ``waiting`` for ``a review``, since the label was set, the draft was marked ready or the newest
                     commit arrived, whichever came last. The reviewer's last vote counts, and only on the newest
-                    commit. Each new request or verdict is a row of its own, with its own time.
+                    commit. A request or verdict that is new since the last run makes a row, with its own time.
 approved            ``waiting`` for ``its merge``
 changes requested   ``in progress`` with the pull request's author, until it goes quiet or a review is asked for again
 ==================  ============================================================================================
@@ -873,10 +873,11 @@ def read_review(github: GitHub, pull: Thing, settings: Settings) -> Asked | None
     if not pushed or not labelled:
         raise LookupError(f"{pull.key}: GitHub names no push of its newest commit, or nobody who set its label")
     asked = max(*pushed, *labelled, *ready)
-    votes = [vote for vote in map(Review.model_validate, github.pages(f"{place}/pulls/{pull.key.number}/reviews?per_page=100"))
-             if vote.user and vote.user.login == settings.reviewer and vote.state in VOTES]
-    if votes and votes[-1].commit_id == head and votes[-1].state != "DISMISSED":
-        verdict, at = votes[-1].state, _known_time(votes[-1].submitted_at)
+    votes = [(vote.commit_id, vote.state, _known_time(vote.submitted_at)) for vote in map(
+        Review.model_validate, github.pages(f"{place}/pulls/{pull.key.number}/reviews?per_page=100"))
+        if vote.user and vote.user.login == settings.reviewer and vote.state in VOTES]
+    commit, verdict, at = votes[-1] if votes else (None, None, asked)
+    if commit == head and verdict != "DISMISSED":
         # Asking again after a refusal, without a new commit, asks for a second opinion.
         if verdict == "APPROVED" or at >= asked:
             return Asked(pull, head, asked, verdict, at)
@@ -926,8 +927,9 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
 
     def untouched(row: Row, one: Thing | None) -> bool:
         """Whether a waiting item can only stand where it stood: it, its pull requests and its claim are as they were."""
+        # One that stood at a review is always read again: its pull request can stop naming it.
         if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or (
-                row.key in reviews) or any(
+                row.key in reviews or row.event_id.startswith(REVIEW_EVENT)) or any(
                 pull.updated >= since or pull.key in reviews for pull in reading.naming.get(row.key, {}).values()):
             return False
         closed = row.waits_for in NOT_OPEN
