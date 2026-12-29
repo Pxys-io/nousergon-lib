@@ -38,6 +38,7 @@ import re
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Literal, cast
 
 from nousergon_lib.fleet_check_result import failure_location
@@ -53,12 +54,14 @@ from nousergon_lib.spend.models import (
     RecordedBalanceSource,
     SpendError,
 )
+from nousergon_lib.spend.store import split_uri
 from nousergon_lib.spend.values import iso_time, number
 
 DAY = timedelta(days=1)
 State = Literal["ok", "attention", "unknown"]
 _EXPORT_NAME = re.compile(r"^router-spend-.*\.json\.gz$")
 _DATE_IN_NAME = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+_PARTITION = re.compile(r"(?:^|/)(\d{4})/(\d{2})/(\d{2})/")
 _STAMP_IN_NAME = re.compile(r"router-spend-(\d{4})(\d{2})(\d{2})T")
 
 
@@ -90,9 +93,10 @@ def read_balance(
             usd, at = published_balance(source, fetch)
             if at > now:
                 raise SpendError(f"{source.at_field} is later than this run")
+            if not _fresh_reading(now, at, source):
+                raise SpendError("the published balance is stale")
             if not kept or at > kept[-1].at:
-                # A stale publisher's reading will be rejected by the run check; it must not end the spell.
-                top_up = bool(kept) and usd > kept[-1].usd and _fresh_reading(now, at, source)
+                top_up = bool(kept) and usd > kept[-1].usd
                 kept.append(BalanceReading(at=at, usd=usd, suspended=False))
         else:
             usd, suspended = deepinfra_balance(source, secret)
@@ -127,15 +131,14 @@ def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | No
     ``min_hours``, and while the balance has not fallen since it. A top-up smaller than the spend in its
     interval is a fall, so it lowers the burn: balances alone cannot tell it apart.
     """
-    first = max((i for i in range(1, len(readings)) if readings[i].usd > readings[i - 1].usd), default=0)
-    since = readings[first:]
+    since = _since_top_up(readings)
     if len(since) < 2:
         return None
     span = since[-1].at - since[0].at
     if span <= timedelta(0) or span < timedelta(hours=min_hours):
         return None
     fallen = since[0].usd - since[-1].usd
-    if first and fallen <= 0:
+    if len(since) < len(readings) and fallen <= 0:
         return None
     return fallen / (span / DAY)
 
@@ -180,60 +183,28 @@ def _spend_records(data: bytes) -> list[object]:
     return cast("list[object]", records)
 
 
-def _export_date(key: str) -> date | None:
-    parts = key.split("/")
-    name = parts[-1]
-    match = _DATE_IN_NAME.search(name) or _STAMP_IN_NAME.search(name)
-    if match is not None:
-        try:
-            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        except ValueError:
-            return None
-    for index in range(len(parts) - 2):
-        year, month, day = parts[index : index + 3]
-        if (
-            len(year) == 4
-            and len(month) == 2
-            and len(day) == 2
-            and year.isdigit()
-            and month.isdigit()
-            and day.isdigit()
-        ):
-            try:
-                return date(int(year), int(month), int(day))
-            except ValueError:
-                return None
-    return None
+def _export_date(key: str) -> date:
+    name = key.rsplit("/", 1)[-1]
+    match = _DATE_IN_NAME.search(name) or _STAMP_IN_NAME.search(name) or _PARTITION.search(key)
+    if match is None:
+        raise SpendError("a router spend export has no date")
+    return date(int(match[1]), int(match[2]), int(match[3]))
 
 
 def _select_exports(keys: Sequence[str], start: datetime, end: datetime) -> list[str]:
-    if len(keys) != len(set(keys)):
-        raise SpendError("the router spend export listed a key twice")
-    exports = [key for key in keys if _EXPORT_NAME.match(key.rsplit("/", 1)[-1])]
-    if not exports:
-        raise SpendError("no router spend export covers the burn window")
-    dated = [(key, _export_date(key)) for key in exports]
-    dates = [(key, day) for key, day in dated if day is not None]
-    if not dates:
-        return exports
     by_date: dict[date, str] = {}
-    for key, day in dates:
+    for key in keys:
+        if not _EXPORT_NAME.fullmatch(key.rsplit("/", 1)[-1]):
+            continue
+        day = _export_date(key)
+        if not start.date() <= day <= end.date():
+            continue
         if day in by_date:
             raise SpendError("more than one router spend export covers a date")
         by_date[day] = key
-    end_day = end.date()
-    if max(by_date) < end_day - timedelta(days=1):
-        raise SpendError("the router spend export is stale for the burn window")
-    first_day = start.date() - timedelta(days=1)
-    relevant = [key for key, day in dated if day is None or first_day <= day <= end_day]
-    covered = sorted(day for day in by_date if first_day <= day <= end_day)
-    if covered:
-        expected = {covered[0] + timedelta(days=offset) for offset in range((covered[-1] - covered[0]).days + 1)}
-        if not expected.issubset(set(covered)):
-            raise SpendError("a daily router spend export is missing from the burn window")
-    if not relevant:
-        raise SpendError("no router spend export covers the burn window")
-    return relevant
+    if len(by_date) != (end.date() - start.date()).days + 1:
+        raise SpendError("a daily router spend export is missing from the burn window")
+    return list(by_date.values())
 
 
 def _caller_breakdown(
@@ -247,36 +218,24 @@ def _caller_breakdown(
         raise SpendError("the burn window has too few readings")
     start = since[0].at.astimezone(timezone.utc)
     end = since[-1].at.astimezone(timezone.utc)
-    burn = since[0].usd - since[-1].usd
+    burn = Decimal(str(since[0].usd)) - Decimal(str(since[-1].usd))
     if end <= start or burn <= 0:
         raise SpendError("the burn window has too few readings")
-    try:
-        keys = list_keys(by_caller.prefix)
-    except SpendError as exc:
-        raise SpendError(f"the router spend export could not be listed: {exc}") from exc
-    except Exception as exc:  # noqa: BLE001 - fail closed with a safe message
-        raise SpendError(f"the router spend export could not be listed ({failure_location(exc)})") from exc
-    relevant = _select_exports(keys, start, end)
-    bucket = by_caller.prefix.removeprefix("s3://").partition("/")[0]
-    by_name: dict[str, float] = {}
-    for key in relevant:
-        try:
-            data = fetch(f"s3://{bucket}/{key}")
-        except SpendError as exc:
-            raise SpendError(f"a router spend export could not be read: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001 - fail closed with a safe message
-            raise SpendError(f"a router spend export could not be read ({failure_location(exc)})") from exc
+    bucket, _ = split_uri(by_caller.prefix)
+    by_name: dict[str, Decimal] = {}
+    for key in _select_exports(list_keys(by_caller.prefix), start, end):
+        data = fetch(f"s3://{bucket}/{key}")
         for item in _spend_records(data):
             if not isinstance(item, dict):
                 raise SpendError("a router spend record is not a JSON object")
             record = cast("Mapping[str, object]", item)
             status = record.get("status")
-            if not isinstance(status, str):
-                raise SpendError("a router spend record has no status")
-            if status != "success":
+            if status in ("error", "failed"):
                 continue
+            if status != "success":
+                raise SpendError("a router spend record has no usable status")
             served = record.get("model_served")
-            if not isinstance(served, str):
+            if not isinstance(served, str) or not served.strip():
                 raise SpendError("a router spend record has no model_served")
             if by_caller.provider_match not in served:
                 continue
@@ -287,35 +246,25 @@ def _caller_breakdown(
             spend = number(record.get("spend_usd"))
             if spend is None or spend < 0:
                 raise SpendError("a router spend record has no usable spend_usd")
-            raw = record.get("consumer")
+            raw = record["consumer"]
             if raw is None:
                 consumer = "(unnamed)"
-            elif isinstance(raw, str):
-                consumer = raw or "(unnamed)"
+            elif isinstance(raw, str) and raw.strip():
+                consumer = raw
             else:
                 raise SpendError("a router spend record has no usable consumer")
             if not start <= at <= end or spend == 0:
                 continue
-            total = by_name.get(consumer, 0.0) + spend
-            if not math.isfinite(total):
-                raise SpendError("a router spend record has no usable spend_usd")
-            by_name[consumer] = total
+            by_name[consumer] = by_name.get(consumer, Decimal(0)) + Decimal(str(spend))
     ranked = sorted(by_name.items(), key=lambda pair: (-pair[1], pair[0]))
-    pieces: list[str] = []
-    shown = 0
-    for consumer, amount in ranked[:5]:
-        dollars = round(amount)
-        shown += dollars
-        pieces.append(f"{consumer} ${dollars:,.0f}")
-    if len(ranked) > 5:
-        others = round(sum(amount for _, amount in ranked[5:]))
-        shown += others
+    named, remaining = ranked[:5], ranked[5:]
+    pieces = [f"{consumer} ${amount:,.0f}" for consumer, amount in named]
+    if remaining:
+        others = sum(amount for _, amount in remaining)
         pieces.append(f"others ${others:,.0f}")
-    if sum(by_name.values()) >= burn:
-        rest = 0
-    else:
-        rest = max(0, round(burn) - shown)
-    pieces.append(f"not through the router ${rest:,.0f}")
+    # Round the unexplained spend up only after subtracting all unrounded costs.
+    rest = max(0, math.ceil(burn - sum(by_name.values())))
+    pieces.append(f"not through the router ${rest:,}")
     return ", ".join(pieces)
 
 
@@ -359,7 +308,7 @@ def state_deepinfra(
             breakdown = _caller_breakdown(source.by_caller, row.readings, fetch, list_keys)
         except Exception as exc:  # noqa: BLE001 - a missing breakdown must not look like zero router spend
             detail = f"{detail}; caller spend could not be read ({_reason(exc)})"
-            if not (last.suspended or last.usd <= source.floor_usd):
+            if state == "ok":
                 state = "unknown"
         else:
             detail = f"{detail}; spend by caller: {breakdown}"

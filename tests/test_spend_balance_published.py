@@ -215,4 +215,9 @@ def test_a_stale_published_top_up_is_rejected_without_clearing_the_low_spell(wor
         world.s3.get_object(Bucket=BUCKET, Key="spend/2031-12.json")["Body"].read()
     )
     assert stored["balances"][0]["low_paged"] is True
-
+    assert stored["balances"][0]["readings"][-1]["usd"] == 47.0
+    world.left(440.0, NOW + 13 * HOUR)
+    assert world.run(cfg, NOW + 13 * HOUR)[0] == "ok"
+    world.left(380.0, NOW + 19 * HOUR)
+    measured, _ = monitor.measure(cfg, DocumentStore(cfg, world.s3), NOW + 19 * HOUR, "run", str, publish=True)
+    assert next(m.pages for m in measured if m.key == "balance:chat-credit")

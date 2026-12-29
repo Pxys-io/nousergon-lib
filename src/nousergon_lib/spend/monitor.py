@@ -17,7 +17,8 @@ publishes the record and sets the exit status. This module states:
 * ``document``. ``unknown`` when it could not be read or written. The figures are in the lines anyway.
 
 The YAML config is :class:`nousergon_lib.spend.models.SpendConfig`. The caller needs read, write and list permission
-on the prefix of the document. A threshold passed after the month's last run is not reported.
+on the prefix of the document. Measured balances also need read and list access to the check record.
+A threshold passed after the month's last run is not reported.
 
 A figure below one read earlier in the month counts as unread. If the provider really corrected its bill, delete the
 month's document: every line then reports again each threshold that it is past.
@@ -36,16 +37,16 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 from uuid import uuid4
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.aws_region import resolve_region
+from pydantic import AwareDatetime, BaseModel
 
-from nousergon_lib import rehearsal
 from nousergon_lib.config_refusal import config_refusal
-from nousergon_lib.fleet_check_result import failure_location, key_for
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.fleet_check_result import failure_location
+from nousergon_lib.run_check import Measurement, derive, run_check
 from nousergon_lib.spend.balance import read_balance, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import Secret, deepinfra
 from nousergon_lib.spend.models import (
@@ -61,7 +62,6 @@ from nousergon_lib.spend.models import (
     SpendError,
 )
 from nousergon_lib.spend.store import DocumentStore
-from nousergon_lib.spend.values import iso_time
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -147,44 +147,31 @@ def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: 
     )
 
 
-def _latest_record(config: SpendConfig, store: DocumentStore) -> dict[str, object] | None:
-    key = rehearsal.namespaced_key(key_for(config.check_id), rehearsal.rehearsal_token())
-    try:
-        found: object = json.loads(store.fetch(f"s3://{config.checks_bucket}/{key}"))
-    except Exception:  # noqa: BLE001 - an absent or unreadable record cannot confirm a page
-        return None
-    return cast("dict[str, object]", found) if isinstance(found, dict) else None
+class _Finding(BaseModel):
+    key: str
 
 
-def _pending_published(record: dict[str, object] | None, finding_key: str, pending_at: datetime) -> bool:
-    """Whether the latest record is an attention record published at or after the pending page."""
-    if record is None or record.get("status") != "attention":
-        return False
-    ran_at = iso_time(record.get("ran_at"), assume_utc=True)
-    if ran_at is None or ran_at < pending_at:
-        return False
-    findings = record.get("findings")
-    if not isinstance(findings, list):
-        return False
-    for finding in cast("list[object]", findings):
-        if isinstance(finding, dict) and cast("dict[str, object]", finding).get("key") == finding_key:
-            return True
-    return False
+class _Latest(BaseModel):
+    status: Literal["ok", "attention", "error"]
+    ran_at: AwareDatetime
+    findings: list[_Finding]
 
 
-def _marked_balances(balances: list[BalanceRow], credits: dict[str, Measurement]) -> list[BalanceRow]:
-    marked: list[BalanceRow] = []
-    for row in balances:
-        measurement = credits.get(f"balance:{row.key}")
-        if measurement is None:
-            marked.append(row)
-        elif measurement.state == "ok":
-            marked.append(row.model_copy(update={"low_paged": False, "low_pending_at": None}))
-        elif measurement.state == "attention":
-            marked.append(row.model_copy(update={"low_paged": True, "low_pending_at": None}))
-        else:
-            marked.append(row)
-    return marked
+def _recover_pages(store: DocumentStore, rows: list[BalanceRow]) -> list[BalanceRow]:
+    """A successful publish can outlive its marker write. Keep its evidence until the next save."""
+    data = store.latest()
+    if data is None or not any(row.low_pending_at for row in rows):
+        return rows
+    record = _Latest.model_validate_json(data)
+    if record.status != "attention":
+        return rows
+    keys = {finding.key for finding in record.findings}
+    return [
+        row.paged()
+        if row.low_pending_at and record.ran_at >= row.low_pending_at and f"balance:{row.key}" in keys
+        else row
+        for row in rows
+    ]
 
 
 def measure(
@@ -196,56 +183,48 @@ def measure(
     same one, marked as reported."""
     stored: Document | None = None
     unread = unwritten = ""
+    previous: list[BalanceRow] = []
     try:
         stored = store.load(now)
+        if config.measures_credit:
+            if stored and stored.as_of > now:
+                raise SpendError("a newer run has already stored its readings")
+            previous = _recover_pages(store, stored.balances if stored else [])
     except Exception as exc:  # noqa: BLE001 - stated below, beside what the lines say
-        unread = f"the stored document could not be read. It is left as it is until someone repairs or deletes it: {_reason(exc)}"
+        unread = f"the document or previous check could not be read. Both are left as they are: {_reason(exc)}"
     before = {row.key: row for row in stored.providers} if stored else {}
     rows: list[Row] = []
     for source in config.sources:
         row = read_line(source, before.get(source.line), now, secret)
         rows.append(row)
         step_log(config.check_id, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
-    stored_balances = {row.key: row for row in stored.balances} if stored else {}
-    balances: dict[str, BalanceRow] = {}
+    stored_balances = {row.key: row for row in previous}
+    balances: list[BalanceRow] = []
+    marked_balances: list[BalanceRow] = []
+    credits: list[Measurement] = []
     for source in config.balances:
-        if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
-            balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
-            step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
-    record_checked = False
-    latest: dict[str, object] | None = None
-    for source in config.balances:
-        if not isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
-            continue
-        row = balances.get(source.line)
-        if row is None or row.low_paged or row.low_pending_at is None:
-            continue
-        if not record_checked:
-            latest = _latest_record(config, store)
-            record_checked = True
-        if _pending_published(latest, f"balance:{source.line}", row.low_pending_at):
-            balances[source.line] = row.model_copy(update={"low_paged": True, "low_pending_at": None})
-    credits = [
-        state_recorded(source, now)
-        if isinstance(source, RecordedBalanceSource)
-        else state_deepinfra(
-            source, balances.get(source.line), now, fetch=store.fetch, list_keys=store.list_keys
-        )
-        for source in config.balances
-    ]
-    for source, measurement in zip(config.balances, credits, strict=True):
         if isinstance(source, RecordedBalanceSource):
+            credits.append(state_recorded(source, now))
             continue
-        row = balances.get(source.line)
-        if row is not None and measurement.state == "attention" and measurement.pages and not row.low_paged:
-            balances[source.line] = row.model_copy(update={"low_pending_at": now})
+        row = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
+        step_log(config.check_id, "read", run_id, balance=source.line, error=row.error)
+        credit = state_deepinfra(source, row, now, fetch=store.fetch, list_keys=store.list_keys)
+        credits.append(credit)
+        # A fresh recovery ends the spell even if another line prevents publication.
+        # Keep the first attempt's time across competing runs until one of them publishes.
+        if derive([credit], (credit.key,), now, now)[0] == "ok":
+            row = row.model_copy(update={"low_paged": False, "low_pending_at": None})
+        if credit.pages and not row.low_paged and row.low_pending_at is None:
+            row = row.model_copy(update={"low_pending_at": now})
+        balances.append(row)
+        marked_balances.append(row.paged() if credit.pages else row)
     document = Document(
         period=_period(now),
         as_of=now,
         check_id=config.check_id,
         run_id=run_id,
         providers=rows,
-        balances=list(balances.values()),
+        balances=balances,
     )
     if publish and not unread:
         try:
@@ -263,8 +242,6 @@ def measure(
         else row
         for source, row in pairs
     ]
-    credit_by_key = {measurement.key: measurement for measurement in credits}
-    marked_balances = _marked_balances(document.balances, credit_by_key)
     changed = marked != rows or marked_balances != document.balances
     reported = (
         document.model_copy(update={"providers": marked, "balances": marked_balances})
@@ -319,13 +296,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_id = os.environ.get("INVOCATION_ID") or str(uuid4())
 
     mark_reported: Callable[[], None] | None = None
+    ready: DocumentStore | None = None
+
+    def previous_etag() -> str | None:
+        # An unreadable record or a failed document save must not erase evidence of a page.
+        if ready is None:
+            raise SpendError("the document was not saved")
+        return ready.previous_etag
 
     def measured() -> list[Measurement]:
-        nonlocal mark_reported
+        nonlocal mark_reported, ready
         # Not ``krepis.secrets.get_secret``: it prepends a fixed path and falls back to the environment.
         secret = partial(ssm_secret, region=resolve_region())
         store = DocumentStore(config)
         measurements, reported = measure(config, store, now, run_id, secret, publish=publish)
+        if any(item.key == "document" and item.state == "ok" for item in measurements):
+            ready = store
         mark_reported = partial(store.save, reported) if reported else None
         return measurements
 
@@ -348,6 +334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         grace_minutes=config.grace_minutes,
         publish=publish,
         on_published=published,
+        previous_etag=previous_etag if config.measures_credit else None,
     )
 
 

@@ -6,14 +6,18 @@ from __future__ import annotations
 import gzip
 import json
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import boto3
 import pytest
 import requests
+from botocore.client import BaseClient
+from botocore.exceptions import ClientError
 from moto import mock_aws
 from pydantic import ValidationError
 
-from nousergon_lib.run_check import Measurement, derive
+from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV, build, emit
+from nousergon_lib.run_check import ATTENTION_EXIT, Measurement, derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.balance import burn_per_day, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import DEEPINFRA_CHECKLIST_URL
@@ -466,7 +470,11 @@ def test_returning_to_ok_ends_the_low_spell_without_a_top_up(world: World) -> No
     world.credit(47)
     assert _pages(world.run_measured(strict, NOW + 6 * HOUR)[1]) is True
     world.credit(46)
-    assert world.run(relaxed, NOW + 7 * HOUR)[0] == "ok"
+    # Stop before the post-publication write. Recovery belongs to the first save.
+    measured, _ = monitor.measure(
+        relaxed, DocumentStore(relaxed, world.s3), NOW + 7 * HOUR, "recovery", str, publish=True
+    )
+    assert next(m.state for m in measured if m.key == "balance:models-credit") == "ok"
     world.credit(45)
     status, measured, _ = world.run_measured(strict, NOW + 8 * HOUR)
     assert status == "attention"
@@ -598,8 +606,8 @@ def _attribution(
         BalanceReading(at=NOW + 12 * HOUR, usd=50.0 - burn, suspended=suspended),
     ]
     row = BalanceRow(key="models-credit", label="Models credit", status="ok", error=None, readings=points)
-    reader = fetch if callable(fetch) else (lambda _uri: _export(*records))
-    default_keys = ["router-spend-2031-12-14.json.gz"]
+    reader = fetch if callable(fetch) else (lambda uri: _export(*records) if "12-14" in uri else _export())
+    default_keys = ["router-spend-2031-12-14.json.gz", "router-spend-2031-12-15.json.gz"]
     lister = list_keys if callable(list_keys) else (lambda _uri: keys if keys is not None else default_keys)
     return state_deepinfra(source, row, NOW + 12 * HOUR, fetch=reader, list_keys=lister)
 
@@ -646,9 +654,29 @@ def test_caller_spend_filters_on_the_served_model() -> None:
     assert "not through the router $11" in measurement.detail
 
 
-def test_caller_spend_accepts_a_single_undated_export() -> None:
-    measurement = _attribution([_record("Praxis", 5.3)], keys=["router-spend-export.json.gz"])
-    assert "Praxis $5" in measurement.detail
+def test_fractional_costs_do_not_leave_a_spurious_dollar_outside_the_router() -> None:
+    measurement = _attribution([_record("caller", 0.1)], burn=0.1)
+    assert "not through the router $0" in measurement.detail
+
+
+def test_small_callers_are_subtracted_before_rounding_the_remainder() -> None:
+    measurement = _attribution([_record(name, 0.4) for name in "abcde"], burn=3)
+    assert "not through the router $1" in measurement.detail
+
+
+def test_old_duplicate_exports_are_neither_counted_nor_fetched() -> None:
+    def fetch(uri: str) -> bytes:
+        assert "12-13" not in uri
+        return _export()
+
+    keys = [f"router-spend-2031-12-{day}.json.gz" for day in ("13", "13T010000Z", "14", "15")]
+    assert "not through the router $12" in _attribution([], keys=keys, fetch=fetch).detail
+
+
+@pytest.mark.parametrize("extra", ["export", "2031-02-30", "2031-12-14T010000Z"])
+def test_an_ambiguous_extra_export_invalidates_the_breakdown(extra: str) -> None:
+    keys = [f"router-spend-{day}.json.gz" for day in ("2031-12-14", "2031-12-15", extra)]
+    assert "caller spend could not be read" in _attribution([], keys=keys).detail
 
 
 @pytest.mark.parametrize(
@@ -659,7 +687,11 @@ def test_caller_spend_accepts_a_single_undated_export() -> None:
         {"fetch": lambda _uri: b"not a gzip export"},
         {"keys": []},
         {"keys": ["router-spend-2031-12-01.json.gz"]},
-        {"keys": ["router-spend-2031-12-14.json.gz", "router-spend-2031-12-14T010000Z.json.gz"]},
+        {"keys": ["router-spend-2031-12-14.json.gz"]},
+        {"keys": ["router-spend-2031-12-15.json.gz"]},
+        {"records": [_record("Bad", 1, status="")]},
+        {"records": [_record("Bad", 1, served=" ")]},
+        {"records": [{k: v for k, v in _record(None, 1).items() if k != "consumer"}]},
         {"fetch": lambda _uri: gzip.compress(b'{"spend_records": [], "spend_records": []}')},
         {"records": [_record("Bad", 10**400)]},
         {"records": [_record("Bad", -1.0)]},
@@ -674,7 +706,11 @@ def test_caller_spend_accepts_a_single_undated_export() -> None:
         "corrupt export",
         "no exports",
         "stale export",
-        "duplicate export date",
+        "missing final day",
+        "missing first day",
+        "empty status",
+        "blank model",
+        "missing consumer",
         "duplicate JSON key",
         "oversized spend",
         "negative spend",
@@ -686,8 +722,10 @@ def test_caller_spend_accepts_a_single_undated_export() -> None:
 def test_caller_spend_fails_closed_when_the_export_is_missing_or_unreadable(failure: dict[str, object]) -> None:
     kwargs = {key: value for key, value in failure.items() if key != "records"}
     measurement = _attribution(failure.get("records", []), **kwargs)
-    assert measurement.state == "unknown"
+    assert measurement.state == "attention" and measurement.pages
     assert "caller spend could not be read" in measurement.detail
+    assert "not through the router" not in measurement.detail
+    assert _attribution(failure.get("records", []), burn=1, **kwargs).state == "unknown"
 
 
 def test_caller_spend_failure_does_not_suppress_a_floor_or_suspension_page() -> None:
@@ -699,3 +737,78 @@ def test_caller_spend_failure_does_not_suppress_a_floor_or_suspension_page() -> 
     assert suspended.state == "attention" and suspended.pages is True
     assert "caller spend could not be read" in suspended.detail
 
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_overlapping_low_runs_can_only_publish_one_warning(
+    world: World, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    cfg = config(credit={**CREDIT, "warn_days": 30})
+    world.credit(50)
+    world.run(cfg, NOW)
+    world.credit(47)
+
+    if existing:
+        record = build(check_id=cfg.check_id, label="Spend", status="ok", summary="ok",
+                       cadence_minutes=cfg.cadence_minutes, now=NOW)
+        assert emit(record, bucket=cfg.checks_bucket) is not None
+
+    def start(at: datetime):
+        store = DocumentStore(cfg, world.s3)
+        measured, _ = monitor.measure(cfg, store, at, "run", str, publish=True)
+        status, summary, findings = derive(measured, tuple(m.key for m in measured), at, at)
+        assert status == "attention" and _pages(measured)
+        record = build(
+            check_id=cfg.check_id, label="Spend", cadence_minutes=cfg.cadence_minutes,
+            status=status, summary=summary, findings=findings, now=at,
+        )
+        return lambda: emit(record, bucket=cfg.checks_bucket, previous_etag=lambda: store.previous_etag)
+
+    first = start(NOW + 6 * HOUR)
+    second = start(NOW + 6 * HOUR + timedelta(seconds=1))
+    assert first() is not None
+    assert second() is None
+    assert not _pages(world.run_measured(cfg, NOW + 7 * HOUR)[1])
+
+
+def test_a_truncated_listing_without_a_token_is_not_complete(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    paginator = world.s3.get_paginator("list_objects_v2")
+    monkeypatch.setattr(world.s3, "get_paginator", lambda _: paginator)
+    monkeypatch.setattr(paginator, "paginate", lambda **_: [{"IsTruncated": True, "Contents": [{"Key": "one"}]}])
+    with pytest.raises(SpendError, match="incomplete"):
+        DocumentStore(config(credit=CREDIT), world.s3).list_keys("s3://example-bucket/router/")
+
+
+def test_denied_record_read_after_a_failed_mark_cannot_erase_or_repeat_the_warning(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = config(credit={**CREDIT, "warn_days": 30})
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr(monitor, "ssm_secret", lambda name, region: "example")
+    monkeypatch.setattr(monitor, "deepinfra", lambda *args: 1.0)
+    path = tmp_path / "config.yaml"
+    path.write_text(cfg.model_dump_json())
+    args = ["--config", str(path), "--publish"]
+    world.credit(50)
+    world.run(cfg, datetime.now(timezone.utc) - 6 * HOUR)
+    world.credit(47)
+    real = BaseClient._make_api_call
+    puts = 0
+
+    def fail(client, operation, params):
+        nonlocal puts
+        if operation == "PutObject":
+            puts += 1
+        if (operation == "PutObject" and puts == 3) or (
+            operation == "GetObject" and params["Key"].endswith("/latest.json") and puts
+        ):
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, operation)
+        return real(client, operation, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BaseClient, "_make_api_call", fail)
+        assert monitor.main(args) == 1
+        assert puts == 3
+        assert monitor.main(args) == 1
+        assert puts == 3
+    assert monitor.main(args) == ATTENTION_EXIT

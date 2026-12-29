@@ -44,7 +44,7 @@ import json
 import logging
 import os
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 # Use timezone.utc for Python 3.9 compatibility; datetime.UTC requires 3.11.
 from datetime import datetime, timedelta, timezone
@@ -65,7 +65,7 @@ _VALID = (STATUS_OK, STATUS_ATTENTION, STATUS_ERROR)
 
 
 class _S3(Protocol):
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803 - boto3's names
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> object: ...  # noqa: N803 - boto3's names
 
 
 def build(
@@ -142,11 +142,22 @@ def _running_under_test() -> bool:
                 or os.environ.get("UNITTEST_CURRENT_TEST"))
 
 
-def emit(envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str | None = None) -> str | None:
+def latest_key(check_id: str) -> str:
+    """The record to read and replace, isolated from live checks during rehearsals."""
+    return rehearsal.namespaced_key(key_for(check_id), rehearsal.rehearsal_token())
+
+
+def emit(
+    envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str | None = None,
+    previous_etag: Callable[[], str | None] | None = None,
+) -> str | None:
     """Publish an envelope and return its S3 URI, or None if unwritten.
 
     ``bucket`` selects the operator's target. Publication failures preserve
     the check's verdict; missing artifacts remain unreadable in the console.
+
+    With ``previous_etag``, replace only the version the check measured against.
+    A callback returning None means the object was absent.
 
     An unstubbed test can overwrite a live result with fixture data, causing
     false failures and blocking checks that depend on that result.
@@ -154,12 +165,7 @@ def emit(envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str |
     writes would otherwise fail silently on machines without credentials.
     Only deliberate write tests against throwaway buckets should override it.
     """
-    # Isolate rehearsals in `ops/.rehearsal/<token>/checks/<id>/latest.json`,
-    # outside the `ops/checks/` prefix read by the console and freshness monitor.
-    # Sharing the live namespace lets rehearsals overwrite production results.
-    key = rehearsal.namespaced_key(
-        key_for(cast(str, envelope["check_id"])), rehearsal.rehearsal_token()
-    )
+    key = latest_key(cast(str, envelope["check_id"]))
     bucket = bucket or RESEARCH_BUCKET
     uri = f"s3://{bucket}/{key}"
     if dry_run:
@@ -173,10 +179,15 @@ def emit(envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str |
         return None
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        condition: dict[str, str] = {}
+        if previous_etag is not None:
+            etag = previous_etag()
+            condition = {"IfMatch": etag} if etag is not None else {"IfNoneMatch": "*"}
         cast("_S3", boto3.client("s3")).put_object(  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
             Bucket=bucket, Key=key,
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
+            **condition,
         )
     except Exception as exc:  # noqa: BLE001 — a failed publish must not fail the check
         logger.warning(

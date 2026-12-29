@@ -296,6 +296,7 @@ def run_check(
     grace_minutes: int,
     publish: bool = False,
     on_published: Callable[[], None] | None = None,
+    previous_etag: Callable[[], str | None] | None = None,
 ) -> int:
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
@@ -311,8 +312,8 @@ def run_check(
 
     Without ``publish`` this is a dry run: the record is printed and nothing is written. Only the
     scheduled unit should publish. Run each check id from one systemd unit, so that a second start
-    joins the run in progress. The record is written with one plain put, so two processes that
-    publish the same check id at once are not supported: the last one to finish wins.
+    joins the run in progress. By default the last publisher wins. A check that reads
+    its previous record can supply ``previous_etag`` to refuse a concurrent replacement (see ``emit``).
 
     A measurement's ``value`` is published as the record's one day row (:func:`day_row`). The row is
     what the console loader reads; a component declares which keys it shows under ``metrics`` in its
@@ -363,7 +364,11 @@ def run_check(
             if row is not None:
                 envelope["rows"] = [row]
             if publish:
-                outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
+                if previous_etag is None:
+                    uri = emit(envelope, bucket=bucket)
+                else:
+                    uri = emit(envelope, bucket=bucket, previous_etag=previous_etag)
+                outcome = "failed" if uri is None else "published"
                 if outcome == "published" and status != STATUS_ERROR and on_published is not None:
                     try:
                         on_published()

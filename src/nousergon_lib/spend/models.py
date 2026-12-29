@@ -140,6 +140,10 @@ class SpendConfig(_Model, CheckSettings):
     #: Prepaid credits that stop every caller when they run out.
     balances: list[BalanceSource] = []
 
+    @property
+    def measures_credit(self) -> bool:
+        return any(not isinstance(source, RecordedBalanceSource) for source in self.balances)
+
     @model_validator(mode="after")
     def _each_line_once(self) -> Self:
         if len({source.line for source in self.sources}) != len(self.sources):
@@ -252,6 +256,9 @@ class BalanceRow(_Model):
     low_paged: bool = False
     #: When this run first paged the current low spell, before the check record confirmed it was published.
     low_pending_at: AwareDatetime | None = None
+
+    def paged(self) -> Self:
+        return self.model_copy(update={"low_paged": True, "low_pending_at": None})
 
 
 class Document(_Model):
