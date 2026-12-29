@@ -130,20 +130,16 @@ def render() -> str:
 # Review rubric
 <!-- Generated from review_rubric.py, which says how. Edit that file, not this one. -->
 
-Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer uses the lines to look for faults, and passes or fails the change by the rule below.
+Builders and reviewers read this same file. The author answers every line in the pull request body; the reviewer uses the lines to look for defects and passes or fails by the rule below.
 
 Each line has a stable id. This rubric has {len(LINES)} lines. A new kind of finding adds a line. A kind that repeats also gets an automated check.
 
-**Pass or fail.** A review fails in two cases.
-
-**A pass condition is missed.** The change misses one of the four sections below: it fixes one case and leaves the class or adds no alarm, it adds what existing code, a standard or a tool already does, it keeps what it replaces or leaves something unused, or it gives a fact a second home. The reviewer names the section and shows the file and line where it is missed. Such a change is redone, not patched further.
-
-**A defect is shown.** Fail if all three are shown:
+**Pass or fail.** A change fails only when a defect is shown, with all three of these:
 1. **Real trigger:** a caller, file, setting or past event that exists today causes it. For a leak, lost data, a wrong trade or wrong spend, something normal use could plausibly cause is enough.
 2. **Real harm:** a silent wrong answer, one of those four, or something stuck until a person acts, and a rerun doesn't fix it.
-3. **This change causes it,** or it fails to do what it claims.
+3. **This change causes it,** or the change doesn't do what it claims.
 
-Otherwise pass, and list the rest as notes. The {len(LINES)} lines below say where to look within each section. A re-review looks only at the earlier findings and what changed since.
+Otherwise it passes. A missed section below is a note, with its file and line, so it isn't lost; it fails only when it does real harm under the rule above. The {len(LINES)} lines only say where to look; a review doesn't judge them one by one. A re-review looks only at the earlier findings and what changed since.
 
 ## How to answer
 The pull request body holds one fenced `yaml` block like this one, with an entry for every numbered line below. The example shows three of them. `python -m nousergon_lib.pr_rubric --blank` prints the whole block to fill in.
