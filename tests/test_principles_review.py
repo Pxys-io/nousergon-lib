@@ -744,7 +744,7 @@ UNIT = "[Service]\n" + "".join(f"Setting{n}=value {n}\n" for n in range(12))
         ({"a.service": UNIT, "b/b.service": UNIT}, {"a.service": UNIT, "c/c.service": UNIT}, []),  # a moved copy
         ({"a.service": UNIT, "b/b.service": UNIT}, dict.fromkeys(("a.service", "b/b.service", "c.service"), UNIT), ["c.service"]),
         ({"a.service": UNIT}, {"a.service": UNIT, "data/b.service": UNIT}, []),  # left out by its pattern
-        ({"a.service": EIGHT}, {"a.service": EIGHT, "b.service": EIGHT.replace("\n", "\n\n")}, ["b.service"]),  # just long enough
+        ({"a.service": EIGHT}, {"a.service": EIGHT, "b.env": EIGHT.replace("\n", "\n\n")}, ["b.env"]),  # just long enough
         ({"a.service": UNIT}, {"a.service": UNIT, "b.service": UNIT[:90]}, []),  # too short to be worth one home
     ],
 )
@@ -757,6 +757,6 @@ def test_a_new_copy_of_a_configuration_block_is_reported_and_an_old_one_is_not(
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             (tree / name).write_text(text, encoding="utf-8")
     (scratch := tmp_path / "scratch").mkdir()
-    held = [principles_review._repeated(t, ["*.service", "!data/*"], CONFIG["repeats"], scratch, set(after)) for t in trees]
+    held = [principles_review._repeated(t, ["*", "!data/*"], CONFIG["repeats"], scratch, set(after)) for t in trees]
     rows = [row for row in principles_review._new_repeats(*held, CONFIG["repeats"]["minLines"]) if after[row.file] != before.get(row.file)]
     assert [row.file for row in rows] == found

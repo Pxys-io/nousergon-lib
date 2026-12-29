@@ -314,7 +314,7 @@ def _jscpd(
     ]
 
 
-_FORMATS = {"service": "ini", "timer": "ini", "conf": "ini", "tf": "hcl", "yaml": "yaml", "yml": "yaml", "json": "json"}
+_FORMATS = dict.fromkeys(("conf", "env", "service", "timer"), "ini") | {"json": "json", "tf": "hcl", "yaml": "yaml", "yml": "yaml"}
 
 
 def _configuration(names: Iterable[str], patterns: Sequence[str]) -> list[str]:
