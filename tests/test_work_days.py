@@ -206,7 +206,7 @@ def test_a_corrected_plan_price_reaches_rows_a_source_no_longer_lists(db: Connec
         {"from": "2026-01-01", "usd_per_month": "62"}]}})
     other = work_days.priced(cheaper, OTHER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model",
                                                        sessions=1, tokens_in=400, tokens_out=0)], TODAY)
-    store(db, cheaper, {"other": other})
+    store(db, cheaper, {"shipru": [], "other": other})
     with db, db.cursor() as cursor:
         cursor.execute("SELECT sum(paid_usd) FROM console.work_day")
         assert cursor.fetchone() == (pytest.approx(Decimal(2)),)
@@ -276,7 +276,7 @@ def test_a_kept_row_follows_a_model_moved_onto_a_plan(db: Connection) -> None:
         {"from": "2026-01-01", "usd_per_month": "62"}]}})
     other = work_days.priced(moved, OTHER, [DayRow(date=date(2026, 12, 24), caller="neo", model="plan-model",
                                                      sessions=1, tokens_in=400, tokens_out=0)], TODAY)
-    store(db, moved, {"other": other})
+    store(db, moved, {"shipru": [], "other": other})
     with db, db.cursor() as cursor:
         cursor.execute("SELECT model, payment, paid_usd FROM console.work_day ORDER BY model")
         assert cursor.fetchall() == [("model-b", "plan", pytest.approx(Decimal("1.2"))),
@@ -356,3 +356,8 @@ def test_unknown_cost_sessions_count_as_without_api_usd_when_sessions_are_unknow
     with db, db.cursor() as cursor:
         cursor.execute("SELECT sessions_without_api_usd FROM console.work_period")
         assert cursor.fetchone() == (2,)
+
+
+def test_store_refuses_a_load_without_every_configured_source(db: Connection) -> None:
+    with pytest.raises(RefusedError, match="every configured source"):
+        store(db, settings(SHIPRU, OTHER), {"shipru": []})

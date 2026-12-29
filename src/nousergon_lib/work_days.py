@@ -424,6 +424,9 @@ class Stored:
 def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]], yesterday: date,
           now: datetime) -> Stored:
     """Replace each source's rows of the dates it lists, share out the plans' prices, and find kept and missing dates."""
+    # Every configured source and no other, so each one's kept and missing dates are found.
+    if set(loaded) != {source.name for source in settings.sources}:
+        raise RefusedError("store needs the rows of every configured source and of no other")
     schema = settings.schema_name
     counts_ddl = ", ".join(f"{name} bigint" for name in COUNTS)
     cursor.execute(create_schema(schema))
