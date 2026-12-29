@@ -341,15 +341,15 @@ def test_a_younger_review_or_a_verdict_hides_the_one_that_has_been_open_longest(
         assert ledger.items()["a#1"] == (state, waits, pulls[number]["html_url"])
         assert ledger.path("a#1")[-1][3:] == event("one", request.at)
         world.requests["a", number] = None
-    # A person's words win until somebody asks again.
+    # A person's words win until somebody asks again: any pull request, also while an older review is still open.
     world.ask(3)
     world.now += timedelta(hours=1)
     world.say(issue, "Waiting for: the vendor")
     ledger.run(settings=REVIEWED)
     assert ledger.items()["a#1"][1] == "the vendor"
-    world.ask(3, "two")
+    world.ask(4, "two")
     ledger.run(settings=REVIEWED)
-    assert ledger.items()["a#1"][1] == "a review"
+    assert ledger.items()["a#1"] == ("waiting", "a review", pulls[3]["html_url"])
 
 
 def test_a_change_under_review_goes_to_a_new_owner_or_a_refused_one_never_does(world: World, ledger: Ledger) -> None:
@@ -435,6 +435,13 @@ def test_an_issue_that_its_pull_request_no_longer_names_waits_for_that_review_fo
     pull["body"], pull["updated_at"] = "", iso(world.now)
     assert ledger.run(settings=REVIEWED)["open_reviews"].value == 1
     assert (ledger.items()["a#1"][0], ledger.items()["a#2"][1]) == ("in progress", "a review")
+
+
+@pytest.mark.parametrize("labels", [None, {}, [{}], [{"name": None}], [{"name": ""}]])
+def test_a_gap_in_the_labels_drops_a_review_unseen(world: World, ledger: Ledger, labels: object) -> None:
+    world.ask(1)["labels"] = labels
+    with pytest.raises(ValueError, match="_Label"):
+        ledger.run(settings=REVIEWED)
 
 
 @pytest.mark.parametrize("half", [{"review_label": "judge me"}, {"reviewer": "judge[bot]"}, {"review_hours": 3}])

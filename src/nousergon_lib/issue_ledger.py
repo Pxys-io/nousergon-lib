@@ -47,7 +47,7 @@ changes requested   ``in progress`` with the pull request's author, since the vo
 
 An issue looks at every pull request that names it: the review that has been open longest comes first, then an approved
 one. A pull request that stands on the ledger itself looks at its own review only, and one in an archived repository at
-none. A ``Waiting for:`` comment wins until a newer start, as without a review, or until a newer request. A request or
+none. A ``Waiting for:`` comment wins until a newer start, as without a review, or until a newer request by any of its pull requests. A request or
 verdict that is new since the last run makes a row even where nothing else differs. That row has the review's own time,
 which can be earlier than that of the row before it: ``seq`` is the order.
 
@@ -112,7 +112,16 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
@@ -421,6 +430,14 @@ class Thing:
         return self.key.repo.partition("/")[2]
 
 
+class _Label(BaseModel):
+    name: str = Field(min_length=1)
+
+
+#: Strict, because a label starts an issue, holds it and asks for a review: a gap here would drop one unseen.
+_LABELS = TypeAdapter(list[_Label])
+
+
 def thing(payload: Json) -> Thing:
     repo = cast("str", payload["repository_url"]).partition("/repos/")[2].lower()
     pull = payload.get("pull_request")
@@ -445,7 +462,7 @@ def thing(payload: Json) -> Thing:
         automatic=bot or bool(payload.get("performed_via_github_app")),
         created=created, updated=_time(payload["updated_at"]) or created, closed=_time(payload.get("closed_at")),
         closed_by=_login(payload.get("closed_by")), merged=bool(_json(pull).get("merged_at")),
-        labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload["labels"])),
+        labels=frozenset(label.name for label in _LABELS.validate_python(payload["labels"])),
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
         sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked,
@@ -638,7 +655,7 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     shown = min(reviews, key=lambda one: (order.index(one[1].verdict), one[1].at), default=None)
     for comment in reversed(past.comments):
         if waits := WAITS.search(comment.body):
-            if comment.at > begun[-1].at and (shown is None or comment.at > shown[1].asked):
+            if comment.at > max([begun[-1].at, *(review.asked for _, review in reviews)]):
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
                              as_date(waits["until"]), comment.url)
             break
