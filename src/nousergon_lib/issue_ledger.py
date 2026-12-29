@@ -36,6 +36,26 @@ proof: nothing from before it was last reopened ends it again. What came first i
 events, because its times are whole seconds. Several changes between two runs become one row,
 so an item that left a state and came back to it within the hour shows no move.
 
+**Reviews.** With ``review_label`` and ``reviewer`` in the settings, an item also shows the review that its open pull
+request asks for (:mod:`nousergon_lib.review_request` says when it does, and what counts as an answer):
+
+==================  ============================================================================================
+open                ``waiting`` for ``a review``, since it was asked for
+approved            ``waiting`` for ``its merge``, since the vote
+changes requested   ``in progress`` with the pull request's author, since the vote, until it goes quiet
+==================  ============================================================================================
+
+An issue looks at every pull request that names it: the review that has been open longest comes first, then an approved
+one. A pull request that stands on the ledger itself looks at its own review only, and one in an archived repository at
+none. A ``Waiting for:`` comment wins until a newer start, as without a review, or until a newer request. A request or
+verdict that is new since the last run makes a row even where nothing else differs. That row has the review's own time,
+which can be earlier than that of the row before it: ``seq`` is the order.
+
+``open_reviews`` counts the items that stand at ``a review``, ``oldest_review_hours`` has the age of the oldest. With
+``review_hours`` it is ``attention``, and names the items, once one has stood there for longer: the program that reviews
+has stopped or can't keep up. GitHub's scheduled reminders were considered: they post a list to a chat for each team or
+person, not to a monitor, and don't know which commit a verdict is for.
+
 **Tables.** ``nousergon.issue_move`` only grows: the database refuses updates and deletes. An item's current state is
 its last row. ``nousergon.issue_pass`` has a row for each finished run, with the time that it read up to. A run writes
 its moves and that row in one transaction, or nothing, so the next run reads the same span again. No row there means
@@ -79,24 +99,26 @@ import json
 import re
 import urllib.error
 import urllib.parse
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
+from threading import Lock
+from typing import TYPE_CHECKING, NamedTuple, Protocol, Self, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
+from nousergon_lib.review_request import Request, review_request
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
@@ -107,9 +129,14 @@ if TYPE_CHECKING:
 IN_PROGRESS, WAITING, DONE, DROPPED = "in progress", "waiting", "done", "dropped"
 ENDED = frozenset({DONE, DROPPED})
 NEW_OWNER, PROOF, SUB_ISSUES, MISSING = "a new owner", "proof", "its open sub-issues", "cannot be found"
+REVIEW, MERGE = "a review", "its merge"
+#: What the event id of each review starts with. A person can also write that an item waits for "a review".
+REVIEW_EVENT = "review@"
 #: An item that waits for one of these is closed on GitHub, or not there.
 NOT_OPEN = frozenset({PROOF, SUB_ISSUES, MISSING})
 EXPECTED = ("books", "started", "in_progress", "waiting", "done", "dropped", "oldest_open_days", "proven_percent")
+#: Measured too when the settings say how a review is asked for.
+OPEN_REVIEWS, OLDEST_REVIEW = "open_reviews", "oldest_review_hours"
 MAX_AGE = timedelta(hours=1)
 #: Read again on the next run: GitHub's lists can lag its events.
 OVERLAP = timedelta(minutes=10)
@@ -177,7 +204,7 @@ SELECT (at AT TIME ZONE 'UTC')::date AS day, repo, coalesce(track, '') AS track,
 FROM nousergon.issue_move GROUP BY 1, 2, 3;
 CREATE OR REPLACE VIEW {schema}.issue_pass AS SELECT run_id, read_to, finished_at FROM nousergon.issue_pass"""
 CURRENT = """SELECT DISTINCT ON (item) item, seq, repo, number, kind, track, to_state, waits_for, owner, until, evidence,
-  pulls, at, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started
+  pulls, at, event_id, min(at) FILTER (WHERE seq = 1) OVER (PARTITION BY item) AS started
 FROM nousergon.issue_move ORDER BY item, seq DESC"""
 INSERT = """INSERT INTO nousergon.issue_move
   (item, seq, repo, number, kind, track, from_state, to_state, waits_for, owner, until, evidence, pulls, at, event_id,
@@ -271,6 +298,17 @@ class Settings(BaseModel):
     claim_records: tuple[ClaimRecord, ...] = ()
     #: The author whose share of each day's merged pull requests is written, and what is left out of it.
     share: Share | None = None
+    #: The label that asks for a review, and the login whose vote is the verdict. Without them no review is read.
+    review_label: str | None = Field(default=None, min_length=1)
+    reviewer: str | None = Field(default=None, min_length=1)
+    #: A review that is open for longer is a finding.
+    review_hours: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _whole_review(self) -> Self:
+        if (self.review_label is None) != (self.reviewer is None) or (self.review_hours and self.reviewer is None):
+            raise ValueError("review_label and reviewer go together, and review_hours needs them")
+        return self
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -407,7 +445,7 @@ def thing(payload: Json) -> Thing:
         automatic=bot or bool(payload.get("performed_via_github_app")),
         created=created, updated=_time(payload["updated_at"]) or created, closed=_time(payload.get("closed_at")),
         closed_by=_login(payload.get("closed_by")), merged=bool(_json(pull).get("merged_at")),
-        labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload.get("labels", []))),
+        labels=frozenset(cast("str", _json(label)["name"]) for label in cast("list[object]", payload["labels"])),
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
         sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked,
@@ -503,6 +541,14 @@ class Stand:
     evidence: str | None = None
 
 
+def _reviewed(pull: Thing, review: Request, holder: str | None) -> Stand:
+    """Where the review of ``pull`` puts an item that ``holder`` holds."""
+    event_id = f"{REVIEW_EVENT}{review.commit}@{review.at.isoformat()}"
+    if review.verdict == "CHANGES_REQUESTED":
+        return Stand(IN_PROGRESS, review.at, event_id, owner=pull.author, evidence=pull.url)
+    return Stand(WAITING, review.at, event_id, MERGE if review.verdict else REVIEW, holder, evidence=pull.url)
+
+
 def _claims(claim: Claim | Sequence[Claim] | None) -> list[Claim]:
     if claim is None:
         return []
@@ -575,9 +621,10 @@ def _holding(item: Thing, pulls: Sequence[Thing], claims: Sequence[Claim],
 
 
 def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Sequence[Claim] | None,
-          begun: Sequence[Event], proof: Thing | None, settings: Settings, now: datetime) -> Stand:
+          begun: Sequence[Event], proof: Thing | None, settings: Settings, now: datetime,
+          reviews: Sequence[tuple[Thing, Request]] = ()) -> Stand:
     """Where an item is now. ``pulls`` are the pull requests that name it, ``proof`` the merged one that a
-    ``Proof:`` line gives, ``begun`` its starts: at least one."""
+    ``Proof:`` line gives, ``begun`` its starts: at least one. ``reviews`` are the pull requests that ask for one, each with it."""
     if not item.is_open:
         return _closed(item, past, pulls, proof, settings)
     claims = _claims(claim)
@@ -587,22 +634,29 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
     ended_ids = {f"claim:{one.owner}@{one.since.isoformat()}" for one in claims if one.ended is not None}
     holder = holder or (next((start.who for start in reversed(begun)
                               if start.who and start.id not in ended_ids), None) if held else None)
+    order = (None, "APPROVED", "CHANGES_REQUESTED")
+    shown = min(reviews, key=lambda one: (order.index(one[1].verdict), one[1].at), default=None)
     for comment in reversed(past.comments):
         if waits := WAITS.search(comment.body):
-            if comment.at > begun[-1].at:
+            if comment.at > begun[-1].at and (shown is None or comment.at > shown[1].asked):
                 return Stand(WAITING, comment.at, comment.id, waits["what"], holder,
                              as_date(waits["until"]), comment.url)
             break
+    if shown and shown[1].verdict != "CHANGES_REQUESTED":
+        return _reviewed(*shown, holder)
     if not held:
         ends = [*begun, *past.others, *(Event(f"{pull.id}:closed", pull.closed, None) for pull in pulls if pull.closed),
                 *(Event(f"claim:{one.owner}@{one.since.isoformat()}:ended", one.ended, one.owner)
                   for one in claims if one.ended)]
         last = max(ends, key=lambda event: event.at)
         return Stand(WAITING, last.at, last.id, NEW_OWNER)
-    active = max(item.updated, *(pull.updated for pull in live), active_claim.since if active_claim else item.updated)
+    active = max(item.updated, *(pull.updated for pull in live), active_claim.since if active_claim else item.updated,
+                 *(review.at for _, review in reviews))
     quiet_at = active + timedelta(hours=settings.quiet_hours)
     if now >= quiet_at:
         return Stand(WAITING, quiet_at, f"quiet@{active.isoformat()}", NEW_OWNER)
+    if shown:
+        return _reviewed(*shown, holder)
     return Stand(IN_PROGRESS, begun[-1].at, begun[-1].id, owner=holder,
                  evidence=live[-1].url if live else item.url if item.is_pull else None)
 
@@ -623,6 +677,7 @@ class Row:
     evidence: str | None
     pulls: tuple[str, ...]
     at: datetime
+    event_id: str
     #: When its first row says that it started.
     started: datetime
 
@@ -634,7 +689,6 @@ class Row:
 class Move:
     row: Row
     from_state: str
-    event_id: str
 
 
 def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | None, pulls: tuple[str, ...], first: Event,
@@ -643,14 +697,17 @@ def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | No
     made: list[Move] = []
     if before is None:
         before = Row(item_id, 1, key, kind, track, IN_PROGRESS, None, first.who, None, first.evidence, pulls, first.at,
-                     first.at)
-        made.append(Move(before, "pool", first.id))
-        if to.state == IN_PROGRESS:
-            return [Move(replace(before, owner=to.owner, evidence=to.evidence), "pool", first.id)]
+                     first.id, first.at)
+        made.append(Move(before, "pool"))
+        if to.state == IN_PROGRESS and not to.event_id.startswith(REVIEW_EVENT):
+            return [Move(replace(before, owner=to.owner, evidence=to.evidence), "pool")]
+    asked = to.event_id.startswith(REVIEW_EVENT)
     after = Row(item_id, before.seq + 1, key, kind, track, to.state, to.waits_for, to.owner, to.until, to.evidence,
-                pulls, max(before.at, to.at), before.started)
-    if after.place() != before.place():
-        made.append(Move(after, before.state, to.event_id))
+                pulls, to.at if asked else max(before.at, to.at), to.event_id, before.started)
+    # What starts or ends at a review is news of its own, also where the item stands at the same place as before.
+    news = to.event_id != before.event_id and (asked or before.event_id.startswith(REVIEW_EVENT))
+    if after.place() != before.place() or news:
+        made.append(Move(after, before.state))
     return made
 
 
@@ -707,6 +764,10 @@ class GitHub:
             if exc.code in (404, 410):
                 return None
             raise
+
+    def get(self, path: str) -> tuple[object, str]:
+        self.reads += 1
+        return self._read(path)
 
     def text(self, path: str) -> str | None:
         """A file's text, or ``None`` when the token may not read it or it is not there."""
@@ -776,6 +837,28 @@ def read_lists(github: GitHub, repos: Sequence[str], since: datetime | None, set
     return reading
 
 
+class Reviews:
+    """The review of each pull request, read once in a run, so that every item it names shows the same one."""
+
+    def __init__(self, github: GitHub, settings: Settings) -> None:
+        self._get: Callable[[str], tuple[object, str]] = github.get
+        self._label: str | None = settings.review_label
+        self._reviewer: str | None = settings.reviewer
+        self._found: dict[Key, Request | None] = {}
+        self._reading: defaultdict[Key, Lock] = defaultdict(Lock)
+
+    def may_ask(self, pull: Thing) -> bool:
+        return pull.is_pull and pull.is_open and self._label in pull.labels
+
+    def of(self, pull: Thing) -> Request | None:
+        if self._label is None or self._reviewer is None or not self.may_ask(pull):
+            return None
+        with self._reading[pull.key]:
+            if pull.key not in self._found:
+                self._found[pull.key] = review_request(self._get, pull.key.repo, pull.key.number, self._label, self._reviewer)
+        return self._found[pull.key]
+
+
 def _track(item: Thing, settings: Settings) -> str | None:
     if item.repo_name == settings.track_repository and item.sub_issues:
         return str(item.key)
@@ -796,6 +879,7 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     """
     reading = read_lists(github, repos, since, settings, pool)
     shut = {repo.lower() for repo in archived}
+    reviews = Reviews(github, settings)
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
         by_key.setdefault(claim.key, []).append(claim)
@@ -816,8 +900,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
 
     def untouched(row: Row, one: Thing | None) -> bool:
         """Whether a waiting item can only stand where it stood: it, its pull requests and its claim are as they were."""
-        if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or any(
-                pull.updated >= since for pull in reading.naming.get(row.key, {}).values()):
+        # A verdict need not touch anything, and a pull request can stop naming an item that stood at its review.
+        if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or (
+                row.event_id.startswith(REVIEW_EVENT) or (one is not None and reviews.may_ask(one))) or any(
+                pull.updated >= since or reviews.may_ask(pull) for pull in reading.naming.get(row.key, {}).values()):
             return False
         closed = row.waits_for in NOT_OPEN
         if one is None:  # in no list, as expected of one that was closed or gone before the last run
@@ -908,7 +994,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            to = stand(item, past, named, item_claims, begun, proof, settings, now)
+            # A pull request can also name another one, and has its own review. Nobody can finish one in an archive.
+            own = [pull for pull in ((item,) if item.is_pull else named) if pull.key.repo not in shut]
+            to = stand(item, past, named, item_claims, begun, proof, settings, now,
+                       [(pull, review) for pull in own if (review := reviews.of(pull))])
         if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
             to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
                        evidence=f"https://github.com/{item.key.repo}")
@@ -1159,21 +1248,21 @@ def disagreements(reading: Reading, rows: Mapping[str, Row], settings: Settings,
 
 
 _Current = tuple[str, int, str, int, str, "str | None", str, "str | None", "str | None", "date | None", "str | None", "list[str]",
-                 datetime, datetime]
+                 datetime, str, datetime]
 
 
 def current(cursor: Cursor) -> dict[str, Row]:
     cursor.execute(CURRENT)
     return {item: Row(item, seq, Key(repo, number), kind, track, state, waits_for, owner, until, evidence, tuple(pulls),
-                      at, started)
-            for item, seq, repo, number, kind, track, state, waits_for, owner, until, evidence, pulls, at, started
+                      at, event_id, started)
+            for item, seq, repo, number, kind, track, state, waits_for, owner, until, evidence, pulls, at, event_id, started
             in cast("list[_Current]", cursor.fetchall())}
 
 
 def write(cursor: Cursor, made: Sequence[Move], run_id: str, read_to: datetime) -> None:
     cursor.executemany(INSERT, [
         (row.item, row.seq, row.key.repo, row.key.number, row.kind, row.track, move.from_state, row.state, row.waits_for, row.owner,
-         row.until, row.evidence, list(row.pulls), row.at, move.event_id, run_id) for move in made for row in (move.row,)])
+         row.until, row.evidence, list(row.pulls), row.at, row.event_id, run_id) for move in made for row in (move.row,)])
     cursor.execute("INSERT INTO nousergon.issue_pass (run_id, read_to) VALUES (%s, %s)", (run_id, read_to))
 
 
@@ -1281,6 +1370,23 @@ def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
             "proven_percent": round(100 * states[DONE] / ended, 1) if ended else 100}
 
 
+def review_figures(rows: Mapping[str, Row], settings: Settings, now: datetime, ended: datetime) -> list[Measurement]:
+    """How many items stand at an open review, the oldest one's age, and whether one has stood there for too long."""
+    if settings.reviewer is None:
+        return []
+    waits = sorted((row.at, row.key) for row in rows.values()
+                   if row.waits_for == REVIEW and row.event_id.startswith(REVIEW_EVENT))
+    late = [str(key) for at, key in waits if settings.review_hours and now - at > timedelta(hours=settings.review_hours)]
+    # One asked for while the run reads is younger than the run.
+    oldest = max(round((now - waits[0][0]).total_seconds() / 3600, 1), 0.0) if waits else 0.0
+    return [Measurement(key=OPEN_REVIEWS, state="ok", detail=str(len(waits)), value=len(waits),
+                        observed_at=ended, max_age=MAX_AGE, final_at=now),
+            Measurement(key=OLDEST_REVIEW, state="attention" if late else "ok",
+                        detail=f"{len(late)} waited more than {settings.review_hours} hours for a review: {', '.join(late)}"
+                        if late else f"longest wait {oldest:g} hours", value=oldest,
+                        observed_at=ended, max_age=MAX_AGE, final_at=now)]
+
+
 def measure(settings: Settings, check_id: str, console_schema: str, bucket: str, publish: bool,
             now: datetime) -> list[Measurement]:
     token, run_id = required_env("GITHUB_TOKEN"), uuid4().hex
@@ -1358,7 +1464,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                            f"{github.reads} requests",
                     observed_at=ended, max_age=MAX_AGE, final_at=now),
         *(Measurement(key=key, state="ok", detail=f"{value:g}", value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
-          for key, value in counts.items())]
+          for key, value in counts.items()),
+        *review_figures(rows, settings, now, ended)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1378,7 +1485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     now, bucket = datetime.now(timezone.utc), cast("str", args.bucket)
     return run_check(
         check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), bucket, publish, now),
-        label="Ledger of started issues", expected=EXPECTED, bucket=bucket,
+        label="Ledger of started issues", expected=EXPECTED + ((OPEN_REVIEWS, OLDEST_REVIEW) if settings.reviewer else ()), bucket=bucket,
         cadence_minutes=cast("int", args.cadence_minutes), grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 
