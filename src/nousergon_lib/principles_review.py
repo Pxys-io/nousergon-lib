@@ -324,7 +324,7 @@ def _configuration(names: Iterable[str], patterns: Sequence[str]) -> list[str]:
     for name in names:
         matched = [pattern for pattern in patterns if fnmatch(name, pattern.removeprefix("!"))]
         if matched and not matched[-1].startswith("!"):
-            if PurePosixPath(name).suffix[1:] not in _FORMATS:
+            if name.rpartition(".")[2] not in _FORMATS:
                 raise ValueError(f"{name}: no configuration format is known for it")
             chosen.append(name)
     return chosen
@@ -348,7 +348,7 @@ def _repeated(
         root = Path(temporary).resolve()
         for number, (name, _, text) in enumerate(sources):
             filled = "".join(f"{line}\n" for line in text.split("\n") if line.strip())
-            (root / f"{number:09}.{_FORMATS[PurePosixPath(name).suffix[1:]]}").write_text(filled, encoding="utf-8")
+            (root / f"{number:09}.{_FORMATS[name.rpartition(".")[2]]}").write_text(filled, encoding="utf-8")
         formats = ["--formats-exts", "ini:ini;hcl:hcl;yaml:yaml;json:json"]
         _run(["jscpd", *options, *sizes, *formats, "--output", str(scratch), str(root)], scratch)
     held: dict[tuple[str, int], tuple[str, str]] = {}

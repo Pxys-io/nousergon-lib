@@ -744,7 +744,7 @@ UNIT = "[Service]\n" + "".join(f"Setting{n}=value {n}\n" for n in range(12))
         ({"a.service": UNIT, "b/b.service": UNIT}, {"a.service": UNIT, "c/c.service": UNIT}, []),  # a moved copy
         ({"a.service": UNIT, "b/b.service": UNIT}, dict.fromkeys(("a.service", "b/b.service", "c.service"), UNIT), ["c.service"]),
         ({"a.service": UNIT}, {"a.service": UNIT, "data/b.service": UNIT}, []),  # left out by its pattern
-        ({"a.service": EIGHT}, {"a.service": EIGHT, "b.env": EIGHT.replace("\n", "\n\n")}, ["b.env"]),  # just long enough
+        ({"a.service": EIGHT}, {"a.service": EIGHT, ".env": EIGHT.replace("\n", "\n\n")}, [".env"]),  # just long enough
         ({"a.service": UNIT}, {"a.service": UNIT, "b.service": UNIT[:90]}, []),  # too short to be worth one home
     ],
 )
