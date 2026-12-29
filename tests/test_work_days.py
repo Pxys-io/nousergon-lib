@@ -422,13 +422,16 @@ def test_the_router_leaves_out_a_caller_that_another_sources_rows_name(capsys: p
     assert [r["caller"] for r in printed["router"]] == ["neo"]
 
 
-def test_a_router_row_of_a_caller_kept_by_another_source_goes(db: Connection) -> None:
+def test_a_router_row_of_a_caller_kept_by_another_source_is_left_out_of_the_view(db: Connection) -> None:
     given = settings(SHIPRU, ROUTER, own_source_callers=[])
     store(db, given, {"shipru": rows({"days": [row("2026-12-24", caller="kit")]})})
     router = work_days.priced(given, ROUTER, [DayRow(date=date(2026, 12, 24), caller="kit", model="model-a",
                                                      sessions=1)], TODAY)
     store(db, given, {"shipru": rows({"days": []}), "router": router})
-    assert [s for s, *_ in table(db)] == ["shipru"]
+    assert sorted(s for s, *_ in table(db)) == ["router", "shipru"]  # kept, and counted once
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT source FROM console.work_period")
+        assert cursor.fetchall() == [("shipru",)]
 
 
 def test_a_date_the_router_covers_without_rows_still_starts_the_missing_range(db: Connection) -> None:
@@ -495,3 +498,21 @@ def test_a_date_once_covered_keeps_the_missing_range_open(db: Connection) -> Non
 def test_shipru_cannot_give_the_routers_pricing_fields() -> None:
     [found] = rows({"days": [row("2026-12-24", sessions=1, tokens_in=1_000_000, tokens_out=0, priced_sessions=0)]})
     assert (found.api_usd, found.api_unpriced_sessions) == (Decimal(2), 0)
+
+
+def test_a_renamed_router_source_is_still_a_router(db: Connection) -> None:
+    old = Source(name="old_router", kind="router_export", key="ops/old/")
+    given = settings(old, ROUTER, own_source_callers=[])
+    day = [DayRow(date=date(2026, 12, 24), caller="neo", model="model-a", sessions=1)]
+    store(db, given, {"old_router": work_days.priced(given, old, day, TODAY)})
+    store(db, settings(ROUTER), {"router": work_days.priced(given, ROUTER, day, TODAY)})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT source FROM console.work_period ORDER BY source")
+        assert cursor.fetchall() == [("old_router",), ("router",)]
+
+
+def test_a_known_unpriced_count_is_kept_when_sessions_are_unknown(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", unknown_cost_sessions=2)]})})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sessions_without_paid_usd FROM console.work_period")
+        assert cursor.fetchone() == (2,)

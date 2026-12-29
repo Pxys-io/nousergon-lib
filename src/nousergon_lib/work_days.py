@@ -88,7 +88,7 @@ TABLE = """CREATE TABLE IF NOT EXISTS {schema}.work_day (
     source text NOT NULL, date date NOT NULL, caller text NOT NULL, model text NOT NULL, role text NOT NULL,
     complexity text NOT NULL, kind text NOT NULL, repository text NOT NULL,
     {counts},
-    payment text NOT NULL, plan text NOT NULL, plan_day_usd numeric, paid_usd numeric, api_usd numeric,
+    source_kind text NOT NULL, payment text NOT NULL, plan text NOT NULL, plan_day_usd numeric, paid_usd numeric, api_usd numeric,
     api_unpriced_sessions bigint,
     loaded_at timestamptz NOT NULL,
     PRIMARY KEY (source, date, caller, model, role, complexity, kind, repository)
@@ -103,11 +103,14 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
     source, date, date_trunc('week', date)::date AS week, date_trunc('month', date)::date AS month, 'all'::text AS all_time,
     caller, model, role, complexity, kind, repository, payment, plan,
     {counts}, paid_usd, api_usd,
-    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, 0) WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0)
-         ELSE 0 END AS sessions_without_paid_usd,
+    CASE WHEN paid_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0)
+         WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0) ELSE 0 END AS sessions_without_paid_usd,
     CASE WHEN api_usd IS NULL THEN coalesce(sessions, 0) ELSE coalesce(api_unpriced_sessions, 0) END
         AS sessions_without_api_usd
-FROM {schema}.work_day"""
+FROM {schema}.work_day r
+-- A router row of a caller that another kind of source has rows for is kept, and counted there, not here.
+WHERE NOT (r.source_kind = 'router_export' AND r.caller <> '(none)' AND EXISTS (
+        SELECT 1 FROM {schema}.work_day o WHERE o.source_kind <> 'router_export' AND o.caller = r.caller))"""
 
 #: A plan's price for a day, split by each row's share of that plan's tokens on that day, across all sources. A row
 #: with any token count unknown makes every share of its plan and date unknown, unless it shows no use at all: no
@@ -120,7 +123,8 @@ PLAN_SHARE = """WITH t AS (
            bool_or((tokens_in IS NULL OR tokens_out IS NULL)
                    AND NOT (tokens_in IS NULL AND tokens_out IS NULL AND coalesce(sessions, 0) = 0))
                OVER (PARTITION BY date, plan) AS unknown_tokens
-    FROM {schema}.work_day WHERE payment = 'plan' AND date = ANY(%s))
+    FROM {schema}.work_day r WHERE payment = 'plan' AND date = ANY(%s) AND NOT (r.source_kind = 'router_export' AND r.caller <> '(none)' AND EXISTS (
+        SELECT 1 FROM {schema}.work_day o WHERE o.source_kind <> 'router_export' AND o.caller = r.caller)))
 UPDATE {schema}.work_day w
 SET paid_usd = CASE WHEN t.tokens IS NOT NULL AND NOT t.unknown_tokens AND t.plan_tokens > 0
                     THEN w.plan_day_usd * t.tokens / t.plan_tokens END
@@ -128,7 +132,7 @@ FROM t WHERE (w.source, w.date, w.caller, w.model, w.role, w.complexity, w.kind,
            = (t.source, t.date, t.caller, t.model, t.role, t.complexity, t.kind, t.repository)"""
 
 
-COLUMNS = (*KEY, *COUNTS, "payment", "plan", "plan_day_usd", "paid_usd", "api_usd", "api_unpriced_sessions",
+COLUMNS = (*KEY, *COUNTS, "source_kind", "payment", "plan", "plan_day_usd", "paid_usd", "api_usd", "api_unpriced_sessions",
            "loaded_at")
 _PLACES = ", ".join(["%s"] * len(COLUMNS))
 INSERT = f"INSERT INTO {{schema}}.work_day ({', '.join(COLUMNS)}) VALUES ({_PLACES})"  # noqa: S608 - the module's own names
@@ -140,10 +144,6 @@ MISSING = """SELECT d::date FROM generate_series(
     (SELECT min(date) FROM {schema}.work_source_date WHERE source = %s), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
 MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
-#: The router's rows, on the dates it lists now, of a named caller that another source has rows for, kept rows
-#: included: that caller's calls are counted there, as in ``measure``. A date the router no longer lists keeps its rows.
-COUNTED_ELSEWHERE = """DELETE FROM {schema}.work_day r WHERE r.source = %s AND r.date = ANY(%s) AND r.caller <> '(none)'
-    AND EXISTS (SELECT 1 FROM {schema}.work_day o WHERE NOT o.source = ANY(%s) AND o.caller = r.caller)"""
 #: Every date a source has covered, rows or not, so the missing range keeps its start when a source drops a date.
 COVERED = """CREATE TABLE IF NOT EXISTS {schema}.work_source_date (
     source text NOT NULL, date date NOT NULL, PRIMARY KEY (source, date))"""
@@ -284,6 +284,7 @@ class Row:
     api_usd: Decimal | None
     #: Sessions that ``api_usd`` leaves out because their tokens are unknown.
     api_unpriced_sessions: int | None = None
+    source_kind: str = "shipru_record"
 
     def as_dict(self) -> dict[str, object]:
         return {**dict(zip(KEY, self.key, strict=True)), **self.counts, "payment": self.payment, "plan": self.plan,
@@ -356,7 +357,7 @@ def priced(settings: Settings, source: Source, rows: Iterable[DayRow], today: da
             plan_day_usd=plan_day_usd(plan, given.date) if plan else None,
             # A plan's share is worked out in the database, across all sources of the date.
             paid_usd=None if plan or cost is None else Decimal(cost) / MILLION,
-            api_usd=priced_api, api_unpriced_sessions=unpriced)
+            api_usd=priced_api, api_unpriced_sessions=unpriced, source_kind=source.kind)
     return list(out.values())
 
 
@@ -566,14 +567,10 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
         cursor.execute(COVER.format(schema=schema), (name, dates))
         cursor.execute(DELETE.format(schema=schema), (name, dates))
         for row in rows:
-            cursor.execute(insert, (*row.key, *(row.counts[c] for c in COUNTS), row.payment, row.plan,
+            cursor.execute(insert, (*row.key, *(row.counts[c] for c in COUNTS), row.source_kind, row.payment, row.plan,
                                     row.plan_day_usd, row.paid_usd, row.api_usd, row.api_unpriced_sessions, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
-    routers = [source.name for source in settings.sources if source.kind == "router_export"]
-    for source in settings.sources:
-        if source.kind == "router_export" and source.name in listed:
-            cursor.execute(COUNTED_ELSEWHERE.format(schema=schema), (source.name, listed[source.name], routers))
     # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
     cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
     for model, day in cursor.fetchall():
