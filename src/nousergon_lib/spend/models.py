@@ -36,6 +36,8 @@ class DeepInfraSource(_Model):
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
     alert_at_percent: Annotated[list[Positive], Field(min_length=1)]
+    #: A warning once a UTC day when that day's spend reaches this many dollars.
+    daily_alert_usd: Positive | None = None
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
@@ -218,6 +220,12 @@ class Row(_Model):
     last_read: LastRead | None
     #: The share of the budget up to which passed thresholds are in a published record this month.
     reported_percent: Usd
+    #: The UTC day whose daily warning is tracked; ``YYYY-MM-DD``.
+    day: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
+    #: Month-to-date dollars at the day's first read, or ``None`` when the day's figure is unknown.
+    day_start_mtd_usd: Annotated[Usd | None, Field(exclude_if=lambda value: value is None)] = None
+    #: Whether the daily warning for ``day`` is in a published record.
+    daily_reported: Annotated[bool | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 class BalanceReading(_Model):

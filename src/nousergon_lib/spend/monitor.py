@@ -5,7 +5,9 @@
 publishes the record and sets the exit status. This module states:
 
 * ``line:NAME``, each configured line. ``attention`` when this month's last good reading is past a
-  threshold that no published record has reported yet. The document says how far reporting got, and
+  threshold that no published record has reported yet, or when a line with ``daily_alert_usd`` first
+  reaches that day's spend figure. The row keeps the UTC day's starting month-to-date and whether its
+  warning was reported, so a restart neither repeats nor loses the day. The document says how far reporting got, and
   that moves only after a record that is not ``error`` is stored, so a failure or a kill repeats a
   report and never loses it. After that the line is ``ok``: ``ok`` means "nothing new to act on", and the detail always gives the
   share of the budget spent. ``unknown`` when the stored document is unreadable, because then nothing
@@ -86,9 +88,34 @@ def passed(source: DeepInfraSource, row: Row, now: datetime) -> list[float]:
     ]
 
 
+def _day(at: datetime) -> str:
+    return at.astimezone(timezone.utc).date().isoformat()
+
+
+def daily_passed(source: DeepInfraSource, row: Row, now: datetime) -> float | None:
+    """Today's spend when it first reaches ``daily_alert_usd`` and no published record has reported it."""
+    if (
+        source.daily_alert_usd is None
+        or row.daily_reported
+        or row.status != "ok"
+        or row.mtd_cost_usd is None
+        or row.day != _day(now)
+        or row.day_start_mtd_usd is None
+    ):
+        return None
+    spent = row.mtd_cost_usd - row.day_start_mtd_usd
+    return spent if spent >= source.daily_alert_usd else None
+
+
 def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret: Secret) -> Row:
     """This run's row. ``before`` is the stored one; how far it was reported counts only in its own month."""
     cost, error, last, reported = None, None, before and before.last_read, 0.0
+    day, day_start, daily_reported = None, None, None
+    if source.daily_alert_usd is not None:
+        if before is not None:
+            day, day_start, daily_reported = before.day, before.day_start_mtd_usd, before.daily_reported
+        else:
+            daily_reported = False
     this_month = last is not None and _period(last.at) == _period(now)
     if before is not None and this_month:
         reported = before.reported_percent
@@ -101,6 +128,18 @@ def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret
             )
         cost, last = amount, LastRead(at=now, mtd_cost_usd=amount, budget_usd=source.budget_usd)
         reported = min(reported, last.percent)  # a raised budget: its thresholds can be passed again
+        if source.daily_alert_usd is not None:
+            today = _day(now)
+            if before is None:
+                day = today
+                day_start = 0.0 if now.astimezone(timezone.utc).day == 1 else amount
+                daily_reported = False
+            elif before.day == today and before.day_start_mtd_usd is not None:
+                day, day_start, daily_reported = today, before.day_start_mtd_usd, bool(before.daily_reported)
+            else:
+                day = today
+                day_start = 0.0 if now.astimezone(timezone.utc).day == 1 else amount
+                daily_reported = False
     except Exception as exc:  # noqa: BLE001 - one unreadable line must not hide another
         error = _reason(exc)
     return Row(
@@ -112,6 +151,9 @@ def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret
         error=error,
         last_read=last,
         reported_percent=reported,
+        day=day,
+        day_start_mtd_usd=day_start,
+        daily_reported=daily_reported,
     )
 
 
@@ -127,6 +169,16 @@ def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: 
             detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC it was {detail}"
         if not comparable:
             state, detail = "unknown", f"{detail}; the last reading is unreadable, so this cannot say what is new"
+        elif source.daily_alert_usd is not None and (daily := daily_passed(source, row, now)) is not None:
+            state = "attention"
+            detail = (
+                f"${daily:,.2f} spent today (UTC), over the ${source.daily_alert_usd:,.2f} daily warning"
+            )
+            if crossed := passed(source, row, now):
+                detail += (
+                    f". It passed {', '.join(f'{percent:g}%' for percent in crossed)}: "
+                    "slow or stop its callers, or raise its budget"
+                )
         elif crossed := passed(source, row, now):
             state = "attention"
             detail += (
@@ -187,12 +239,14 @@ def measure(
     detail = problem or ("written" if publish else "readable; a dry run does not write it")
     pairs = list(zip(config.sources, rows, strict=True))
     lines = [state_line(source, row, now, comparable=not unread) for source, row in pairs]
-    marked = [
-        row.model_copy(update={"reported_percent": row.last_read.percent})
-        if row.last_read and passed(source, row, now)
-        else row
-        for source, row in pairs
-    ]
+    marked: list[Row] = []
+    for source, row in pairs:
+        updates: dict[str, object] = {}
+        if row.last_read and passed(source, row, now):
+            updates["reported_percent"] = row.last_read.percent
+        if daily_passed(source, row, now) is not None:
+            updates["daily_reported"] = True
+        marked.append(row.model_copy(update=updates) if updates else row)
     reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
     credits = [
         state_recorded(source, now)
