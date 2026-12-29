@@ -25,9 +25,20 @@ class _Stored(TypedDict):
     ETag: str
 
 
+class _Listed(TypedDict):
+    Key: str
+
+
+class _ListPage(TypedDict, total=False):
+    Contents: list[_Listed]
+    IsTruncated: bool
+    NextContinuationToken: str
+
+
 class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _Object: ...
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> _Stored: ...
+    def list_objects_v2(self, *, Bucket: str, Prefix: str, ContinuationToken: str = ...) -> _ListPage: ...
 
 
 class DocumentStore:
@@ -71,6 +82,27 @@ class DocumentStore:
             return self._client.get_object(Bucket=bucket, Key=key)["Body"].read()
         except ClientError as exc:
             raise SpendError(f"S3 answered {_code(exc)}") from exc
+
+    def list_keys(self, uri: str) -> list[str]:
+        """Every object key under an S3 URI prefix."""
+        bucket, _, prefix = uri.removeprefix("s3://").partition("/")
+        keys: list[str] = []
+        token: str | None = None
+        while True:
+            try:
+                if token is None:
+                    page = self._client.list_objects_v2(Bucket=bucket, Prefix=prefix)
+                else:
+                    page = self._client.list_objects_v2(Bucket=bucket, Prefix=prefix, ContinuationToken=token)
+            except ClientError as exc:
+                raise SpendError(f"S3 answered {_code(exc)}") from exc
+            keys.extend(item["Key"] for item in page.get("Contents", []))
+            if not page.get("IsTruncated"):
+                return keys
+            next_token = page.get("NextContinuationToken")
+            if next_token is None:
+                return keys
+            token = next_token
 
     def save(self, document: Document) -> None:
         """Replace the version last read or written here. After a failed ``save`` that version is not known."""

@@ -169,6 +169,25 @@ def measure(
         if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
             balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
+    credits: list[Measurement] = []
+    for source in config.balances:
+        if isinstance(source, RecordedBalanceSource):
+            credits.append(state_recorded(source, now))
+            continue
+        row = balances.get(source.line)
+        measurement = state_deepinfra(
+            source, row, now, fetch=store.fetch, list_keys=store.list_keys
+        )
+        credits.append(measurement)
+        if row is not None:
+            if measurement.state == "attention":
+                paged = True
+            elif measurement.state == "ok":
+                paged = False
+            else:
+                paged = row.low_paged
+            if paged != row.low_paged:
+                balances[source.line] = row.model_copy(update={"low_paged": paged})
     document = Document(
         period=_period(now),
         as_of=now,
@@ -194,12 +213,6 @@ def measure(
         for source, row in pairs
     ]
     reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
-    credits = [
-        state_recorded(source, now)
-        if isinstance(source, RecordedBalanceSource)
-        else state_deepinfra(source, balances.get(source.line), now)
-        for source in config.balances
-    ]
     return [
         *lines,
         *credits,

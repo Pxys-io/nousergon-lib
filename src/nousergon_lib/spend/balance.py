@@ -7,7 +7,10 @@ check, beside its month-to-date lines, and it alerts through the same record and
 ``attention`` while the account is suspended, while what is left is at or under ``floor_usd``, or while it lasts
 fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_days`` days before it expires, that
 day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
-condition stands.
+condition stands. A measured balance pages on the first run of a low spell and then stays ``attention`` without
+paging; a top-up or a return to ``ok`` ends the spell. The floor and a suspension page every run. With
+``by_caller`` the detail also names the top callers in the router's spend export over the burn window, and the
+rest as "not through the router".
 
 * ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell per day over the stored
   readings of the last ``burn_days``. A rise is a top-up, and the readings before it say nothing about the
@@ -29,9 +32,14 @@ condition stands.
 
 from __future__ import annotations
 
+import gzip
+import json
+import math
+import re
+import zlib
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, cast
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement
@@ -40,6 +48,7 @@ from nousergon_lib.spend.models import (
     BalanceReading,
     BalanceRow,
     BalanceSource,
+    ByCaller,
     DeepInfraBalanceSource,
     PublishedBalanceSource,
     RecordedBalanceSource,
@@ -66,6 +75,7 @@ def read_balance(
     again, so a publisher that stopped ages into unknown instead of looking current."""
     kept = [reading for reading in (before.readings if before else []) if now - reading.at <= source.burn_days * DAY]
     error = None
+    top_up = False
     try:
         if isinstance(source, PublishedBalanceSource):
             if fetch is None:
@@ -74,9 +84,11 @@ def read_balance(
             if at > now:
                 raise SpendError(f"{source.at_field} is later than this run")
             if not kept or at > kept[-1].at:
+                top_up = bool(kept) and usd > kept[-1].usd
                 kept.append(BalanceReading(at=at, usd=usd, suspended=False))
         else:
             usd, suspended = deepinfra_balance(source, secret)
+            top_up = bool(kept) and usd > kept[-1].usd
             kept.append(BalanceReading(at=now, usd=usd, suspended=suspended))
     except Exception as exc:  # noqa: BLE001 - one unreadable balance must not hide another line
         error = _reason(exc)
@@ -90,7 +102,13 @@ def read_balance(
         error=error,
         readings=kept,
         burn_unknown_since=since,
+        low_paged=False if top_up else (before.low_paged if before else False),
     )
+
+
+def _since_top_up(readings: list[BalanceReading]) -> list[BalanceReading]:
+    first = max((i for i in range(1, len(readings)) if readings[i].usd > readings[i - 1].usd), default=0)
+    return readings[first:]
 
 
 def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | None:
@@ -100,17 +118,107 @@ def burn_per_day(readings: list[BalanceReading], min_hours: float) -> float | No
     ``min_hours``, and while the balance has not fallen since it. A top-up smaller than the spend in its
     interval is a fall, so it lowers the burn: balances alone cannot tell it apart.
     """
-    first = max((i for i in range(1, len(readings)) if readings[i].usd > readings[i - 1].usd), default=0)
-    since = readings[first:]
+    since = _since_top_up(readings)
     if len(since) < 2:
         return None
     span = since[-1].at - since[0].at
     if span <= timedelta(0) or span < timedelta(hours=min_hours):
         return None
     fallen = since[0].usd - since[-1].usd
-    if first and fallen <= 0:
+    if len(since) < len(readings) and fallen <= 0:
         return None
     return fallen / (span / DAY)
+
+
+_EXPORT_NAME = re.compile(r"^router-spend-.*\.json\.gz$")
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
+
+
+def _spend_records(data: bytes) -> list[object] | None:
+    try:
+        found: object = json.loads(gzip.decompress(data))
+    except (OSError, EOFError, ValueError, zlib.error):
+        return None
+    if not isinstance(found, dict):
+        return None
+    records = cast("dict[str, object]", found).get("spend_records")
+    return cast("list[object]", records) if isinstance(records, list) else None
+
+
+def _caller_breakdown(
+    by_caller: ByCaller,
+    readings: list[BalanceReading],
+    fetch: Callable[[str], bytes],
+    list_keys: Callable[[str], list[str]],
+) -> str | None:
+    if len(readings) < 2:
+        return None
+    start, end = readings[0].at, readings[-1].at
+    burn = readings[0].usd - readings[-1].usd
+    if end <= start or burn <= 0:
+        return None
+    try:
+        keys = list_keys(by_caller.prefix)
+    except Exception:  # noqa: BLE001 - an unreadable export must not hide the balance
+        return None
+    bucket = by_caller.prefix.removeprefix("s3://").partition("/")[0]
+    by_name: dict[str, float] = {}
+    for key in keys:
+        if _EXPORT_NAME.match(key.rsplit("/", 1)[-1]) is None:
+            continue
+        try:
+            data = fetch(f"s3://{bucket}/{key}")
+        except Exception:  # noqa: BLE001, S112 - one unreadable export must not hide the balance
+            continue
+        records = _spend_records(data)
+        if records is None:
+            continue
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            record = cast("dict[str, object]", item)
+            if record.get("status") != "success":
+                continue
+            served = record.get("model_served")
+            if not isinstance(served, str) or by_caller.provider_match not in served:
+                continue
+            at = _parse_time(record.get("started_at"))
+            if at is None or not (start <= at <= end):
+                continue
+            spend = record.get("spend_usd")
+            if (
+                not isinstance(spend, (int, float))
+                or isinstance(spend, bool)
+                or not math.isfinite(spend)
+                or spend <= 0
+            ):
+                continue
+            raw = record.get("consumer")
+            consumer = raw if isinstance(raw, str) and raw else "(unnamed)"
+            by_name[consumer] = by_name.get(consumer, 0.0) + float(spend)
+    ranked = sorted(by_name.items(), key=lambda pair: (-pair[1], pair[0]))
+    pieces: list[str] = []
+    shown = 0
+    for consumer, amount in ranked[:5]:
+        dollars = round(amount)
+        shown += dollars
+        pieces.append(f"{consumer} ${dollars:,.0f}")
+    if len(ranked) > 5:
+        others = round(sum(amount for _, amount in ranked[5:]))
+        shown += others
+        pieces.append(f"others ${others:,.0f}")
+    rest = max(0, round(burn) - shown)
+    pieces.append(f"not through the router ${rest:,.0f}")
+    return ", ".join(pieces)
 
 
 def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bool = True) -> tuple[State, str]:
@@ -130,7 +238,12 @@ def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bo
 
 
 def state_deepinfra(
-    source: DeepInfraBalanceSource | PublishedBalanceSource, row: BalanceRow | None, now: datetime
+    source: DeepInfraBalanceSource | PublishedBalanceSource,
+    row: BalanceRow | None,
+    now: datetime,
+    *,
+    fetch: Callable[[str], bytes] | None = None,
+    list_keys: Callable[[str], list[str]] | None = None,
 ) -> Measurement:
     """The state of a balance read each run: DeepInfra's own, or one another job publishes."""
     key = f"balance:{source.line}"
@@ -145,7 +258,8 @@ def state_deepinfra(
             max_age=timedelta(hours=source.max_unread_hours),
             final_at=now,
         )
-    burn = burn_per_day(row.readings if row else [], source.min_burn_hours)
+    readings = row.readings if row else []
+    burn = burn_per_day(readings, source.min_burn_hours)
     state, detail = judge(last.usd, burn, source)
     since = row.burn_unknown_since if row else None
     if burn is None and state == "ok" and since is not None and now - since > source.burn_days * DAY:
@@ -158,6 +272,13 @@ def state_deepinfra(
         state, detail = "attention", f"DeepInfra has suspended the account; {detail}"
     if row and row.status == "error":
         detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC: {detail}"
+    if source.by_caller is not None and fetch is not None and list_keys is not None and burn is not None:
+        breakdown = _caller_breakdown(source.by_caller, _since_top_up(readings), fetch, list_keys)
+        if breakdown is not None:
+            detail = f"{detail}; {breakdown}"
+    floor_or_suspended = last.usd <= source.floor_usd or last.suspended
+    paged_before = row.low_paged if row else False
+    pages = state == "attention" and (floor_or_suspended or not paged_before)
     return Measurement(
         key=key,
         state=state,
@@ -165,7 +286,7 @@ def state_deepinfra(
         observed_at=last.at,
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=last.at,
-        pages=True,
+        pages=pages,
     )
 
 
