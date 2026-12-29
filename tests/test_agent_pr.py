@@ -98,6 +98,7 @@ class GitHub:
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
             "/issues/7/comments?per_page=100": self.comments,
+            "/issues/7/comments?per_page=100&page=1": self.comments,
             "/collaborators/owner/permission": {"permission": "admin"},
             "/collaborators/outsider/permission": {"permission": "read"},
             "/collaborators/robot[bot]/permission": {"permission": "write"},
@@ -230,6 +231,52 @@ def test_a_red_line_refusal_puts_the_pull_request_on_the_operators_list(case):
     result = case.run("merge")
     assert (result["outcome"], result["reason"], result["red_lines"]) == ("refused", "red_line_needs_a_person", [2])
     assert case.github.writes == [ASK]
+
+
+def _approval(case, who: str = "owner", **other: object) -> dict[str, object]:
+    return {"user": _user(who), "body": f"approve {case.head}", "created_at": "T1", "updated_at": "T1",
+            "performed_via_github_app": None} | other
+
+
+def _red_line_with_its_review(case, monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_PR_REVIEWERS", "judge[bot]")
+    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
+    case.change("limits.yaml", "max_position: 50\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+
+
+def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["state"] == "merged"
+    monkeypatch.delenv("AGENT_PR_APPROVER")
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+
+
+@pytest.mark.parametrize("other", [
+    {"performed_via_github_app": {"slug": "agent"}},
+    {"user": {"login": "robot[bot]", "type": "Bot"}},
+    {"user": {"login": "someone", "type": "User"}},
+    {"body": f"approve {'0' * 40}"},
+    {"updated_at": "T2"},
+])
+def test_an_agents_or_an_older_approval_opens_a_red_line(case, monkeypatch, other):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case, **other)]
+    # An agent can write a review with the owner's login, and GitHub doesn't show it.
+    case.github.reviews.append({"user": _user("owner"), "state": "APPROVED", "commit_id": case.head})
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+    assert case.github.writes == [ASK]
+
+
+def test_the_owners_approval_replaces_the_independent_review_or_a_green_check(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.github.comments = [_approval(case), _approval(case, body=f"PASS at head {case.head}")]
+    case.github.reviews = []
+    assert case.run("merge")["reason"] == "review_missing"
+    case.github.runs = [_run(10, "failure")]
+    assert case.run("merge")["reason"] == "checks_not_green"
+    assert case.github.writes == []
 
 
 def test_a_label_failure_still_refuses_the_red_line_merge(case):

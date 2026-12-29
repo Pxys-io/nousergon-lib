@@ -24,8 +24,14 @@ the agent needs no login. It only adds commits: to a new branch that shares its 
 the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
-head moved, a check is not green, the pull request is a draft, the change is on a red line, its own ``Merge:`` line
-leaves it to a person, it cannot be classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+head moved, a check is not green, the pull request is a draft, the change can't be classified, or the review it needs has
+not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+
+A change on a red line, or one whose own ``Merge:`` line leaves it to a person, also needs the approval of the login in
+``AGENT_PR_APPROVER``, by the rule of :mod:`~nousergon_lib.redline.approval`: the comment ``approve SHA`` for exactly this
+commit. An approving review doesn't count, because GitHub doesn't say of a review whether an App wrote it with the
+person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
+red line is refused.
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
@@ -62,7 +68,7 @@ from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, reviews_of
+from nousergon_lib.redline.approval import VOTES, comments_of, reviews_of, said_yes
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -550,13 +556,14 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
-    if lines:
+    approver = os.environ.get("AGENT_PR_APPROVER", "")
+    if lines and not (approver and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
-    log.step("red-line")
-    if review_required(complexity, red_line=False):
+    log.step("red-line", red_lines=lines, approver=approver if lines else None)
+    if review_required(complexity, red_line=bool(lines)):
         apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
-        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or may_judge(repo.repo, who)):
+        if not reviewed_at(head, _verdicts(repo, args.pull, apps), lambda who: who in apps or not lines and may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
