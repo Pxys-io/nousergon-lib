@@ -105,7 +105,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
-from itertools import repeat
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol, Self, cast
 from uuid import uuid4
@@ -856,13 +855,19 @@ def read_lists(github: GitHub, repos: Sequence[str], since: datetime | None, set
     return reading
 
 
+def asks(pull: Thing, settings: Settings) -> bool:
+    """Whether a list says that a pull request may ask for a review: ``read_review`` knows."""
+    return pull.is_open and settings.review_label in pull.labels
+
+
 def read_review(github: GitHub, pull: Thing, settings: Settings) -> Asked | None:
     """The review that a pull request with the label asks for, or ``None`` when it asks for none after all."""
     place = f"/repos/{pull.key.repo}"
     now = github.single(f"{place}/pulls/{pull.key.number}")
     branch, base = _json(now["head"]), _json(now["base"])
-    if (now["state"] != "open" or now["draft"]
-            or _json(branch.get("repo")).get("full_name") != _json(base["repo"])["full_name"]):
+    # A fork that its owner deleted is null. Any other gap in the answer ends the run.
+    if (now["state"] != "open" or now["draft"] or branch["repo"] is None
+            or _json(branch["repo"])["full_name"] != _json(base["repo"])["full_name"]):
         return None
     head, ref = cast("str", branch["sha"]), urllib.parse.quote(f"refs/heads/{branch['ref']}", safe="")
     # A commit's own date is its author's clock, so the time is that of the push. GitHub lists the newest push first.
@@ -906,9 +911,6 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
     """
     reading = read_lists(github, repos, since, settings, pool)
     shut = {repo.lower() for repo in archived}
-    # Every run reads them all: a verdict must show even where nothing else touched the item.
-    asking = [one for one in reading.things.values() if one.is_pull and one.is_open and settings.review_label in one.labels]
-    reviews = {one.pull.key: one for one in pool.map(read_review, repeat(github), asking, repeat(settings)) if one}
     by_key: dict[Key, list[Claim]] = {}
     for claim in claims:
         by_key.setdefault(claim.key, []).append(claim)
@@ -929,10 +931,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
 
     def untouched(row: Row, one: Thing | None) -> bool:
         """Whether a waiting item can only stand where it stood: it, its pull requests and its claim are as they were."""
-        # One that stood at a review is always read again: its pull request can stop naming it.
+        # A verdict need not touch anything, and a pull request can stop naming an item that stood at its review.
         if daily or since is None or row.state != WAITING or row.waits_for == SUB_ISSUES or row.key in claimed or (
-                row.key in reviews or row.event_id.startswith(REVIEW_EVENT)) or any(
-                pull.updated >= since or pull.key in reviews for pull in reading.naming.get(row.key, {}).values()):
+                row.event_id.startswith(REVIEW_EVENT) or (one is not None and asks(one, settings))) or any(
+                pull.updated >= since or asks(pull, settings) for pull in reading.naming.get(row.key, {}).values()):
             return False
         closed = row.waits_for in NOT_OPEN
         if one is None:  # in no list, as expected of one that was closed or gone before the last run
@@ -1023,9 +1025,10 @@ def work_out(github: GitHub, repos: Sequence[str], rows: Mapping[str, Row], sinc
             issue = next(reading.things[key] for key in sorted(item.names) if key in reading.things)
             to = Stand(DROPPED, now, f"{issue.id}:named", owner=item.author, evidence=issue.url)
         else:
-            own = (item,) if item.is_pull else named  # a pull request can also name another one, and has its own review
+            # A pull request can also name another one, and has its own review. Nobody can finish one in an archive.
+            own = [pull for pull in ((item,) if item.is_pull else named) if asks(pull, settings) and pull.key.repo not in shut]
             to = stand(item, past, named, item_claims, begun, proof, settings, now,
-                       [reviews[pull.key] for pull in own if pull.key in reviews])
+                       [review for pull in own if (review := read_review(github, pull, settings))])
         if archived_now and to.state not in ENDED:  # finished before the archive stays finished; nobody can finish the rest
             to = Stand(DROPPED, now, f"archived@{now.isoformat()}", owner=to.owner,
                        evidence=f"https://github.com/{item.key.repo}")

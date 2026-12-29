@@ -340,11 +340,43 @@ def test_a_refusal_after_a_quiet_day_sends_the_change_to_a_new_owner_instead_of_
 
 
 def test_a_change_that_asks_for_no_review_shows_one(world: World, ledger: Ledger) -> None:
-    for number, over in ((1, {"draft": True}), (2, {"labels": []}), (3, {"head": {"repo": {"full_name": "outsider/a"}}})):
+    outsider, gone = {"repo": {"full_name": "outsider/a"}}, {"repo": None}
+    for number, over in ((1, {"draft": True}), (2, {"labels": []}), (3, {"head": outsider}), (4, {"head": gone})):
         asked(world, number).update(over)
     found = ledger.run(settings=REVIEWED)
     assert {row[:2] for row in ledger.items().values()} == {("in progress", None)}
     assert (found["open_reviews"].value, found["oldest_review_hours"].state) == (0, "ok")
+    assert not {"open_reviews", "oldest_review_hours"} & set(ledger.run())  # nor does a ledger without the settings
+
+
+def test_a_younger_review_or_a_verdict_hides_the_one_that_has_been_open_longest(world: World, ledger: Ledger) -> None:
+    issue = world.add("a", 1)
+    refused, approved, oldest, youngest = (asked(world, number, body="Closes #1") for number in (2, 3, 4, 5))
+    world.vote(refused, "CHANGES_REQUESTED")
+    world.now += timedelta(minutes=10)
+    for pull in (approved, youngest):
+        world.push(pull, "two")
+    world.vote(approved, "APPROVED")
+    for pull, state, waits, owner in ((oldest, "waiting", "a review", "ann"), (youngest, "waiting", "a review", "ann"),
+                                      (approved, "waiting", "its merge", "ann"), (refused, "in progress", None, "ann")):
+        ledger.run(settings=REVIEWED)
+        assert ledger.items()["a#1"] == (state, waits, pull["html_url"])
+        assert ledger.moves()[-1][2:4] == (waits, owner)
+        sha, at = ledger.moves()[-1][4].split("@")[1:]
+        push = world.pushes["a", pull["number"]][0]
+        assert (sha, iso(datetime.fromisoformat(at))) == (push["after"], push["timestamp"])
+        world.label(pull, "judge me", on=False)
+    # An approved change also keeps its place for longer than a quiet day, until its author or a person says otherwise.
+    world.label(approved, "judge me")
+    ledger.run(hours=30, settings=REVIEWED)
+    assert ledger.items()["a#1"][1] == "its merge"
+    world.now += timedelta(hours=1)
+    world.say(issue, "Waiting for: the vendor")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items()["a#1"][1] == "the vendor"
+    world.push(approved, "three")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items()["a#1"][1] == "a review"
 
 
 def test_a_lost_review_raises_no_alarm_or_a_young_one_does(world: World, ledger: Ledger) -> None:
@@ -438,11 +470,13 @@ def test_an_issue_that_its_pull_request_no_longer_names_waits_for_that_review_fo
     assert (ledger.items()["a#1"][0], ledger.items()["a#2"][1], found["open_reviews"].value) == ("in progress", "a review", 1)
 
 
-@pytest.mark.parametrize("missing", ["push", "label", "label time", "verdict time"])
+@pytest.mark.parametrize("missing", ["push", "label", "label time", "verdict time", "repository"])
 def test_an_unknown_time_gives_a_made_up_wait(world: World, ledger: Ledger, missing: str) -> None:
     pull = asked(world, 1)
     if missing == "push":
         pull["head"] = {"sha": "unknown"}
+    elif missing == "repository":
+        pull["head"] = {"repo": {}}
     elif missing == "label":
         world.events[pull["node_id"]].clear()
     elif missing == "label time":
@@ -450,7 +484,7 @@ def test_an_unknown_time_gives_a_made_up_wait(world: World, ledger: Ledger, miss
     else:
         world.vote(pull, "APPROVED")
         world.votes["a", 1][0]["submitted_at"] = None
-    with pytest.raises((LookupError, ValueError), match="GitHub"):
+    with pytest.raises((LookupError, ValueError), match="GitHub|full_name"):
         ledger.run(settings=REVIEWED)
 
 
