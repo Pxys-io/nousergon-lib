@@ -511,6 +511,80 @@ def test_usage_refuses_half_a_backstop_pair(key: str) -> None:
         cfg.UsageSpec.model_validate(raw)
 
 
+def test_free_pct_refuses_a_model_whose_name_has_no_label() -> None:
+    with pytest.raises(ValidationError, match="free_pct names a model that labels does not"):
+        UsageSpec.model_validate({**meter_only_spec(), "free_pct": {"beta": 50}})
+
+
+@pytest.mark.parametrize("pct", [-1, 0, 95, 96, float("nan"), float("inf")])
+def test_free_pct_refuses_a_threshold_outside_the_open_range(pct: float) -> None:
+    with pytest.raises(ValidationError, match="free_pct must be above 0 and below cap_pct"):
+        UsageSpec.model_validate({**meter_only_spec(), "free_pct": {"alpha": pct}})
+
+
+@pytest.mark.parametrize("free_pct", [None, 50, {"alpha": "50"}, {"alpha": True}])
+def test_free_pct_refuses_malformed_settings(free_pct: object) -> None:
+    with pytest.raises(ValidationError, match="free_pct"):
+        UsageSpec.model_validate({**meter_only_spec(), "free_pct": free_pct})
+
+
+def free_share_chart(readings: dict[int, float | None], now_hour: float) -> tuple[list[float | None], object]:
+    spec = UsageSpec.model_validate({**meter_only_spec(), "free_pct": {"alpha": 50}})
+    start = datetime(2026, 3, 14, tzinfo=UTC)
+    resets = start + timedelta(hours=168)
+    now = start + timedelta(hours=now_hour)
+    measured = []
+    for hour, pct in readings.items():
+        at = start + timedelta(hours=hour)
+        measured.append(Reading("alpha", at, resets, pct, spec.cap_pct, "", at))
+    state = LedgerState()
+    collect_usage(state, lambda _: None, now, measured, spec)
+    [row] = usage_rows(state.weeks, now, spec)
+    return list(cast(dict[str, float | None], row["pace_pct"]).values()), row["pace_now_pct"]
+
+
+@pytest.mark.parametrize(
+    ("reached", "pct", "hourly", "current"),
+    [(24, 50, 77.14, 77.32), (72, 53, 66.15, 66.44)],
+    ids=["reached-at-hour-24", "reached-at-hour-72"],
+)
+def test_pace_spreads_the_remainder_from_the_first_hour_at_or_above_free_pct(
+    reached: int, pct: float, hourly: float, current: float
+) -> None:
+    pace, now_pace = free_share_chart({reached - 1: 49, reached: pct}, 100.5)
+    assert pace[:reached] == [None] * reached
+    assert pace[reached] == 50
+    assert pace[100] == hourly
+    assert now_pace == current
+
+
+def test_pace_stays_null_even_past_pace_hours_if_free_pct_was_never_reached() -> None:
+    pace, now_pace = free_share_chart({24: 49, 150: 49, 156: 49}, 156)
+    assert pace == [None] * 157
+    assert now_pace is None
+
+
+@pytest.mark.parametrize("reached", [24, 150, 156], ids=["before-pace-hours", "at-pace-hours", "after-pace-hours"])
+def test_pace_caps_from_pace_hours_but_never_before_the_threshold_reading(reached: int) -> None:
+    pace, now_pace = free_share_chart({reached: 50}, 160)
+    assert pace[:reached] == [None] * reached
+    assert pace[max(150, reached) :] == [95] * (161 - max(150, reached))
+    assert now_pace == 95
+
+
+def test_a_missing_hour_cannot_start_the_free_share_pace() -> None:
+    pace, now_pace = free_share_chart({22: 49, 24: None, 25: 51}, 25)
+    assert pace[22:26] == [None, None, None, 50]
+    assert now_pace == 50
+
+
+def test_a_drop_below_free_pct_does_not_restart_the_pace() -> None:
+    pace, now_pace = free_share_chart({24: 51, 50: 49, 72: 51}, 100)
+    assert pace[50] == 59.29
+    assert pace[72] == 67.14
+    assert now_pace == 77.14
+
+
 def test_a_label_repeated_by_the_fall_back_carries_its_zone_and_keeps_both_readings() -> None:
     """The night clocks fall back: two UTC hours share "Sun 11-01 01:00", and the second overwrote the first."""
     spec = UsageSpec(labels={"alpha": "Alpha"}, pace_hours=168, cap_pct=100, timezone="America/New_York")
@@ -629,6 +703,21 @@ def test_meter_only_config_produces_rows_from_the_meters(world: tuple[FakeS3, Fa
     assert run(lg)["usage"] == 2
     rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
     assert rows["alpha"]["meter_pct"] == 42.0
+
+
+def test_the_table_publishes_pace_gaps_only_for_the_models_with_free_share(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    for model in ("alpha", "beta"):
+        s3.add(BUCKET, f"{model}.json", plan_record(42.0))
+    lg = ledger(tmp, s3, db, usage={**meter_only_spec("alpha", "beta"), "free_pct": {"alpha": 50}})
+    assert run(lg)["errors"] == []
+    rows = {r["model"]: r for r in s3.json(lg.config.table_key)["usage"]}
+    assert set(rows["alpha"]["pace_pct"]) == set(rows["alpha"]["used_pct"])
+    assert set(rows["alpha"]["pace_pct"].values()) == {None}
+    assert rows["alpha"]["pace_now_pct"] is None
+    assert rows["beta"]["pace_pct"]["Sat 03-14 00:00"] == 0.0
+    assert rows["beta"]["pace_pct"]["Sun 03-15 00:00"] == 15.2
+    assert rows["beta"]["pace_now_pct"] == 91.22
 
 
 def weekly_window_record(
