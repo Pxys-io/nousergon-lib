@@ -30,16 +30,19 @@ of a push made with a workflow's own token until a person approves them. One tha
 is left to that person. A version whose pull request a person closed unmerged is not offered again.
 
 With ``--wait-minutes``, the same run checks the open proposals for files under ``merge`` after its normal
-work, then once a minute by the monotonic clock, with a final look at the deadline. It asks to merge only its
+work, then once a minute by the monotonic clock, with a final look due at the deadline. It asks to merge only its
 own green proposals at their exact commits and retries refused merges on the next look. It never starts a
-merge request after the deadline and stops early when there is nothing left to wait for. A proposal still
-waiting at the deadline fails with ``not_merged_in_time``, or ``pull_not_merged`` if a merge was refused on
-the final look. The default is not to wait; ``--dry-run`` never waits or writes.
+merge request after the deadline and stops early when there is nothing left to wait for. If a look runs past
+the deadline, it does not start another one or count a late read as a successful close. A proposal still
+waiting at the deadline fails with ``not_merged_in_time``, or ``pull_not_merged`` if its merge attempt
+is refused on the final look or returns a refusal past the deadline. The default is not to wait;
+``--dry-run`` never waits or writes.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
-reason code, never ``current``. Each processed product logs one JSON line, and waiting logs only changes in
-outcome. The exit status is 1 when any product failed.
+reason code, never ``current``. For files waited on, the age limit is reported only if waiting ends without a
+merge or another failure. Each processed product logs one JSON line, and waiting logs only changes in outcome.
+The exit status is 1 when any product failed.
 """
 
 from __future__ import annotations
@@ -386,9 +389,14 @@ class Follower:
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)
         result |= {"behind_hours": hours, "branch": branch}
         result["outcome"] = self.offer(config, deploy, newest, branch, now)
-        if result["outcome"] != "merged" and hours > self.settings.max_behind_hours:
-            return {**result, "outcome": "failed", "reason": "behind_too_long", "pull": result["outcome"]}
-        return result
+        return result if self.waiting and config in self.settings.merge else self.check_behind(result)
+
+    def check_behind(self, line: Json) -> Json:
+        hours = line.get("behind_hours")
+        if (line["outcome"] not in ("failed", "merged") and isinstance(hours, (int, float))
+                and hours > self.settings.max_behind_hours):
+            return {**line, "outcome": "failed", "reason": "behind_too_long", "pull": line["outcome"]}
+        return line
 
     def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str, now: datetime) -> str:
         """``declined``, ``pull_open``, ``merged``, ``opened`` or ``replaced``; in a dry run ``would_`` and the act.
@@ -586,20 +594,30 @@ def checked(action: Callable[[], Json]) -> Json:
         return {"outcome": "failed", "reason": failure_location(exc)}
 
 
-def wait_line(follower: Follower, config: str, previous: Json, deadline: float, *, last: bool) -> Json:
+def wait_line(follower: Follower, config: str, previous: Json, deadline: float) -> Json:
+    if follower.clock() > deadline:
+        raise Failed("not_merged_in_time")
     product = previous.get("product") or follower.load(config).product
     branch = f"{BRANCH_PREFIX}{product}"
+    started = follower.clock()
+    if started > deadline:
+        raise Failed("not_merged_in_time")
     try:
         outcome = follower.look(config, branch, deadline)
     except MergeRefused:
-        if last:
+        if started == deadline or follower.clock() > deadline:
             raise
         outcome = None
-    if outcome is None and last:
+    finished = follower.clock()
+    # A merge started in time counts, but a late read cannot tell us what was open at the deadline.
+    if outcome != "merged" and (finished > deadline or (outcome is None and started == deadline)):
         raise Failed("not_merged_in_time")
-    if outcome == "closed" and previous.get("pull", previous["outcome"]) not in ("opened", "replaced", "pull_open"):
+    if outcome == "closed" and previous["outcome"] not in ("opened", "replaced", "pull_open"):
         return previous
-    return {"product": product, "branch": branch, "outcome": outcome or "pull_open", "pending": outcome is None}
+    line: Json = {"product": product, "branch": branch, "outcome": outcome or "pull_open", "pending": outcome is None}
+    if "behind_hours" in previous:
+        line["behind_hours"] = previous["behind_hours"]
+    return line
 
 
 def wait(follower: Follower, run_id: str, pending: dict[str, Json]) -> bool:
@@ -607,13 +625,13 @@ def wait(follower: Follower, run_id: str, pending: dict[str, Json]) -> bool:
     deadline = start + follower.wait_minutes * SECONDS_PER_MINUTE
     failed = False
     while pending:
-        last = follower.clock() >= deadline
         for config, previous in tuple(pending.items()):
-            line = checked(partial(wait_line, follower, config, previous, deadline, last=last))
-            if not line.pop("pending", False):
-                del pending[config]
-            else:
+            line = checked(partial(wait_line, follower, config, previous, deadline))
+            if line.pop("pending", False):
                 pending[config] = line
+            else:
+                del pending[config]
+                line = follower.check_behind(line)
             if (line["outcome"], line.get("reason")) != (previous["outcome"], previous.get("reason")):
                 report(run_id, config, line)
             failed |= line["outcome"] == "failed"

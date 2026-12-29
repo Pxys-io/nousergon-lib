@@ -193,11 +193,14 @@ def lines(capsys) -> list[Json]:
     return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
 
 
-def test_a_proposal_opened_by_this_run_is_merged_when_its_checks_end(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("overdue", [False, True])
+def test_a_proposal_opened_by_this_run_is_merged_when_its_checks_end(tmp_path: Path, capsys, overdue: bool) -> None:
     github = FakeGitHub()
     asked: list[object] = []
     event = follower(tmp_path, github, asked, merge=CONFIG)
     clock = Clock(event, 5)
+    if overdue:
+        event.settings = event.settings.model_copy(update={"max_behind_hours": 1})
     pull = proposal("blocked", THIS)
 
     def opened(branch: str, title: str, body: str) -> bool:
@@ -218,8 +221,23 @@ def test_a_proposal_opened_by_this_run_is_merged_when_its_checks_end(tmp_path: P
     assert [line["outcome"] for line in lines(capsys)] == ["opened", "pull_open", "merged"]
 
 
+def test_an_overdue_pin_still_fails_if_somebody_elses_commit_ends_the_wait(tmp_path: Path, capsys) -> None:
+    github = proposal("clean", THIS, committer="someone")
+    asked: list[object] = []
+    event = follower(tmp_path, github, asked, merge=CONFIG)
+    event.settings = event.settings.model_copy(update={"max_behind_hours": 1})
+    clock = Clock(event, 5)
+
+    assert run(event, "test") == 1
+    initial, final = lines(capsys)
+    assert initial["outcome"] == "pull_open"
+    assert (final["outcome"], final["reason"]) == ("failed", "behind_too_long")
+    assert not clock.sleeps and not asked and not github.written
+
+
+@pytest.mark.parametrize("overrun", [0, 1])
 def test_one_that_stays_red_fails_the_run_at_the_deadline_and_the_others_are_merged(
-        tmp_path: Path, capsys, monkeypatch) -> None:
+        tmp_path: Path, capsys, monkeypatch, overrun: int) -> None:
     red, green = proposal("blocked", THIS), proposal("blocked", THIS, number=6)
     asked: list[object] = []
     event = follower(tmp_path, red, asked, merge=CONFIG)
@@ -229,10 +247,15 @@ def test_one_that_stays_red_fails_the_run_at_the_deadline_and_the_others_are_mer
     configs = (*CONFIG, other)
     event.settings = Settings(agent_pr_function=OPENER, follow=configs, merge=configs)
     get_red = red.get
+    other_looks: list[float] = []
 
     def get(path: str) -> object:
         if path.endswith(":release-follow/other") or path.endswith("/pulls/6"):
+            if "/pulls?state=open" in path:
+                other_looks.append(clock.seconds)
             return green.get(path)
+        if path.endswith("/pulls/5") and clock.seconds == 120:
+            clock.seconds += overrun
         return get_red(path)
 
     def sleep(seconds: float) -> None:
@@ -244,10 +267,12 @@ def test_one_that_stays_red_fails_the_run_at_the_deadline_and_the_others_are_mer
     event.sleep = sleep
     assert run(event, "test") == 1
     assert clock.sleeps == [60, 60]
-    assert asked == [(6, HEAD)]
+    assert other_looks == ([0, 60] if overrun else [0, 60, 120])
+    assert asked == ([] if overrun else [(6, HEAD)])
     assert [(line["config"], line["outcome"], line.get("reason")) for line in lines(capsys)] == [
         (CONFIG[0], "pull_open", None), (other, "pull_open", None),
-        (CONFIG[0], "failed", "not_merged_in_time"), (other, "merged", None),
+        (CONFIG[0], "failed", "not_merged_in_time"),
+        (other, "failed", "not_merged_in_time") if overrun else (other, "merged", None),
     ]
 
 
@@ -296,6 +321,36 @@ def test_the_last_look_is_at_the_deadline(tmp_path: Path, capsys, monkeypatch, o
     assert looks == [0, 60, 90] and clock.sleeps == [60, 30]
     assert asked == ([] if overrun else [(5, HEAD)])
     assert lines(capsys)[-1]["outcome"] == ("failed" if overrun else "merged")
+
+
+@pytest.mark.parametrize("closed_during_read", [False, True])
+def test_a_slow_look_cannot_turn_a_deadline_failure_into_a_closed_success(
+        tmp_path: Path, capsys, monkeypatch, closed_during_read: bool) -> None:
+    github = proposal("blocked", THIS)
+    asked: list[object] = []
+    event = follower(tmp_path, github, asked, merge=CONFIG)
+    clock = Clock(event, 1.5)
+    get = github.get
+    looks: list[float] = []
+
+    def read(path: str) -> object:
+        if "/pulls?state=open" in path:
+            looks.append(clock.seconds)
+            if clock.seconds > 90:
+                github.pulls = ()  # closed after the deadline, before a late look could observe it
+        if path.endswith("/pulls/5") and clock.seconds == 60:
+            clock.seconds = 91
+            if closed_during_read:
+                github.pull["state"] = "closed"
+        return get(path)
+
+    monkeypatch.setattr(github, "get", read)
+    assert run(event, "test") == 1
+    assert looks == [0, 60] and clock.sleeps == [60]
+    assert not asked and not github.written
+    initial, final = lines(capsys)
+    assert initial["outcome"] == "pull_open"
+    assert (final["outcome"], final["reason"]) == ("failed", "not_merged_in_time")
 
 
 def test_somebody_elses_commit_is_not_waited_for(tmp_path: Path, capsys) -> None:
