@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
@@ -102,3 +103,33 @@ def published_balance(source: PublishedBalanceSource, fetch: Callable[[str], byt
     if when is None or when.tzinfo is None:
         raise SpendError(f"{source.at_field} is not a time with its offset")
     return dollars, when.astimezone(timezone.utc)
+
+
+def router_export(content: bytes, fallback_at: datetime | None = None) -> tuple[datetime, list[dict[str, object]]]:
+    """The router spend export's own time and its records. Anything else than a gzipped JSON object with a
+    ``spend_records`` list is an error, never zero records."""
+    try:
+        found: object = json.loads(gzip.decompress(content))
+    except Exception as exc:  # noqa: BLE001 - malformed gzip or JSON is a safe refusal, not an input echo
+        raise SpendError("the router spend export could not be read") from exc
+    if not isinstance(found, dict):
+        raise SpendError("the router spend export is not a JSON object")
+    fields = cast("dict[str, object]", found)
+    raw_at = fields.get("exported_at")
+    if raw_at is not None:
+        # fromisoformat folds an offset such as +00:60 into +01:00, so the offset's form is checked first.
+        try:
+            parsed = datetime.fromisoformat(raw_at) if isinstance(raw_at, str) and _OFFSET.search(raw_at) else None
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.tzinfo is None:
+            raise SpendError("exported_at is not a time with its offset")
+        at = parsed.astimezone(timezone.utc)
+    elif fallback_at is not None:
+        at = fallback_at.astimezone(timezone.utc)
+    else:
+        raise SpendError("the router spend export has no exported_at")
+    raw_records = fields.get("spend_records")
+    if not isinstance(raw_records, list):
+        raise SpendError("the router spend export has no spend_records list")
+    return at, [cast(dict[str, object], item) for item in cast(list[object], raw_records) if isinstance(item, dict)]
