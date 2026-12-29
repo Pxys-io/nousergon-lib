@@ -64,7 +64,7 @@ from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Final, Protocol, cast
+from typing import Annotated, Final, Protocol, cast, overload
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -370,9 +370,9 @@ class Follower:
             raise Failed("config_unreadable") from None
 
     def follow(self, config: str) -> Json:
-        return self._follow(config)[0]
+        return self.follow_product(config)[0]
 
-    def _follow(self, config: str) -> tuple[Json, bool, bool]:
+    def follow_product(self, config: str) -> tuple[Json, bool, bool]:
         """The product's line, whether it has an open own proposal to wait for, and whether a merge was just
         refused while waiting."""
         deploy = self.load(config)
@@ -522,6 +522,12 @@ class Follower:
         signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
         return count == 1 and verified and signed_by == ["github-actions[bot]", "web-flow"]
 
+    @overload
+    def merge(self, pull: Json, head: str, *, deadline: None = None, final: bool = False,
+              began: float = 0.0) -> str: ...
+    @overload
+    def merge(self, pull: Json, head: str, *, deadline: float, final: bool = False,
+              began: float = 0.0) -> str | None: ...
     def merge(self, pull: Json, head: str, *, deadline: float | None = None, final: bool = False,
               began: float = 0.0) -> str | None:
         if self.dry_run:
@@ -671,7 +677,7 @@ def wait(follower: Follower, run_id: str, pending: dict[str, Waiting]) -> bool:
         for config, entry in tuple(pending.items()):
             if follower.clock() > deadline and (not final or batch_started <= deadline):
                 del pending[config]
-                line = {"outcome": "failed", "reason": "not_merged_in_time"}
+                line: Json = {"outcome": "failed", "reason": "not_merged_in_time"}
                 if (line["outcome"], line["reason"]) != (entry.line["outcome"], entry.line.get("reason")):
                     report(run_id, config, line)
                 failed = True
@@ -706,12 +712,15 @@ def run(follower: Follower, run_id: str) -> int:
     failed = False
     pending: dict[str, Waiting] = {}
     for config in follower.settings.follow:
+        line: Json
         try:
-            line, waitable, just_refused = follower._follow(config)
+            line, waitable, just_refused = follower.follow_product(config)
         except Failed as stop:
-            line, waitable, just_refused = {"outcome": "failed", "reason": stop.reason}, False, False
+            line = cast(Json, {"outcome": "failed", "reason": stop.reason})
+            waitable, just_refused = False, False
         except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or a token; the location is enough
-            line, waitable, just_refused = {"outcome": "failed", "reason": failure_location(exc)}, False, False
+            line = cast(Json, {"outcome": "failed", "reason": failure_location(exc)})
+            waitable, just_refused = False, False
         failed |= line["outcome"] == "failed"
         report(run_id, config, line)
         if follower.waiting and waitable:
