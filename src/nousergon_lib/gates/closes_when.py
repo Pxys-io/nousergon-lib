@@ -8,7 +8,6 @@ Client protocols describe only the boto3 operations this reader needs.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,10 +15,8 @@ from typing import Protocol, cast
 
 from nousergon_lib import github_http
 from nousergon_lib.fleet_check_result import (
-    SCHEMA_VERSION,
-    STATUS_ATTENTION,
-    STATUS_ERROR,
     STATUS_OK,
+    decode_record,
     failure_location,
     key_for,
 )
@@ -163,19 +160,7 @@ def parse(body: str) -> list[Condition] | None:
 def read_latest(check_id: str, *, s3: object, bucket: str) -> dict[str, object]:
     """Read a trusted check envelope; S3 errors propagate and invalid envelopes raise ValueError."""
     body = cast(_S3, s3).get_object(Bucket=bucket, Key=key_for(check_id))["Body"].read()
-    decoded: object = json.loads(body)
-    if not isinstance(decoded, dict):
-        raise ValueError("check record is not an object")
-    record = cast("dict[str, object]", decoded)
-    if record.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError("unsupported check schema")
-    if record.get("check_id") != check_id:
-        raise ValueError("record names another check")
-    if record.get("status") not in (STATUS_OK, STATUS_ATTENTION, STATUS_ERROR):
-        raise ValueError("invalid check status")
-    if not isinstance(record.get("ran_at"), str):
-        raise ValueError("record has no ran_at string")
-    return record
+    return decode_record(body, check_id)
 
 
 def _alarm(cond: Condition, reads: _Reads) -> _Outcome:

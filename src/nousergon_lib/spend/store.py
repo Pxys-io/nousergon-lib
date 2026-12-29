@@ -8,6 +8,8 @@ from typing import Protocol, TypedDict, cast
 import boto3  # pyright: ignore[reportMissingTypeStubs]
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 
+from nousergon_lib import rehearsal
+from nousergon_lib.fleet_check_result import decode_record, key_for
 from nousergon_lib.spend.models import Document, SpendConfig, SpendError
 from nousergon_lib.spend.values import code as _code
 
@@ -37,9 +39,11 @@ class DocumentStore:
 
     def __init__(self, config: SpendConfig, client: S3Client | None = None) -> None:
         self._check_id = config.check_id
+        self._checks_bucket = config.checks_bucket
         self._bucket, _, self._prefix = config.document.removeprefix("s3://").partition("/")
         self._client = client or cast(S3Client, boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
         self._condition: dict[str, str] | None = None
+        self.check_condition: dict[str, str] | None = {}
 
     def _read(self, period: str) -> tuple[Document, str] | None:
         try:
@@ -63,6 +67,21 @@ class DocumentStore:
         self._condition = {"IfMatch": current[1]} if current else {"IfNoneMatch": "*"}
         found = current or previous
         return found[0] if found else None
+
+    def read_check(self) -> dict[str, object] | None:
+        """Read the receipt and fence the next publish against that exact version."""
+        self.check_condition = None
+        key = rehearsal.namespaced_key(key_for(self._check_id), rehearsal.rehearsal_token())
+        try:
+            found = self._client.get_object(Bucket=self._checks_bucket, Key=key)
+        except ClientError as exc:
+            if _code(exc) != "NoSuchKey":
+                raise
+            self.check_condition = {"IfNoneMatch": "*"}
+            return None
+        record = decode_record(found["Body"].read(), self._check_id)
+        self.check_condition = {"IfMatch": found["ETag"]}
+        return record
 
     def fetch(self, uri: str) -> bytes:
         """The bytes of another job's object, such as a published balance, with this store's client."""

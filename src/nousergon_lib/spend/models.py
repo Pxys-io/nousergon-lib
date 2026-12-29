@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timezone
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -36,6 +37,8 @@ class DeepInfraSource(_Model):
     budget_usd: Positive
     #: Percentages of the budget. Each is reported once a month, when month-to-date spend passes it.
     alert_at_percent: Annotated[list[Positive], Field(min_length=1)]
+    #: Dollars spent since the day's first UTC reading (since midnight on the first of the month).
+    daily_alert_usd: Positive | None = None
     #: While a line cannot be read, its last good reading stands for this long. Then it is unknown.
     max_unread_hours: Annotated[float, Field(gt=0, le=72)]
     #: Full name of the SSM parameter that holds the API key. The key needs the billing:read scope.
@@ -220,6 +223,57 @@ class Row(_Model):
     reported_percent: Usd
 
 
+class DailyWarning(_Model):
+    """A crossing saved with the threshold in effect when it happened."""
+
+    day: date
+    spent_usd: Positive
+    threshold_usd: Positive
+
+    @model_validator(mode="after")
+    def _crossed(self) -> Self:
+        if self.spent_usd < self.threshold_usd:
+            raise ValueError("daily spend did not reach its threshold")
+        return self
+
+
+class DailyRow(Row):
+    """The daily fields are one unit; a legacy row has none of them."""
+
+    day: date
+    day_start_mtd_usd: Usd
+    daily_reported: bool
+    daily_pending: list[DailyWarning]
+
+    @model_validator(mode="after")
+    def _daily_state(self) -> Self:
+        last = self.last_read
+        if (
+            last is None
+            or self.day != last.at.astimezone(timezone.utc).date()
+            or self.day_start_mtd_usd > last.mtd_cost_usd
+            or (self.day.day == 1 and self.day_start_mtd_usd != 0)
+        ):
+            raise ValueError("daily baseline does not match the last reading")
+        if (self.status == "ok" and self.mtd_cost_usd != last.mtd_cost_usd) or (
+            self.status == "error" and self.mtd_cost_usd is not None
+        ):
+            raise ValueError("daily state does not match the reading status")
+        if any(warning.day == self.day and warning.spent_usd > float(self.daily_spend)
+               for warning in self.daily_pending):
+            raise ValueError("the daily crossing is above the last reading")
+        days = [warning.day for warning in self.daily_pending]
+        if days != sorted(set(days)) or any(day > self.day for day in days) or (self.daily_reported and self.day in days):
+            raise ValueError("pending daily warnings contradict the row's day or reported flag")
+        return self
+
+    @property
+    def daily_spend(self) -> Decimal:
+        if self.last_read is None:
+            raise SpendError("daily state has no last reading")
+        return Decimal(str(self.last_read.mtd_cost_usd)) - Decimal(str(self.day_start_mtd_usd))
+
+
 class BalanceReading(_Model):
     at: AwareDatetime
     #: Dollars ready to spend. Negative when the account owes.
@@ -246,5 +300,17 @@ class Document(_Model):
     as_of: AwareDatetime
     check_id: str
     run_id: str
-    providers: list[Row]
+    providers: list[DailyRow | Row]
     balances: list[BalanceRow] = []
+
+    @model_validator(mode="after")
+    def _provider_rows(self) -> Self:
+        if len({row.key for row in self.providers}) != len(self.providers):
+            raise ValueError("a provider row appears twice")
+        for row in self.providers:
+            if isinstance(row, DailyRow) and (
+                (row.last_read is not None and row.last_read.at > self.as_of)
+                or (row.status == "ok" and row.day != self.as_of.astimezone(timezone.utc).date())
+            ):
+                raise ValueError("daily state does not match the document time")
+        return self
