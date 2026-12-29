@@ -348,7 +348,7 @@ def _repeated(
         root = Path(temporary).resolve()
         for number, (name, _, text) in enumerate(sources):
             filled = "".join(f"{line}\n" for line in text.split("\n") if line.strip())
-            (root / f"{number:09}.{_FORMATS[name.rpartition(".")[2]]}").write_text(filled, encoding="utf-8")
+            (root / f"{number:09}.{_FORMATS[name.rpartition('.')[2]]}").write_text(filled, encoding="utf-8")
         formats = ["--formats-exts", "ini:ini;hcl:hcl;yaml:yaml;json:json"]
         _run(["jscpd", *options, *sizes, *formats, "--output", str(scratch), str(root)], scratch)
     held: dict[tuple[str, int], tuple[str, str]] = {}
