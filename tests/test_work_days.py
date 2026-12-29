@@ -342,3 +342,17 @@ def test_a_plan_row_with_only_unknown_cost_sessions_makes_the_day_unknown(db: Co
         row("2026-12-24", model="plan-model", sessions=1, tokens_in=500, tokens_out=0),
         row("2026-12-24", model="plan-model", role="reviewer", unknown_cost_sessions=1)]})})
     assert [paid for *_, paid, _ in table(db)] == [None, None]
+
+
+def test_a_corrected_list_price_reaches_every_stored_row(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-20", sessions=1, tokens_in=1_000_000, tokens_out=0)]})})
+    dearer = settings(api_prices={"model-a": [{"from": "2026-01-01", "input": "3", "cached": "0.10", "output": "10"}]})
+    store(db, dearer, {"shipru": []})
+    assert [api for *_, api in table(db)] == [pytest.approx(Decimal(3))]
+
+
+def test_unknown_cost_sessions_count_as_without_api_usd_when_sessions_are_unknown(db: Connection) -> None:
+    store(db, settings(), {"shipru": rows({"days": [row("2026-12-24", unknown_cost_sessions=2)]})})
+    with db, db.cursor() as cursor:
+        cursor.execute("SELECT sessions_without_api_usd FROM console.work_period")
+        assert cursor.fetchone() == (2,)

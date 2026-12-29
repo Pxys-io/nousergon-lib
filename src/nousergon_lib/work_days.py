@@ -15,8 +15,9 @@ What is added to each row, from the settings and never from code:
 
 - ``payment``: ``plan`` when the model starts with one of the ``plans``, else ``api``.
 - ``paid_usd``: for ``api``, the source's own cost. For ``plan``, the plan's price for that day (its monthly price
-  over the days of the month) times the row's share of that plan's tokens on that day, across all sources. So it is
-  worked out again for a whole date each time any source loads that date.
+  over the days of the month) times the row's share of that plan's tokens on that day, across all sources.
+- ``api_usd``, ``payment`` and ``paid_usd`` are worked out again for every stored row on each run, so a corrected
+  setting reaches every date, whichever source listed it.
 - ``api_usd``: the same tokens at the model's list price in force on that day (``api_prices``, longest prefix of the
   model's name). Null when the model has no price or its tokens are unknown, never 0. A ``tokens_cached`` that is
   unknown counts as 0 here, so the figure is the most it could be.
@@ -97,7 +98,7 @@ VIEW = """CREATE OR REPLACE VIEW {schema}.work_period AS SELECT
     {counts}, paid_usd, api_usd,
     CASE WHEN paid_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0)
          WHEN payment = 'api' THEN coalesce(unknown_cost_sessions, 0) ELSE 0 END AS sessions_without_paid_usd,
-    CASE WHEN api_usd IS NULL THEN coalesce(sessions, 0) ELSE 0 END
+    CASE WHEN api_usd IS NULL THEN coalesce(sessions, unknown_cost_sessions, 0) ELSE 0 END
         AS sessions_without_api_usd
 FROM {schema}.work_day"""
 
@@ -113,7 +114,7 @@ PLAN_SHARE = """WITH t AS (
                    AND NOT (tokens_in IS NULL AND tokens_out IS NULL
                             AND coalesce(sessions, unknown_cost_sessions, 0) = 0))
                OVER (PARTITION BY date, plan) AS unknown_tokens
-    FROM {schema}.work_day WHERE payment = 'plan' AND date = ANY(%s))
+    FROM {schema}.work_day WHERE payment = 'plan')
 UPDATE {schema}.work_day w
 SET paid_usd = CASE WHEN t.tokens IS NOT NULL AND NOT t.unknown_tokens AND t.plan_tokens > 0
                     THEN w.plan_day_usd * t.tokens / t.plan_tokens END
@@ -131,18 +132,23 @@ KEPT = "SELECT DISTINCT date FROM {schema}.work_day WHERE source = %s AND NOT da
 MISSING = """SELECT d::date FROM generate_series(
     (SELECT min(date) FROM {schema}.work_source_date WHERE source = %s), %s::date, interval '1 day') d
 WHERE NOT d::date = ANY(%s) ORDER BY 1"""
-MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day WHERE date = ANY(%s)"
+MODELS = "SELECT DISTINCT model, date FROM {schema}.work_day"
 #: Every date a source has covered, rows or not, so the missing range keeps its start when a source drops a date.
 COVERED = """CREATE TABLE IF NOT EXISTS {schema}.work_source_date (
     source text NOT NULL, date date NOT NULL, PRIMARY KEY (source, date))"""
 COVER = "INSERT INTO {schema}.work_source_date (source, date) SELECT %s, unnest(%s::date[]) ON CONFLICT DO NOTHING"
 #: A row's payment as the settings now give it. One that is paid by API is paid its own cost.
-PAYMENT = """UPDATE {schema}.work_day SET payment = %(payment)s, plan = %(plan)s,
-    plan_day_usd = CASE WHEN %(payment)s = 'api' THEN NULL ELSE plan_day_usd END,
-    paid_usd = CASE WHEN %(payment)s = 'api' THEN cost_microusd / 1000000.0 ELSE paid_usd END
-WHERE model = %(model)s AND date = ANY(%(dates)s) AND (payment, plan) IS DISTINCT FROM (%(payment)s, %(plan)s)"""
-#: The day's price of one plan, the same for every row of it on that date.
-PLAN_PRICE = "UPDATE {schema}.work_day SET plan_day_usd = %s WHERE payment = 'plan' AND plan = %s AND date = %s"
+#: Each model's payment, plan and list price on each date, from the settings, for every stored row: a price or plan
+#: added or corrected later reaches the rows of every date, whichever source listed them and whether or not one does now.
+PRICES = """UPDATE {schema}.work_day w SET payment = p.payment, plan = p.plan,
+    plan_day_usd = p.plan_day_usd,
+    paid_usd = CASE WHEN p.payment = 'api' THEN w.cost_microusd / 1000000.0 ELSE w.paid_usd END,
+    api_usd = CASE WHEN p.input IS NOT NULL AND w.tokens_in IS NOT NULL AND w.tokens_out IS NOT NULL THEN
+        ((w.tokens_in - least(coalesce(w.tokens_cached, 0), w.tokens_in)) * p.input
+         + least(coalesce(w.tokens_cached, 0), w.tokens_in) * p.cached + w.tokens_out * p.output) / 1000000.0 END
+FROM unnest(%s::text[], %s::date[], %s::text[], %s::text[], %s::numeric[], %s::numeric[], %s::numeric[], %s::numeric[])
+    AS p(model, date, payment, plan, plan_day_usd, input, cached, output)
+WHERE w.model = p.model AND w.date = p.date"""
 
 
 class ApiPrice(BaseModel):
@@ -425,12 +431,10 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
     cursor.execute(VIEW.format(schema=schema, counts=", ".join(COUNTS)))
     cursor.execute(COVERED.format(schema=schema))
     insert = INSERT.format(schema=schema)
-    touched: set[date] = set()
     listed: dict[str, list[date]] = {}
     result = Stored()
     for name, rows in loaded.items():
         dates = listed[name] = sorted({row.key[1] for row in rows})
-        touched.update(dates)
         cursor.execute(COVER.format(schema=schema), (name, dates))
         cursor.execute(DELETE.format(schema=schema), (name, dates))
         for row in rows:
@@ -438,18 +442,21 @@ def store(cursor: Cursor, settings: Settings, loaded: Mapping[str, Sequence[Row]
                                     row.plan_day_usd, row.paid_usd, row.api_usd, now))
         cursor.execute(KEPT.format(schema=schema), (name, dates))
         result.kept[name] = [cast("date", found) for (found,) in cursor.fetchall()]
-    # Rows kept from earlier runs follow the settings too: a model moved onto a plan, off one or between two.
-    cursor.execute(MODELS.format(schema=schema), (sorted(touched),))
+    # Every stored row follows the settings: a model moved onto a plan, off one or between two, or a price corrected.
+    cursor.execute(MODELS.format(schema=schema))
+    columns: list[list[object]] = [[] for _ in range(8)]
     for model, day in cursor.fetchall():
-        plan = plan_for(settings, cast("str", model), cast("date", day))
-        cursor.execute(PAYMENT.format(schema=schema), {"payment": "plan" if plan else "api",
-                                                       "plan": plan.name if plan else NONE, "model": model,
-                                                       "dates": [day]})
-    plans = {plan.name: plan for plan in settings.plans.values()}
-    for day in sorted(touched):
-        for plan in plans.values():
-            cursor.execute(PLAN_PRICE.format(schema=schema), (plan_day_usd(plan, day), plan.name, day))
-    cursor.execute(PLAN_SHARE.format(schema=schema), (sorted(touched),))
+        model, day = cast("str", model), cast("date", day)
+        plan = plan_for(settings, model, day)
+        price = _longest_prefix({prefix: found for prefix, prices in settings.api_prices.items()
+                                 if (found := _in_force(prices, day)) is not None}, model)
+        for column, value in zip(columns, (model, day, "plan" if plan else "api", plan.name if plan else NONE,
+                                           plan_day_usd(plan, day) if plan else None,
+                                           price.input if price else None, price.cached if price else None,
+                                           price.output if price else None), strict=True):
+            column.append(value)
+    cursor.execute(PRICES.format(schema=schema), columns)
+    cursor.execute(PLAN_SHARE.format(schema=schema))
     for source in settings.sources:
         if not source.daily:
             continue
