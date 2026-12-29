@@ -100,8 +100,6 @@ class Measurement(BaseModel):
     #: For an ``attention``: a person must act on it now, or no reader of the records can tell anyone. The run then
     #: exits with :data:`PAGING_EXIT`, so its unit fails and the alarm on failed units goes out.
     pages: bool = False
-    #: An event to report only in a complete verdict. It stays pending when another measurement fails.
-    complete_only: bool = False
 
     @field_validator("value")
     @classmethod
@@ -183,11 +181,8 @@ def derive(
     refused, unknown, attention, healthy, standing = _judge(measured, expected, started, ended)
     conditions = {item.key: item.condition for item in standing if item.state == "attention" and item.condition}
     declared = frozenset(expected)
-    status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
-    if status == STATUS_ERROR:
-        withheld = {item.key for item in standing if item.complete_only}
-        attention = [(key, detail) for key, detail in attention if key not in withheld]
     problems = refused + unknown + attention
+    status = STATUS_ERROR if refused or unknown else STATUS_ATTENTION if attention else STATUS_OK
     details = "; ".join(f"{key}: {detail}" for key, detail in problems + healthy)
     summary = f"{len(healthy)} of {len(declared)} ok. {details}"
     if len(summary) > SUMMARY_LIMIT:
@@ -301,7 +296,6 @@ def run_check(
     grace_minutes: int,
     publish: bool = False,
     on_published: Callable[[], None] | None = None,
-    publish_condition: Callable[[], Mapping[str, str] | None] | None = None,
 ) -> int:
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
@@ -318,8 +312,7 @@ def run_check(
     Without ``publish`` this is a dry run: the record is printed and nothing is written. Only the
     scheduled unit should publish. Run each check id from one systemd unit, so that a second start
     joins the run in progress. The record is written with one plain put, so two processes that
-    publish the same check id at once are not supported unless the caller supplies ``publish_condition``.
-    That callback gives the S3 precondition for replacing the record and can refuse to publish by raising.
+    publish the same check id at once are not supported: the last one to finish wins.
 
     A measurement's ``value`` is published as the record's one day row (:func:`day_row`). The row is
     what the console loader reads; a component declares which keys it shows under ``metrics`` in its
@@ -370,9 +363,7 @@ def run_check(
             if row is not None:
                 envelope["rows"] = [row]
             if publish:
-                condition = publish_condition() if publish_condition is not None else None
-                uri = emit(envelope, bucket=bucket, condition=condition) if condition else emit(envelope, bucket=bucket)
-                outcome = "failed" if uri is None else "published"
+                outcome = "failed" if emit(envelope, bucket=bucket) is None else "published"
                 if outcome == "published" and status != STATUS_ERROR and on_published is not None:
                     try:
                         on_published()

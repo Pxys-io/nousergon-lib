@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import cast
 from unittest.mock import patch
 
 import boto3
@@ -18,7 +17,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from moto import mock_aws
 
-from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV, emit
+from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
 from nousergon_lib.run_check import PAGING_EXIT, derive
 from nousergon_lib.spend import monitor
 from nousergon_lib.spend.meters import DEEPINFRA_USAGE_URL
@@ -292,192 +291,6 @@ def test_the_command_reads_the_key_by_its_full_name_and_publishes_only_when_told
     assert json.loads(record["Body"].read())["status"] == "ok"
 
 
-class DailyRuns:
-    def __init__(self, world: World, monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
-        self.world, self.path = world, path
-        self.now = NOW
-        self.configure()
-        monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
-        monkeypatch.setattr(monitor, "ssm_secret", lambda name, region: f"value-of-{name}")
-        from nousergon_lib import run_check
-
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return self.now.astimezone(tz)
-
-        monkeypatch.setattr(monitor, "datetime", Clock)
-        monkeypatch.setattr(run_check, "datetime", Clock)
-
-    def configure(self, threshold: float | None = 10) -> None:
-        self.path.write_text(json.dumps({**CONFIG, "sources": [
-            line("models", budget_usd=100, daily_alert_usd=threshold), line("images", max_unread_hours=0.5),
-        ]}))
-
-    def run(self, now: datetime, **cents: object) -> int:
-        self.now = now
-        self.world.bill(now, **cents)
-        return monitor.main(["--config", str(self.path), "--publish"])
-
-    def record(self) -> dict:
-        return json.loads(self.world.s3.get_object(
-            Bucket="example-bucket", Key="ops/checks/example-spend/latest.json",
-        )["Body"].read())
-
-    def daily(self) -> list[str]:
-        return [finding["detail"] for finding in self.record()["findings"] if finding["key"] == "daily:models"]
-
-    def row(self, period: str = "2031-12") -> dict:
-        return json.loads(self.world.raw(period))["providers"][0]
-
-
-@pytest.fixture
-def daily(world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> DailyRuns:
-    return DailyRuns(world, monkeypatch, tmp_path / "daily.yaml")
-
-
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("fail_first_put", [False, True])
-def test_failed_write_does_not_move_the_first_daily_reading(
-    daily: DailyRuns, existing: bool, fail_first_put: bool,
-) -> None:
-    if existing:
-        assert daily.run(NOW - timedelta(days=1), models=3500) == 0
-    real = BaseClient._make_api_call
-    failed = False
-
-    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
-        nonlocal failed
-        if operation == "PutObject" and not failed and (fail_first_put or params["Key"] == "spend/2031-12.json"):
-            failed = True
-            raise ClientError({"Error": {"Code": "SlowDown"}}, operation)
-        return real(client, operation, params)
-
-    with patch.object(BaseClient, "_make_api_call", call):
-        assert daily.run(NOW, models=4000) == 1
-    assert daily.record()["status"] == "error"
-    assert daily.run(NOW + HOUR, models=5000) == PAGING_EXIT
-    assert daily.row()["day_start_mtd_usd"] == 40
-    assert daily.daily() == ["Models: $10.00 spent today (UTC), over the $10.00 daily warning"]
-    assert daily.run(NOW + 2 * HOUR, models=5100) == 0
-
-
-def test_a_dry_run_cannot_set_the_daily_baseline(daily: DailyRuns) -> None:
-    daily.world.bill(NOW, models=4000)
-    assert monitor.main(["--config", str(daily.path)]) == 1
-    assert "Contents" not in daily.world.s3.list_objects_v2(Bucket="example-bucket")
-    assert daily.run(NOW + HOUR, models=5000) == 0
-    assert daily.row()["day_start_mtd_usd"] == 50
-
-
-def test_a_damaged_first_reading_cannot_be_replaced_with_a_later_baseline(daily: DailyRuns) -> None:
-    key = "spend/daily/example-spend/2031-12-14/models.json"
-    daily.world.s3.put_object(Bucket="example-bucket", Key=key, Body=b"{}")
-    assert daily.run(NOW, models=5000) == 1
-    assert daily.daily() == ["Models: today's spend is unknown"]
-    assert daily.world.s3.get_object(Bucket="example-bucket", Key=key)["Body"].read() == b"{}"
-
-
-def test_legacy_document_error_is_published_without_read_access_to_latest(daily: DailyRuns) -> None:
-    daily.path.write_text(json.dumps(CONFIG))
-    assert daily.run(NOW) == 0
-    real = BaseClient._make_api_call
-    reads = []
-
-    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
-        if operation == "GetObject":
-            reads.append(params["Key"])
-            raise ClientError({"Error": {"Code": "AccessDenied"}}, operation)
-        return real(client, operation, params)
-
-    with patch.object(BaseClient, "_make_api_call", call):
-        assert daily.run(NOW + HOUR) == 1
-    assert reads == ["spend/2031-12.json"]
-    assert daily.record()["status"] == "error"
-    assert any(finding["key"] == "document" for finding in daily.record()["findings"])
-
-
-@pytest.mark.parametrize("baseline", [4000, 5402])
-def test_daily_threshold_fires_at_the_exact_cent_once_and_restarts_at_utc_rollover(
-    daily: DailyRuns, baseline: int,
-) -> None:
-    assert daily.run(NOW, models=baseline) == 0
-    assert daily.row()["day_start_mtd_usd"] == baseline / 100
-    assert daily.run(NOW + HOUR, models=baseline + 999) == 0
-    assert daily.run(NOW + 2 * HOUR, models=baseline + 1000) == PAGING_EXIT
-    assert daily.daily() == ["Models: $10.00 spent today (UTC), over the $10.00 daily warning"]
-    assert daily.run(NOW + 3 * HOUR, models=baseline + 2100) == 0
-    assert daily.row()["daily_reported"] is True
-    tomorrow = NOW + timedelta(days=1)
-    assert daily.run(tomorrow, models=baseline + 2200) == 0
-    assert daily.row()["day_start_mtd_usd"] == (baseline + 2200) / 100
-    assert daily.run(tomorrow + HOUR, models=baseline + 3200) == PAGING_EXIT
-    if baseline == 5402:
-        assert any("$86.02 of $100.00" in finding["detail"] and "It passed 80%" in finding["detail"]
-                   for finding in daily.record()["findings"])
-
-
-def test_first_of_month_does_not_treat_a_spike_before_the_first_read_as_baseline(daily: DailyRuns) -> None:
-    january = datetime(2032, 1, 1, 1, tzinfo=timezone.utc)
-    assert daily.run(january, models=1200) == PAGING_EXIT
-    assert daily.row("2032-01")["day_start_mtd_usd"] == 0
-    assert daily.daily() == ["Models: $12.00 spent today (UTC), over the $10.00 daily warning"]
-
-
-def test_failed_daily_read_is_unknown_without_losing_baseline_or_monthly_finding(daily: DailyRuns) -> None:
-    assert daily.run(NOW, models=7000) == 0
-    # The error on the other line is published, but it cannot be a receipt for this crossing.
-    assert daily.run(NOW + HOUR, models=8100, images=None) == 1
-    assert not daily.daily()
-    assert daily.run(NOW + 2 * HOUR, models=None) == 1
-    assert daily.daily() == ["Models: today's spend is unknown"]
-    assert not any("daily:models" in row for row in daily.record().get("rows", []))
-    assert any("$81.00 of $100.00" in finding["detail"] and "It passed 80%" in finding["detail"]
-               for finding in daily.record()["findings"])
-    assert daily.row()["day_start_mtd_usd"] == 70
-    assert daily.run(NOW + 3 * HOUR, models=8200) == PAGING_EXIT
-    assert daily.daily() == ["Models: $11.00 spent today (UTC), over the $10.00 daily warning"]
-
-
-def test_reenabling_daily_alert_does_not_repeat_a_published_warning(daily: DailyRuns) -> None:
-    assert daily.run(NOW, models=4000) == 0
-    assert daily.run(NOW + HOUR, models=5000) == PAGING_EXIT
-    daily.configure(None)
-    assert daily.run(NOW + 2 * HOUR, models=5100) == 0
-    daily.configure()
-    assert daily.run(NOW + 3 * HOUR, models=5200) == 0
-    assert daily.row()["daily_reported"] is True
-
-
-@pytest.mark.parametrize("damage", ["partial", "bad date", "future", "high baseline", "duplicate", "missing"])
-def test_corrupt_daily_state_does_not_silently_reset_the_baseline(daily: DailyRuns, damage: str) -> None:
-    assert daily.run(NOW, models=4000) == 0
-    document = json.loads(daily.world.raw())
-    rows = document["providers"]
-    if damage == "partial":
-        del rows[0]["daily_reported"]
-    elif damage == "bad date":
-        rows[0]["day"] = "today"
-    elif damage == "future":
-        rows[0]["day"], rows[0]["last_read"]["at"] = "2031-12-15", "2031-12-15T00:00:00Z"
-    elif damage == "high baseline":
-        rows[0]["day_start_mtd_usd"] = 60
-    elif damage == "duplicate":
-        rows.append(rows[0])
-    else:
-        del rows[0]
-    stored = daily.world.put(document)
-    assert daily.run(NOW + HOUR, models=5000) == 1
-    assert daily.world.raw() == stored
-
-
-def test_no_daily_config_keeps_the_legacy_document_shape(world: World) -> None:
-    assert world.run(NOW, models=123) == ("ok", {})
-    assert set(json.loads(world.raw())["providers"][0]) == {
-        "key", "label", "status", "mtd_cost_usd", "budget_usd", "error", "last_read", "reported_percent",
-    }
-
-
 class Killed(BaseException):
     pass
 
@@ -524,102 +337,6 @@ def test_a_crossing_is_never_lost_when_a_run_fails_or_is_killed_at_any_write(
     assert run(2100) == (0, False)
 
 
-@pytest.mark.parametrize("applied", [False, True])
-def test_ambiguous_daily_publish_is_reconciled_before_an_error_can_replace_its_receipt(
-    daily: DailyRuns, applied: bool,
-) -> None:
-    assert daily.run(NOW, models=4000) == 0
-    real = BaseClient._make_api_call
-
-    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
-        if operation == "PutObject" and str(params["Key"]).endswith("latest.json"):
-            if applied:
-                real(client, operation, params)
-            raise Killed()
-        return real(client, operation, params)
-
-    with patch.object(BaseClient, "_make_api_call", call):
-        assert daily.run(NOW + HOUR, models=5000) == 1
-    assert bool(daily.daily()) is applied
-    assert daily.run(NOW + 2 * HOUR, models=None) == 1
-    assert daily.run(NOW + 3 * HOUR, models=5100) == (0 if applied else PAGING_EXIT)
-    assert daily.run(NOW + 4 * HOUR, models=5100) == 0
-
-
-def test_two_runs_that_read_the_same_receipt_cannot_both_publish_the_warning(daily: DailyRuns) -> None:
-    assert daily.run(NOW, models=4000) == 0
-    config = SpendConfig.model_validate_json(daily.path.read_bytes())
-    slow, fast = (DocumentStore(config, daily.world.s3) for _ in range(2))
-    # Pause the slow process after its spend-document write, before its latest.json write.
-    now = NOW + HOUR
-    for store in (slow, fast):
-        daily.world.bill(now, models=5000)
-        measurements, _ = monitor.measure(config, store, now, "run", lambda name: f"value-of-{name}", publish=True)
-        status, summary, findings = derive(measurements, tuple(item.key for item in measurements), now, now)
-        assert status == "attention"
-    # Identical verdicts still replace the old OK ETag with an attention ETag.
-    envelope = {**daily.record(), "status": status, "summary": summary, "findings": findings}
-    assert emit(envelope, bucket=config.checks_bucket, condition=fast.check_condition)
-    assert emit(envelope, bucket=config.checks_bucket, condition=slow.check_condition) is None
-    assert daily.run(now + HOUR, models=5000) == 0
-
-
-@pytest.mark.parametrize("damage", ["denied", "malformed"])
-def test_unreadable_receipt_does_not_republish_or_overwrite_a_warning(daily: DailyRuns, damage: str) -> None:
-    assert daily.run(NOW, models=4000) == 0
-    real = BaseClient._make_api_call
-
-    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
-        if operation == "PutObject" and str(params["Key"]).startswith("spend/"):
-            body = json.loads(cast(bytes, params["Body"]))
-            if body["providers"][0].get("daily_reported"):
-                raise ClientError({"Error": {"Code": "SlowDown"}}, operation)
-        return real(client, operation, params)
-
-    with patch.object(BaseClient, "_make_api_call", call):
-        assert daily.run(NOW + HOUR, models=5000) == 1
-    assert daily.daily()
-    document, receipt = daily.world.raw(), daily.record()
-    key = "ops/checks/example-spend/latest.json"
-    if damage == "malformed":
-        daily.world.s3.put_object(Bucket="example-bucket", Key=key, Body=b"{}")
-
-    def read(client: BaseClient, operation: str, params: dict[str, object]) -> object:
-        if damage == "denied" and operation == "GetObject" and params["Key"] == key:
-            raise ClientError({"Error": {"Code": "AccessDenied"}}, operation)
-        return real(client, operation, params)
-
-    with patch.object(BaseClient, "_make_api_call", read):
-        assert daily.run(NOW + 2 * HOUR, models=5100) == 1
-    assert daily.world.raw() == document
-    assert daily.record() == ({} if damage == "malformed" else receipt)
-    if damage == "malformed":
-        daily.world.s3.put_object(Bucket="example-bucket", Key=key, Body=json.dumps(receipt).encode())
-    assert daily.run(NOW + 3 * HOUR, models=5100) == 0
-
-
-def test_failed_publication_does_not_drop_crossings_at_day_or_month_rollover(daily: DailyRuns) -> None:
-    december = NOW.replace(day=31)
-    january = datetime(2032, 1, 1, tzinfo=timezone.utc)
-    assert daily.run(december, models=4000) == 0
-    real = BaseClient._make_api_call
-
-    def call(client: BaseClient, operation: str, params: dict[str, object]) -> object:
-        if operation == "PutObject" and str(params["Key"]).endswith("latest.json"):
-            raise ClientError({"Error": {"Code": "SlowDown"}}, operation)
-        return real(client, operation, params)
-
-    with patch.object(BaseClient, "_make_api_call", call):
-        assert daily.run(december + HOUR, models=5000) == 1
-        daily.configure(11)
-        assert daily.run(january, models=1200) == 1
-    assert daily.run(january + timedelta(days=1), models=1300) == PAGING_EXIT
-    detail, = daily.daily()
-    assert "$10.00 spent 2031-12-31 (UTC), over the $10.00 daily warning" in detail
-    assert "$12.00 spent 2032-01-01 (UTC), over the $11.00 daily warning" in detail
-    assert daily.run(january + timedelta(days=1, hours=1), models=1300) == 0
-
-
 @pytest.mark.parametrize("fault", [KeyboardInterrupt(), RuntimeError()])
 def test_a_crossing_is_reported_by_the_next_run_when_the_verdict_fails_after_measuring(
     world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: BaseException
@@ -656,8 +373,6 @@ def test_a_crossing_is_reported_by_the_next_run_when_the_verdict_fails_after_mea
     ({"sources": [line("models"), line("models")]}, "value_error"),
     ({"sources": [line("models", budget_usd=float("inf"))]}, "sources.0.budget_usd: finite_number"),
     ({"sources": [line("models", alert_at_percent=[])]}, "sources.0.alert_at_percent: too_short"),
-    ({"sources": [line("models", daily_alert_usd=0)]}, "sources.0.daily_alert_usd: greater_than"),
-    ({"sources": [line("models", daily_alert_usd=-1)]}, "sources.0.daily_alert_usd: greater_than"),
 ])
 def test_a_refused_config_names_the_place_and_never_the_value(
     change: dict[object, object], reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]

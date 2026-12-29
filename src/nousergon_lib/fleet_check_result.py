@@ -65,24 +65,7 @@ _VALID = (STATUS_OK, STATUS_ATTENTION, STATUS_ERROR)
 
 
 class _S3(Protocol):
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **condition: str) -> object: ...  # noqa: N803
-
-
-def decode_record(body: bytes, check_id: str) -> dict[str, object]:
-    """Decode the shared envelope and verify that it belongs to the requested check."""
-    decoded: object = json.loads(body)
-    if not isinstance(decoded, dict):
-        raise ValueError("check record is not an object")
-    record = cast("dict[str, object]", decoded)
-    if type(record.get("schema_version")) is not int or record["schema_version"] != SCHEMA_VERSION:
-        raise ValueError("unsupported check schema")
-    if record.get("check_id") != check_id:
-        raise ValueError("record names another check")
-    if record.get("status") not in _VALID:
-        raise ValueError("invalid check status")
-    if not isinstance(record.get("ran_at"), str):
-        raise ValueError("record has no ran_at string")
-    return record
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...  # noqa: N803 - boto3's names
 
 
 def build(
@@ -159,14 +142,10 @@ def _running_under_test() -> bool:
                 or os.environ.get("UNITTEST_CURRENT_TEST"))
 
 
-def emit(
-    envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str | None = None,
-    condition: Mapping[str, str] | None = None,
-) -> str | None:
+def emit(envelope: Mapping[str, object], *, dry_run: bool = False, bucket: str | None = None) -> str | None:
     """Publish an envelope and return its S3 URI, or None if unwritten.
 
-    ``bucket`` selects the operator's target. ``condition`` can fence replacement with an S3 ETag
-    (``IfMatch``), or require a new object (``IfNoneMatch``). Publication failures preserve
+    ``bucket`` selects the operator's target. Publication failures preserve
     the check's verdict; missing artifacts remain unreadable in the console.
 
     An unstubbed test can overwrite a live result with fixture data, causing
@@ -198,7 +177,6 @@ def emit(
             Bucket=bucket, Key=key,
             Body=json.dumps(envelope, indent=2).encode(),
             ContentType="application/json",
-            **(condition or {}),
         )
     except Exception as exc:  # noqa: BLE001 — a failed publish must not fail the check
         logger.warning(
