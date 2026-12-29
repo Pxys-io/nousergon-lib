@@ -26,11 +26,9 @@ class FakeGitHub:
         self.assets, self.pulls, self.pull, self.commits = assets, pulls, pull or {}, commits or {}
         self.releases = releases
         self.committer, self.computing = committer, computing
-        self.reads: list[str] = []
         self.written: list[tuple[str, Json]] = []
 
     def get(self, path: str) -> object:
-        self.reads.append(path)
         name = path.removeprefix("/repos/example/config/")
         if path.startswith("/repos/example/product/releases"):
             if self.releases is not None:
@@ -42,8 +40,6 @@ class FakeGitHub:
                 {"tag_name": "v1.0.0", "draft": False, "prerelease": False, "published_at": "2026-12-01T00:00:00Z",
                  "assets": [{"name": "host.lock"}]},
             ]
-        if name.startswith("pulls?state=open&"):
-            return [pull for pull in self.pulls if pull.get("state") == "open"]
         if name.startswith("pulls?state=all&"):
             return list(self.pulls)
         if name.startswith("pulls/"):
@@ -173,86 +169,6 @@ def test_what_somebody_else_put_on_the_branch_is_neither_merged_nor_replaced(
         github.pull["commits"] = 2
     line, asked = outcome(tmp_path, github, capsys, merge=CONFIG)
     assert line["outcome"] == "pull_open" and not asked and not github.written
-
-
-def test_merge_only_merges_a_green_proposal_at_its_own_commit(tmp_path: Path, capsys) -> None:
-    github = proposal("clean", OLDER, computing=2)
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.settings = Settings(agent_pr_function=OPENER, follow=(*CONFIG, "unreadable.yaml"), merge=CONFIG)
-    event.merge_only = True
-
-    assert run(event, "test") == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "merged"
-    assert asked == [(5, HEAD)]
-    assert github.written == [("issues/5/labels", {"labels": ["complexity:low"]})]
-
-
-@pytest.mark.parametrize("has_open_pull", [True, False])
-def test_merge_only_opens_and_replaces_nothing(tmp_path: Path, capsys, has_open_pull: bool) -> None:
-    github = proposal("blocked", OLDER, opened="01:00") if has_open_pull else FakeGitHub()
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.settings = Settings(agent_pr_function=OPENER, follow=CONFIG, merge=CONFIG, max_behind_hours=1)
-    event.merge_only = True
-
-    assert run(event, "test") == 0
-    line = json.loads(capsys.readouterr().out)
-    assert line["outcome"] == ("pull_open" if has_open_pull else "none")
-    assert "behind_hours" not in line
-    assert not any("/releases?" in path for path in github.reads)
-    assert not asked and not github.written
-
-
-def test_merge_only_leaves_somebody_elses_commit_alone(tmp_path: Path, capsys) -> None:
-    github = proposal("clean", THIS, committer="someone")
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.merge_only = True
-
-    assert run(event, "test") == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "pull_open"
-    assert not asked and not github.written
-
-
-def test_merge_only_dry_run_would_merge_without_writing(tmp_path: Path, capsys, monkeypatch) -> None:
-    github = proposal("clean", THIS)
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    settings = tmp_path / "release-follow.yaml"
-    _ = settings.write_text(event.settings.model_dump_json())
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("GITHUB_REPOSITORY", event.repository)
-    monkeypatch.setenv("GITHUB_SHA", event.base_sha)
-    monkeypatch.setenv("GITHUB_TOKEN", "test")
-    monkeypatch.setattr(release_follow, "RestGitHub", lambda token: github)
-    monkeypatch.setattr(agent_pr_lambda, "main", lambda argv: asked.append(argv) or 0)
-
-    assert release_follow.main(["--config", str(settings), "--merge-only", "--dry-run"]) == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "would_merge"
-    assert not asked and not github.written
-
-
-def test_merge_only_does_not_request_a_second_merge_if_the_pull_closed_after_listing(tmp_path: Path, capsys) -> None:
-    github = proposal("clean", THIS)
-    github.pull["state"] = "closed"
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.merge_only = True
-
-    assert run(event, "test") == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "none"
-    assert not asked and not github.written
-
-
-def test_merge_only_reports_a_refused_merge_as_failed(tmp_path: Path, capsys) -> None:
-    event = follower(tmp_path, proposal("clean", THIS), [], merge=CONFIG)
-    event.merge_only = True
-    event.merge_pull = lambda pull, head: False
-
-    assert run(event, "test") == 1
-    line = json.loads(capsys.readouterr().out)
-    assert (line["outcome"], line["reason"]) == ("failed", "pull_not_merged")
 
 
 def test_a_refused_merge_fails_the_run(tmp_path: Path, capsys) -> None:
