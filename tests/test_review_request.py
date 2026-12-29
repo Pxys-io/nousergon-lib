@@ -103,7 +103,7 @@ def test_a_second_opinion_is_never_seen_as_open(github: GitHub) -> None:
 @pytest.mark.parametrize("over", [{"state": "closed"}, {"draft": True}, {"labels": [{"name": "other"}]},
                                   {"head": {"ref": "topic/x", "sha": ONE, "repo": {"full_name": "outsider/a"}}},
                                   {"head": {"ref": "topic/x", "sha": ONE, "repo": None}}])
-def test_a_change_that_asks_for_no_review_waits_for_one(github: GitHub, over: dict[str, Any]) -> None:
+def test_a_change_without_a_request_is_seen_as_awaiting_review(github: GitHub, over: dict[str, Any]) -> None:
     github.pull.update(over)
     assert github.ask() is None
 
