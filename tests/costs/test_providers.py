@@ -369,6 +369,27 @@ def test_neon_month_to_date_keeps_usage_before_a_mid_month_plan_change(world, mo
     assert world.rows()["neon"]["mtd_cost_usd"] == 3.5
 
 
+def test_zero_neon_billed_storage_makes_the_expense_unknown(world, monkeypatch):
+    def history(_api, path, params=None):
+        raw = world.neon(path, params)
+        if path == "/projects":
+            return raw
+        answer = json.loads(raw)
+        metrics = answer["projects"][0]["periods"][0]["consumption"][0]["metrics"]
+        metrics[:] = [metric for metric in metrics if metric["metric_name"] not in neon.STORAGE_METRICS]
+        metrics.extend({"metric_name": name, "value": 0.0} for name in neon.STORAGE_METRICS)
+        return json.dumps(answer).encode()
+
+    monkeypatch.setattr(neon.Api, "get", history)
+    world.run()
+    row = world.rows()["neon"]
+    assert row["status"] == "unknown"
+    assert row["mtd_cost_usd"] is None
+    assert row["detail"] == {}
+    assert "NeonError" in row["error"]
+    assert world.s3.read("latest.json")["totals"]["incomplete"] is True
+
+
 def test_reconcile_does_not_read_current_balances_or_replace_live_keys(world):
     world.run()
     previous = world.s3.objects.copy()

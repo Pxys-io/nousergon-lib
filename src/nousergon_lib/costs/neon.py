@@ -422,7 +422,7 @@ def billing_cost(
             raise NeonError("a project's billing period is outside the window")
         compute = math.fsum(_number(found.compute_unit_seconds) for found in readings) / SECONDS_PER_HOUR
         transfer = math.fsum(_number(found.public_network_transfer_bytes) for found in readings) / BYTES_PER_GB
-        storage = math.fsum(_number(found.storage_bytes_month()) for found in readings) / BYTES_PER_GB
+        storage = math.fsum(_billed_storage(found.storage_bytes_month()) for found in readings) / BYTES_PER_GB
         by_project[pid] = {
             "compute_cu_hours": compute,
             "data_transfer_gb": transfer,
@@ -484,17 +484,12 @@ class Reading(BaseModel):
                     f"the billing period began {self.usage.period_start}, before this month, so its billed "
                     "storage was only partly read"
                 )
-            value = found
-        else:
-            value = _number(self.project.synthetic_storage_size)
-            if value <= 0:
-                raise NeonError(
-                    "consumption history names no storage metric, and the project's synthetic_storage_size reads "
-                    "0, which Neon reports on this plan whatever the size"
-                )
+            return _billed_storage(found) / BYTES_PER_GB
+        value = _number(self.project.synthetic_storage_size)
         if value <= 0:
             raise NeonError(
-                "billed storage reads 0 or less, and a database is never empty: Neon did not give the figure"
+                "consumption history names no storage metric, and the project's synthetic_storage_size reads "
+                "0, which Neon reports on this plan whatever the size"
             )
         return value / BYTES_PER_GB
 
@@ -508,6 +503,13 @@ class Reading(BaseModel):
 def _number(value: float | None) -> float:
     if value is None or not math.isfinite(value):
         raise NeonError("a usage counter is missing from Neon's answer")
+    return value
+
+
+def _billed_storage(value: float | None) -> float:
+    value = _number(value)
+    if value <= 0:
+        raise NeonError("billed storage reads 0 or less, and a database is never empty: Neon did not give the figure")
     return value
 
 
