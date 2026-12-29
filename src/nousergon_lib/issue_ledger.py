@@ -259,6 +259,10 @@ class Settings(BaseModel):
     #: leaves out has no rank.
     priorities: str | None = None
     quiet_hours: int = Field(gt=0)
+    #: The title that names a week's plan: every milestone whose title starts with it, in any repository, is one. An
+    #: issue on it is expected; one put on it after the plan starts is added. A milestone's description gives the start
+    #: as a line ``starts: <ISO time>``; without one, the plan starts when the milestone was made.
+    cycle_prefix: str | None = None
     #: A track with more open items than this has to choose. It is shown, and stops nothing.
     track_items: int = Field(default=15, gt=0)
     #: Queries for the claims in work queues of the same database. Each gives repo (owner/name), number, owner, since.
@@ -294,7 +298,7 @@ def _json(value: object) -> Json:
 
 
 def _time(value: object) -> datetime | None:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else None
+    return datetime.fromisoformat(value.upper().replace("Z", "+00:00")) if isinstance(value, str) else None
 
 
 def as_date(text: str | None) -> date | None:
@@ -659,17 +663,27 @@ class GitHub:
         self.reads: int = 0
 
     def pages(self, path: str) -> Iterator[Json]:
+        total: object = None
+        given = 0
         while path:
             page, link = self._read(path)
             self.reads += 1
             if isinstance(page, dict):  # a search, and all of it
                 found = cast("Json", page)
+                # The largest count any page gave: matches that vanish mid-read must not hide a cut.
+                count = found.get("total_count")
+                total = max(total, count) if isinstance(total, int) and isinstance(count, int) else count or total
                 page = found.get("items") if found.get("incomplete_results") is False else None
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
-            yield from cast("list[Json]", page)
+            items = cast("list[Json]", page)
+            given += len(items)
+            yield from items
             following = re.search(r'<([^>]+)>; rel="next"', link)
             path = following[1] if following else ""
+        # A search gives at most 1,000 results, and says so only by its count.
+        if isinstance(total, int) and given < total:
+            raise ValueError(f"GitHub's search gave {given} of its {total} results")
 
     def count(self, query: str) -> int:
         """How many items a search finds, in one request that asks for no items."""
@@ -927,6 +941,105 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
     return list(zip(tracks, pool.map(children, tracks), strict=True))
 
 
+#: An RFC 3339 time: seconds, and a zone that is Z or a real offset; T and Z may be lower case (RFC 3339 § 5.6).
+_RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.IGNORECASE | re.ASCII)
+
+
+def _starts(description: str) -> datetime | None:
+    """The start that a plan's description gives on its own ``starts: <RFC 3339 time>`` line, or ``None``.
+
+    Read line by line, as people write it in any line ending; a value that is not exactly an RFC 3339 time gives none.
+    """
+    for line in description.splitlines():
+        name, colon, value = line.partition(":")
+        if colon and name.strip().lower() == "starts":
+            value = value.strip()
+            if not _RFC3339.fullmatch(value):
+                return None
+            try:
+                return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+            except ValueError:  # a date that does not exist, such as 30 February
+                return None
+    return None
+
+
+#: How many plans are kept: this week's and the one before, so a finished week's score stays to be read.
+CYCLES_KEPT = 2
+#: How deep GitHub nests sub-issues.
+GITHUB_NESTING = 8
+
+
+def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[dict[str, object]]:
+    """Every issue on the newest weeks' plans, one row each: where it stands and whether it was added.
+
+    A plan is a milestone of the track repository whose title starts with ``cycle_prefix``; the same title in another
+    repository holds that repository's issues of the plan. An issue is added when the newest time it was put on the
+    milestone (its timeline's ``milestoned`` event) is after the plan starts. Finished means closed as completed; one
+    closed any other way stays expected and unfinished as not planned. The track is the issue's nearest ancestor that is
+    a track, so work grouped under a sub-goal still counts toward the track above it.
+    """
+    if not settings.cycle_prefix:
+        return []
+    plans = sorted((one for one in github.pages(
+        f"/repos/{settings.org}/{settings.track_repository}/milestones?state=all&per_page=100")
+        if cast("str", one.get("title") or "").startswith(settings.cycle_prefix)),
+        key=lambda one: cast("str", one.get("created_at") or ""), reverse=True)[:CYCLES_KEPT]
+    starts: dict[str, datetime | None] = {}
+    for one in plans:
+        starts[cast("str", one["title"])] = (_starts(cast("str | None", one.get("description")) or "")
+                                             or _time(one.get("created_at")))
+
+    def members(title: str) -> list[Json]:
+        if '"' in title:  # GitHub's search can't quote it, so its issues can't be found: fail rather than miss them
+            raise ValueError(f"the plan {title!r} has a double quote in its title, which GitHub's search can't hold")
+        query = urllib.parse.quote(f'org:{settings.org} is:issue milestone:"{title}"')
+        return [one for one in github.pages(f"/search/issues?q={query}&per_page=100")
+                if _json(one.get("milestone")).get("title") == title]
+
+    # A search can repeat an issue across its pages while results change: each issue is one row.
+    found = list({thing(payload).key: payload for title in starts for payload in members(title)}.values())
+    seen: dict[Key, Thing | None] = {}
+
+    def track_of(one: Thing) -> Key | None:
+        # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk. The walk follows parents
+        # through any repository, but a track is what is_track says, the ledger's one definition: an issue of the track
+        # repository with a track label, so a labelled issue elsewhere is a sub-goal, not a track.
+        for _ in range(GITHUB_NESTING):
+            key = one.parent
+            if key is None:
+                return None
+            if key not in seen:
+                seen[key] = github.one(key)
+            if (up := seen[key]) is None:
+                return None
+            if is_track(up, settings):
+                return key
+            one = up
+        return None
+
+    def row(payload: Json) -> dict[str, object]:
+        one = thing(payload)
+        title = cast("str", _json(payload.get("milestone"))["title"])
+        start = starts[title]
+        put = [at for event in github.pages(f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100")
+               if event.get("event") == "milestoned" and _json(event.get("milestone")).get("title") == title
+               and (at := _time(event.get("created_at")))]
+        on = max(put, default=None)
+        parent = track_of(one)
+        return {"table": "cycle", "milestone": title, "starts": start.isoformat() if start else None,
+                "due": one.due, "item": str(one.key), "title": one.title, "url": one.url,
+                "track": str(parent) if parent else None,
+                # Finished only when GitHub says completed; any other close leaves it expected and unfinished.
+                "state": "open" if one.is_open else "finished" if payload.get("state_reason") == "completed"
+                else "not planned",
+                "closed_at": one.closed.astimezone(timezone.utc).isoformat() if one.closed else None,
+                "milestoned_at": on.astimezone(timezone.utc).isoformat() if on else None,
+                # Put on before the start, or when the timeline can't say: expected, so the score is never flattered.
+                "added": bool(on and start and on > start)}
+
+    return sorted(pool.map(row, found), key=lambda one: (str(one["starts"]), str(one["item"])), reverse=True)
+
+
 def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
     """Every pull request merged in the 24 hours before ``now``, newest first."""
     since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -947,7 +1060,9 @@ def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, o
     zone = ZoneInfo(spec.zone)
     today = now.astimezone(zone).date()
     left_out = "".join(f" -repo:{settings.org}/{name}" for name in spec.left_out_repos)
-    left_out += "".join(f' -"{phrase}" in:title' for phrase in spec.left_out_titles)
+    # GitHub reads a minus before a phrase as a word to find, and one ``in:title`` counts for the whole query.
+    left_out += "".join(f' NOT "{phrase}"' for phrase in spec.left_out_titles)
+    left_out += " in:title" if spec.left_out_titles else ""
     rows: list[dict[str, object]] = []
     for back in range(14):
         day = today - timedelta(days=back)
@@ -1200,6 +1315,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
                                  archived=archived)
         tracks = read_tracks(github, settings, now, pool)
+        week = cycle(github, settings, pool)
         blocked = blockers(github, tracks, pool)
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
@@ -1228,6 +1344,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    if settings.cycle_prefix:
+        store_rows(check_id, week, bucket=bucket, now=now, publish=publish, name="cycle")
     if connect:
         store_rows(check_id, steps, bucket=bucket, now=now, publish=publish, name="paths")
     if shares is not None:

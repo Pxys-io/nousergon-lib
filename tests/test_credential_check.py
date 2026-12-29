@@ -185,3 +185,51 @@ def test_a_refused_config_file_ends_the_run_with_an_error(tmp_path: Path, capsys
     _ = file.write_text(f"check_id: {SECRET}\n")
     assert credential_check.main(["--config", str(file)]) == 1
     assert SECRET not in capsys.readouterr().out
+
+
+def lifetime_credential(**changes: object) -> Credential:
+    return Credential.model_validate({"name": "yearly-token", "parameter": "/example/yearly-token",
+                                      "lifetime_days": 365, **changes})
+
+
+def test_lifetime_credential_never_called(monkeypatch: pytest.MonkeyPatch) -> None:
+    item = lifetime_credential()
+    stored = NOW - timedelta(days=100)
+
+    def read(_: str) -> str:
+        raise AssertionError("the secret must not be read")
+
+    def request(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the provider must not be called")
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    (found,) = measure(config(item), NOW, read, lambda _: stored)
+    assert found.state == "ok"
+    assert found.detail == f"stored {stored:%Y-%m-%d}, good until {stored + timedelta(days=365):%Y-%m-%d}"
+
+
+def test_lifetime_credential_ends_soon() -> None:
+    item = lifetime_credential()
+    stored = NOW - timedelta(days=340)
+    cfg = Config(check_id="credentials", bucket="example-bucket", cadence_minutes=1440, grace_minutes=60,
+                 warn_days=30, credentials=[item])
+    (found,) = measure(cfg, NOW, lambda _: SECRET, lambda _: stored)
+    assert found.state == "attention"
+    assert "make a new one" in found.detail
+
+
+@pytest.mark.parametrize("change", [
+    {"url": "https://api.example.com/me"},
+    {"headers": {"Authorization": "Bearer {secret}"}},
+    {"reads": ["/billing"]},
+    {"creates": ["/issues"]},
+    {"expiry_header": "x-last-day"},
+])
+def test_lifetime_mixed_with_url_refused(change: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        _ = lifetime_credential(**change)
+
+
+def test_lifetime_missing_parameter_is_no_value_stored() -> None:
+    (found,) = measure(config(lifetime_credential()), NOW, lambda _: SECRET, lambda _: None)
+    assert (found.state, found.detail) == ("attention", "no value is stored")
