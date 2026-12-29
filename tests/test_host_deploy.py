@@ -77,7 +77,7 @@ class Host:
         elif argv[0] == "systemctl":
             return self.systemd(*argv[1:])
         elif argv[0] == "systemd-analyze":
-            return self.systemd.analyze(*argv[1:])
+            return self.systemd.unit_paths()
         elif argv[0] == "timeout" and self.block.get("preflight"):  # the admission check, run for real
             return host_release.run_command(argv)
         elif "report" in argv:
