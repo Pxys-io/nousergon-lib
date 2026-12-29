@@ -164,14 +164,25 @@ def _number(value: object) -> _Number:
     return value
 
 
+def _without_note(shown: str) -> str:
+    """A tile's value without the note in brackets that ends the line. A note may hold brackets of its own; one that isn't
+    closed is no note, and the value then keeps it."""
+    depth = 0
+    for at in range(len(shown) - 1, 0, -1) if shown.endswith(")") else ():
+        depth += {")": 1, "(": -1}.get(shown[at], 0)
+        if depth == 0:
+            return shown[:at - 1] if shown[at - 1] == " " else shown
+    return shown
+
+
 def _compare(figure: _Figure, shown: str, row: tuple[object, ...]) -> tuple[bool, str | None, object]:
     """Return the comparison and its reportable values, omitting rejected page text. ``shown`` is a tile's value with its
-    note. A text may itself hold a bracket, so only the expected text says where the value ends."""
+    note, if it has one. A text that itself ends in brackets reads the same as a text with a note, so either may be right."""
     if figure.unit == "text":
         if not isinstance(row[0], str):
             raise ValueError("query must return text")
-        return shown == row[0] or shown.startswith(f"{row[0]} ("), shown, row[0]
-    shown = shown.partition(" (")[0]
+        return row[0] in (shown, _without_note(shown)), shown, row[0]
+    shown = _without_note(shown)
     if figure.unit == "fraction":
         expected = None if all(part is None for part in row) else [_number(part) for part in row]
         match = _FRACTION.fullmatch(shown)

@@ -127,18 +127,30 @@ def test_a_label_with_a_colon_is_not_mistaken_for_its_prefix(console):
 def test_colons_and_brackets_inside_text_are_not_tile_delimiters(console):
     console.text["index.md"] = "- Figure: status: [waiting] (now) (a note) [AMBER, not known]"
     assert console.run(figure("SELECT 'status: [waiting] (now)'", unit="text")) == 0
-    assert console.run(figure("SELECT 'status: [wait'", unit="text")) == ATTENTION_EXIT
+    assert console.run(figure("SELECT 'status: [waiting]'", unit="text")) == ATTENTION_EXIT
     assert console.rows()[0]["shown"] == "status: [waiting] (now) (a note)"
 
 
 @pytest.mark.parametrize(("line", "sql", "unit"), [
     ("11 (of 276 read 14 min ago) [RED]", "SELECT 11", "count"),
-    ("5 of 12 (since: 1, a [draft]) [GREY]", "SELECT 5, 12", "fraction"),
+    ("5 of 12 (since: 1, a [draft] (of 3)) [GREY]", "SELECT 5, 12", "fraction"),
     ("– (of 0 read) [AMBER, not known]", "SELECT NULL", "count"),
 ])
 def test_a_tiles_note_does_not_make_its_value_unreadable(console, line, sql, unit):
     console.text["index.md"] = f"- Figure: {line}"
     assert console.run(figure(sql, unit=unit)) == 0
+
+
+@pytest.mark.parametrize(("line", "sql", "unit"), [
+    ("11 (unfinished [RED]", "SELECT 11", "count"),
+    ("5/12 (note) extra [GREEN]", "SELECT 5, 12", "fraction"),
+    ("11 (one) (two) [GREEN]", "SELECT 11", "count"),
+    ("ready (unfinished [GREEN]", "SELECT 'ready'", "text"),
+    ("ready (note) extra [GREEN]", "SELECT 'ready'", "text"),
+])
+def test_a_tile_with_a_malformed_note_does_not_pass(console, line, sql, unit):
+    console.text["index.md"] = f"- Figure: {line}"
+    assert console.run(figure(sql, unit=unit)) == ATTENTION_EXIT
 
 
 def test_the_missing_marker_is_not_a_number_and_is_right_only_for_null(console):
