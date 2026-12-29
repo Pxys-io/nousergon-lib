@@ -123,10 +123,11 @@ def _daily_warning(source: DeepInfraSource, row: Row, now: datetime) -> tuple[st
         return None
     if row.daily_pending_day is not None and row.daily_pending_usd is not None:
         return row.daily_pending_day, _decimal(row.daily_pending_usd)
-    if row.day != _day(now) or row.day_start_mtd_usd is None or row.mtd_cost_usd is None:
+    day = row.day
+    if day is None or day != _day(now) or row.day_start_mtd_usd is None or row.mtd_cost_usd is None:
         return None
     spent = _spent(row.mtd_cost_usd, row.day_start_mtd_usd)
-    return (row.day, spent) if spent >= _decimal(alert) else None
+    return (day, spent) if spent >= _decimal(alert) else None
 
 
 def daily_passed(source: DeepInfraSource, row: Row, now: datetime) -> float | None:
@@ -292,10 +293,10 @@ def measure(
             and _published_daily(store, config, source.line, row.daily_pending_day)
         ):
             pending_day = row.daily_pending_day
-            updates: dict[str, object] = {"daily_pending_day": None, "daily_pending_usd": None}
+            published_updates: dict[str, object] = {"daily_pending_day": None, "daily_pending_usd": None}
             if pending_day == row.day:
-                updates["daily_reported"] = True
-            row = row.model_copy(update=updates)
+                published_updates["daily_reported"] = True
+            row = row.model_copy(update=published_updates)
             if row.day == _day(now) and not row.daily_reported and row.day_start_mtd_usd is not None:
                 if row.status == "ok" and row.mtd_cost_usd is not None:
                     spent = _spent(row.mtd_cost_usd, row.day_start_mtd_usd)
