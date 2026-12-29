@@ -36,16 +36,18 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.aws_region import resolve_region
 
+from nousergon_lib import rehearsal
 from nousergon_lib.config_refusal import config_refusal
-from nousergon_lib.fleet_check_result import failure_location
+from nousergon_lib.fleet_check_result import failure_location, key_for
 from nousergon_lib.run_check import Measurement, run_check
 from nousergon_lib.spend.balance import read_balance, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import Secret, deepinfra
@@ -92,30 +94,70 @@ def _day(at: datetime) -> str:
     return at.astimezone(timezone.utc).date().isoformat()
 
 
+def _day_baseline(now: datetime, amount: float) -> float:
+    return 0.0 if now.astimezone(timezone.utc).date().day == 1 else amount
+
+
+def _decimal(amount: float) -> Decimal:
+    return Decimal(str(amount))
+
+
+def _spent(mtd: float, start: float) -> Decimal:
+    return _decimal(mtd) - _decimal(start)
+
+
+def _crossed_detail(crossed: list[float]) -> str:
+    return (
+        f". It passed {', '.join(f'{percent:g}%' for percent in crossed)}: "
+        "slow or stop its callers, or raise its budget"
+    )
+
+
+def _daily_condition(day: str) -> str:
+    return f"spend_daily:{day}"
+
+
+def _daily_warning(source: DeepInfraSource, row: Row, now: datetime) -> tuple[str, Decimal] | None:
+    alert = source.daily_alert_usd
+    if alert is None or row.daily_reported or row.status != "ok":
+        return None
+    if row.daily_pending_day is not None and row.daily_pending_usd is not None:
+        return row.daily_pending_day, _decimal(row.daily_pending_usd)
+    if row.day != _day(now) or row.day_start_mtd_usd is None or row.mtd_cost_usd is None:
+        return None
+    spent = _spent(row.mtd_cost_usd, row.day_start_mtd_usd)
+    return (row.day, spent) if spent >= _decimal(alert) else None
+
+
 def daily_passed(source: DeepInfraSource, row: Row, now: datetime) -> float | None:
     """Today's spend when it first reaches ``daily_alert_usd`` and no published record has reported it."""
+    warning = _daily_warning(source, row, now)
+    return float(warning[1]) if warning is not None else None
+
+
+def _crossed_before(source: DeepInfraSource, before: Row | None) -> Decimal | None:
+    alert = source.daily_alert_usd
     if (
-        source.daily_alert_usd is None
-        or row.daily_reported
-        or row.status != "ok"
-        or row.mtd_cost_usd is None
-        or row.day != _day(now)
-        or row.day_start_mtd_usd is None
+        alert is None
+        or before is None
+        or before.daily_reported
+        or before.day is None
+        or before.day_start_mtd_usd is None
+        or before.last_read is None
+        or _day(before.last_read.at) != before.day
     ):
         return None
-    spent = row.mtd_cost_usd - row.day_start_mtd_usd
-    return spent if spent >= source.daily_alert_usd else None
+    spent = _spent(before.last_read.mtd_cost_usd, before.day_start_mtd_usd)
+    return spent if spent >= _decimal(alert) else None
 
 
 def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret: Secret) -> Row:
     """This run's row. ``before`` is the stored one; how far it was reported counts only in its own month."""
     cost, error, last, reported = None, None, before and before.last_read, 0.0
-    day, day_start, daily_reported = None, None, None
-    if source.daily_alert_usd is not None:
-        if before is not None:
-            day, day_start, daily_reported = before.day, before.day_start_mtd_usd, before.daily_reported
-        else:
-            daily_reported = False
+    day = day_start = daily_reported = pending_day = pending_usd = None
+    if source.daily_alert_usd is not None and before is not None:
+        day, day_start, daily_reported = before.day, before.day_start_mtd_usd, before.daily_reported
+        pending_day, pending_usd = before.daily_pending_day, before.daily_pending_usd
     this_month = last is not None and _period(last.at) == _period(now)
     if before is not None and this_month:
         reported = before.reported_percent
@@ -130,16 +172,18 @@ def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret
         reported = min(reported, last.percent)  # a raised budget: its thresholds can be passed again
         if source.daily_alert_usd is not None:
             today = _day(now)
-            if before is None:
-                day = today
-                day_start = 0.0 if now.astimezone(timezone.utc).day == 1 else amount
-                daily_reported = False
-            elif before.day == today and before.day_start_mtd_usd is not None:
-                day, day_start, daily_reported = today, before.day_start_mtd_usd, bool(before.daily_reported)
-            else:
-                day = today
-                day_start = 0.0 if now.astimezone(timezone.utc).day == 1 else amount
-                daily_reported = False
+            if day is None:
+                day, day_start, daily_reported = today, _day_baseline(now, amount), False
+            elif day != today:
+                if pending_day is None:
+                    crossed = _crossed_before(source, before)
+                    if crossed is not None:
+                        pending_day, pending_usd = day, float(crossed)
+                day, day_start, daily_reported = today, _day_baseline(now, amount), False
+            if pending_day is None and not daily_reported and day_start is not None:
+                spent = _spent(amount, day_start)
+                if spent >= _decimal(source.daily_alert_usd):
+                    pending_day, pending_usd = today, float(spent)
     except Exception as exc:  # noqa: BLE001 - one unreadable line must not hide another
         error = _reason(exc)
     return Row(
@@ -154,6 +198,8 @@ def read_line(source: DeepInfraSource, before: Row | None, now: datetime, secret
         day=day,
         day_start_mtd_usd=day_start,
         daily_reported=daily_reported,
+        daily_pending_day=pending_day,
+        daily_pending_usd=pending_usd,
     )
 
 
@@ -161,30 +207,31 @@ def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: 
     """What one line says. ``comparable`` is false when what was stored before could not be read."""
     last = row.last_read
     state: Literal["ok", "attention", "unknown"] = "ok"
+    condition: str | None = None
     if last is None:
         state, detail = "unknown", f"no good reading ({row.error}). Fix the line's API key or meter"
     else:
-        detail = f"${last.mtd_cost_usd:,.2f} of ${last.budget_usd:,.2f}, {last.percent:.0f}% of the month's budget"
+        base = f"${last.mtd_cost_usd:,.2f} of ${last.budget_usd:,.2f}, {last.percent:.0f}% of the month's budget"
+        detail = base
         if row.status == "error":
-            detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC it was {detail}"
+            detail = f"not read ({row.error}); at {last.at:%Y-%m-%d %H:%M} UTC it was {base}"
         if not comparable:
             state, detail = "unknown", f"{detail}; the last reading is unreadable, so this cannot say what is new"
-        elif source.daily_alert_usd is not None and (daily := daily_passed(source, row, now)) is not None:
+        elif source.daily_alert_usd is not None and row.status == "error":
+            state, detail = "unknown", f"{detail}; the day's spend is unknown"
+        elif source.daily_alert_usd is not None and (warning := _daily_warning(source, row, now)) is not None:
             state = "attention"
+            day, spent = warning
+            condition = _daily_condition(day)
+            when = "today" if day == _day(now) else f"on {day}"
             detail = (
-                f"${daily:,.2f} spent today (UTC), over the ${source.daily_alert_usd:,.2f} daily warning"
+                f"${spent:,.2f} spent {when} (UTC), over the ${source.daily_alert_usd:,.2f} daily warning. {base}"
             )
             if crossed := passed(source, row, now):
-                detail += (
-                    f". It passed {', '.join(f'{percent:g}%' for percent in crossed)}: "
-                    "slow or stop its callers, or raise its budget"
-                )
+                detail += _crossed_detail(crossed)
         elif crossed := passed(source, row, now):
             state = "attention"
-            detail += (
-                f". It passed {', '.join(f'{percent:g}%' for percent in crossed)}: "
-                "slow or stop its callers, or raise its budget"
-            )
+            detail += _crossed_detail(crossed)
     at = last.at if last else now
     return Measurement(
         key=f"line:{source.line}",
@@ -194,6 +241,26 @@ def state_line(source: DeepInfraSource, row: Row, now: datetime, *, comparable: 
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=at,
         pages=True,
+        condition=condition,
+    )
+
+
+def _published_daily(store: DocumentStore, config: SpendConfig, line: str, day: str) -> bool:
+    key = rehearsal.namespaced_key(key_for(config.check_id), rehearsal.rehearsal_token())
+    try:
+        found: object = json.loads(store.fetch(f"s3://{config.checks_bucket}/{key}"))
+    except Exception:  # noqa: BLE001 - an unreadable record cannot say the warning was published
+        return False
+    if not isinstance(found, dict):
+        return False
+    findings = cast("dict[str, object]", found).get("findings")
+    if not isinstance(findings, list):
+        return False
+    return any(
+        isinstance(finding, dict)
+        and cast("dict[str, object]", finding).get("key") == f"line:{line}"
+        and cast("dict[str, object]", finding).get("condition") == _daily_condition(day)
+        for finding in cast("list[object]", findings)
     )
 
 
@@ -212,7 +279,30 @@ def measure(
     before = {row.key: row for row in stored.providers} if stored else {}
     rows: list[Row] = []
     for source in config.sources:
-        row = read_line(source, before.get(source.line), now, secret)
+        prior = before.get(source.line)
+        row = read_line(source, prior, now, secret)
+        alert = source.daily_alert_usd
+        if (
+            alert is not None
+            and prior is not None
+            and prior.daily_pending_day is not None
+            and not prior.daily_reported
+            and row.daily_pending_day is not None
+            and not row.daily_reported
+            and _published_daily(store, config, source.line, row.daily_pending_day)
+        ):
+            pending_day = row.daily_pending_day
+            updates: dict[str, object] = {"daily_pending_day": None, "daily_pending_usd": None}
+            if pending_day == row.day:
+                updates["daily_reported"] = True
+            row = row.model_copy(update=updates)
+            if row.day == _day(now) and not row.daily_reported and row.day_start_mtd_usd is not None:
+                if row.status == "ok" and row.mtd_cost_usd is not None:
+                    spent = _spent(row.mtd_cost_usd, row.day_start_mtd_usd)
+                    if spent >= _decimal(alert):
+                        row = row.model_copy(
+                            update={"daily_pending_day": row.day, "daily_pending_usd": float(spent)}
+                        )
         rows.append(row)
         step_log(config.check_id, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
     stored_balances = {row.key: row for row in stored.balances} if stored else {}
@@ -244,8 +334,12 @@ def measure(
         updates: dict[str, object] = {}
         if row.last_read and passed(source, row, now):
             updates["reported_percent"] = row.last_read.percent
-        if daily_passed(source, row, now) is not None:
-            updates["daily_reported"] = True
+        if (warning := _daily_warning(source, row, now)) is not None:
+            pending_day = row.daily_pending_day or warning[0]
+            updates["daily_pending_day"] = None
+            updates["daily_pending_usd"] = None
+            if pending_day == row.day:
+                updates["daily_reported"] = True
         marked.append(row.model_copy(update=updates) if updates else row)
     reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
     credits = [

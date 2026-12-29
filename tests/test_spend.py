@@ -373,6 +373,8 @@ def test_a_crossing_is_reported_by_the_next_run_when_the_verdict_fails_after_mea
     ({"sources": [line("models"), line("models")]}, "value_error"),
     ({"sources": [line("models", budget_usd=float("inf"))]}, "sources.0.budget_usd: finite_number"),
     ({"sources": [line("models", alert_at_percent=[])]}, "sources.0.alert_at_percent: too_short"),
+    ({"sources": [line("models", daily_alert_usd=0)]}, "sources.0.daily_alert_usd: greater_than"),
+    ({"sources": [line("models", daily_alert_usd=-1)]}, "sources.0.daily_alert_usd: greater_than"),
 ])
 def test_a_refused_config_names_the_place_and_never_the_value(
     change: dict[object, object], reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -396,3 +398,93 @@ def test_a_config_that_is_not_yaml_is_refused_without_its_text(
     assert monitor.main(["--config", str(path), "--publish"]) == 1
     output = "".join(capsys.readouterr())
     assert reason in output and "hidden-value" not in output
+
+
+def daily_world(world: World) -> None:
+    world.config = SpendConfig.model_validate({
+        **CONFIG,
+        "sources": [line("models", budget_usd=200.0, daily_alert_usd=10.0), line("images")],
+    })
+
+
+def test_a_daily_warning_fires_once_when_today_reaches_the_figure(world: World) -> None:
+    daily_world(world)
+    assert world.run(NOW, models=4000)[0] == "ok"
+    assert world.run(NOW + HOUR, models=4999)[0] == "ok"
+    status, findings = world.run(NOW + 2 * HOUR, models=5000)
+    assert status == "attention"
+    assert "$10.00 spent today (UTC), over the $10.00 daily warning" in findings["line:models"]
+    assert "$50.00 of $200.00" in findings["line:models"]
+    assert world.run(NOW + 3 * HOUR, models=6100)[0] == "ok"
+
+
+def test_a_daily_warning_starts_again_from_the_next_days_first_read(world: World) -> None:
+    daily_world(world)
+    assert world.run(NOW, models=4000)[0] == "ok"
+    assert world.run(NOW + 2 * HOUR, models=5000)[0] == "attention"
+    next_day = NOW + timedelta(days=1)
+    assert world.run(next_day, models=5000)[0] == "ok"
+    assert world.run(next_day + HOUR, models=5999)[0] == "ok"
+    assert world.run(next_day + 2 * HOUR, models=6000)[0] == "attention"
+
+
+def test_a_daily_warning_on_the_first_alerts_at_once_from_zero(world: World) -> None:
+    daily_world(world)
+    first = datetime(2032, 1, 1, 12, tzinfo=timezone.utc)
+    status, findings = world.run(first, models=1200)
+    assert status == "attention"
+    assert "$12.00 spent today (UTC), over the $10.00 daily warning" in findings["line:models"]
+
+
+def test_a_daily_warning_measures_cents_exactly(world: World) -> None:
+    daily_world(world)
+    assert world.run(NOW, models=5402)[0] == "ok"
+    assert world.run(NOW + HOUR, models=6402)[0] == "attention"
+
+
+def test_a_failed_daily_read_is_unknown_at_once_and_keeps_the_day_start(world: World) -> None:
+    daily_world(world)
+    assert world.run(NOW, models=4000)[0] == "ok"
+    status, findings = world.run(NOW + HOUR, models=None)
+    assert status == "error"
+    assert "the day's spend is unknown" in findings["line:models"]
+    row = next(row for row in json.loads(world.raw())["providers"] if row["key"] == "models")
+    assert row["day_start_mtd_usd"] == 40.0
+
+
+def test_a_daily_crossing_awaiting_publication_survives_the_day_rollover(world: World) -> None:
+    daily_world(world)
+    assert world.run(NOW, models=4000)[0] == "ok"
+    world.bill(NOW + HOUR, models=5000)
+    store = DocumentStore(world.config, world.s3)
+    monitor.measure(world.config, store, NOW + HOUR, "run-1", lambda name: f"value-of-{name}", publish=True)
+    next_day = NOW + timedelta(days=1)
+    status, findings = world.run(next_day, models=5000)
+    assert status == "attention"
+    assert "$10.00 spent on 2031-12-14 (UTC), over the $10.00 daily warning" in findings["line:models"]
+    row = next(row for row in json.loads(world.raw())["providers"] if row["key"] == "models")
+    assert (row["day"], row["day_start_mtd_usd"]) == ("2031-12-15", 50.0)
+    assert world.run(next_day + HOUR, models=5000)[0] == "ok"
+
+
+@pytest.mark.parametrize("change", [
+    {"day_start_mtd_usd": None},
+    {"day": "not-a-day"},
+    {"daily_reported": None},
+])
+def test_a_damaged_daily_row_is_unreadable_and_never_resets_the_day(world: World, change: dict[str, object]) -> None:
+    daily_world(world)
+    world.run(NOW, models=4000)
+    document = json.loads(world.raw())
+    row = next(row for row in document["providers"] if row["key"] == "models")
+    row.update(change)
+    stored = world.put(document)
+    status, findings = world.run(NOW + HOUR, models=4000)
+    assert status == "error" and "line:models" in findings and "document" in findings
+    assert world.raw() == stored
+
+
+def test_a_config_without_a_daily_warning_has_no_daily_fields_in_the_document(world: World) -> None:
+    world.run(NOW, models=4000)
+    row = next(row for row in json.loads(world.raw())["providers"] if row["key"] == "models")
+    assert not {"day", "day_start_mtd_usd", "daily_reported", "daily_pending_day", "daily_pending_usd"} & row.keys()
