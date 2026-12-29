@@ -73,7 +73,10 @@ class Systemd:
         """`systemd-analyze` run for real, so tests keep its calendar and timespan semantics."""
         if argv and argv[0] == "unit-paths":
             return self.unit_paths()
-        done = subprocess.run(["systemd-analyze", *argv], capture_output=True, text=True, check=False)
+        executable = shutil.which("systemd-analyze")
+        if executable is None:
+            raise CommandFailed(127, stderr="systemd-analyze not found")
+        done = subprocess.run([executable, *argv], capture_output=True, text=True, check=False)
         if done.returncode:
             raise CommandFailed(done.returncode, stderr=done.stderr)
         return done.stdout
@@ -168,7 +171,10 @@ class Systemd:
         self.invocations[unit] = f"invocation-{self.count}"
         self.active_enter[unit] = str(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000))
         if unit.endswith(".timer") and (file := self.file(unit)) is not None:
-            self.armed[unit] = file.read_text()
+            content = file.read_text()
+            schedule = deploy.timer_file(content)
+            if schedule.calendar or schedule.monotonic:
+                self.armed[unit] = content
 
     def __call__(self, verb: str, *argv: str) -> str:
         units = [word for word in argv if not word.startswith("-")]

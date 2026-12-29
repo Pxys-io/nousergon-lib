@@ -237,7 +237,7 @@ def _unit_lines(text: str) -> list[str]:
                 continue
             line = raw
         else:
-            line = pending + raw
+            line = pending + " " + raw
             pending = None
         if (len(line) - len(line.rstrip("\\"))) % 2:
             pending = line[:-1]
@@ -1209,7 +1209,7 @@ class Deployer:
                 base = self.manager_timestamp("UserspaceTimestampMonotonic", place)
             elif key in ("OnUnitActiveSec", "OnUnitInactiveSec"):
                 target = schedule.unit or f"{unit.removesuffix('.timer')}.service"
-                _, substate, active, inactive = self.show(
+                substate, active, inactive = self.show(
                     target,
                     "SubState",
                     "ActiveEnterTimestampMonotonic",
@@ -1231,7 +1231,9 @@ class Deployer:
 
     def check_timer_next(self, unit: str, place: str, file: Path) -> None:
         """Fail an active timer that names a future time but has no next run in systemd."""
-        realtime, monotonic = self.show(unit, "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
+        realtime, monotonic, substate = self.show(
+            unit, "NextElapseUSecRealtime", "NextElapseUSecMonotonic", "SubState"
+        )
 
         def present(value: str) -> bool:
             word = value.strip().lower()
@@ -1242,6 +1244,8 @@ class Deployer:
             return not word.isdigit() or int(word) not in (0, USEC_INFINITY)
 
         if present(realtime) or present(monotonic):
+            return
+        if substate.strip() == "running":  # systemd re-arms a recurring timer when its service exits
             return
         if self.timer_has_future(unit, place, file):
             raise Drift(f"{place}: {unit} names a time still to come but systemd has no next run")
@@ -1518,14 +1522,21 @@ class Deployer:
                 raise Drift(f"{place} has no enablement link")
             state, file = self.show(unit, "ActiveState", "FragmentPath")
             worker = units is not None and unit in units.workers
+            expected = resolved / "systemd" / template(unit)
             if state != "active":
-                if worker and state in ("inactive", "failed"):
-                    raise Stopped(f"{place} is {state}")
-                raise (Unproven if worker else Drift)(f"{place} is not active")
-            if Path(file).resolve() != resolved / "systemd" / template(unit):
+                past_only = (
+                    unit.endswith(".timer")
+                    and Path(file).resolve() == expected
+                    and not self.timer_has_future(unit, place, expected)
+                )
+                if not past_only:
+                    if worker and state in ("inactive", "failed"):
+                        raise Stopped(f"{place} is {state}")
+                    raise (Unproven if worker else Drift)(f"{place} is not active")
+            if Path(file).resolve() != expected:
                 raise Drift(f"{place}: systemd has not loaded this release's unit file")
             if unit.endswith(".timer"):
-                self.check_timer_next(unit, place, resolved / "systemd" / template(unit))
+                self.check_timer_next(unit, place, expected)
             if worker:  # only services have a main process
                 invocations[unit], pid = self.show(unit, "InvocationID", "MainPID")
                 if pid == "0":  # RemainAfterExit=, or a process systemd lost
@@ -2065,11 +2076,17 @@ class Deployer:
         point(root / "current", origin)
         _ = self.run(["systemctl", "daemon-reload"])
         timer_records = TimerState.read(root)
-        origin_units = self.units(origin)
+        enabled_timers = sorted(
+            {
+                Path(link).name
+                for link in self.owned()
+                if "/" in link and Path(link).name.endswith(".timer")
+            }
+        )
         desired = {
             unit: digest
-            for unit in (origin_units.enabled if origin_units else ())
-            if unit.endswith(".timer") and (digest := self.timer_digest(origin, unit)) is not None
+            for unit in enabled_timers
+            if (digest := self.timer_digest(origin, unit)) is not None
         }
         timer_restarts = self.restart_timers(timer_records, desired, target) if desired or timer_records else []
         self.log(
