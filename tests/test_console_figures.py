@@ -19,7 +19,7 @@ import pytest
 from moto import mock_aws
 
 from nousergon_lib import console_figures, run_check
-from nousergon_lib.console_figures import Entry, Options, _parse_shown  # pyright: ignore[reportPrivateUsage]
+from nousergon_lib.console_figures import Options, _parse_shown  # pyright: ignore[reportPrivateUsage]
 from nousergon_lib.fleet_check_result import key_for
 from nousergon_lib.rehearsal import namespaced_key, rehearsal_token
 from nousergon_lib.run_check import Measurement, derive
@@ -113,10 +113,6 @@ def _figures(path: Path, scripts: list[dict[str, object]],
         document["sources"] = sources
     _ = path.write_text(json.dumps(document), encoding="utf-8")
     return path
-
-
-def _entry(key: str, page: str = "home", label: str = "Spend") -> Entry:
-    return Entry(key=key, page=page, label=label, unit="usd", sql="SELECT 1")
 
 
 def _by_key(measurements: list[Measurement]) -> dict[str, Measurement]:
@@ -524,3 +520,211 @@ def test_a_mismatch_without_publish_does_not_write_the_record(
     assert code == 1
     assert '"publish": "dry-run"' in output
     assert client.list_objects_v2(Bucket=BUCKET).get("KeyCount", 0) == 1
+
+
+@mock_aws
+def test_a_tolerance_against_the_copy_matches_and_a_far_value_does_not(tmp_path: Path) -> None:
+    client = _client()
+    _put_copy(client, "copy.sqlite", NOW - timedelta(hours=1), [("home", 771.47)])
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Near", "unit": "usd",
+         "sql": "SELECT amount FROM copy.spend WHERE category = 'home'",
+         "sources": ["copy"], "tolerance": {"abs": 1, "rel": 0.005}},
+        {"page": "home", "label": "Far", "unit": "usd",
+         "sql": "SELECT amount FROM copy.spend WHERE category = 'home'",
+         "sources": ["copy"], "tolerance": {"abs": 1, "rel": 0.005}},
+    ], {"copy": "copy.sqlite"})
+    with _pages_server({"/": "home\n", "/home": "- Near: $770.92\n- Far: $700\n"}) as url:
+        measurements = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+    found = _by_key(measurements)
+    assert found["home: Near"].state == "ok"
+    assert found["home: Far"].state == "attention"
+    assert found["mismatches"].value == 1.0
+
+
+@mock_aws
+def test_a_query_with_no_result_row_is_a_finding_even_when_the_page_is_unknown(tmp_path: Path) -> None:
+    client = _client()
+    _put_json(client, "spend.json", {"rows": []})
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Spend", "unit": "usd",
+         "sql": "SELECT json_extract(j, '$.amount') FROM spend", "sources": ["spend"]},
+    ], {"spend": "spend.json"})
+    with _pages_server({"/": "home\n", "/home": "- Spend: \u2013\n"}) as url:
+        measurements = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+    found = _by_key(measurements)
+    assert found["home: Spend"].state == "attention"
+    assert "sql returned no row" in found["home: Spend"].detail
+
+
+@mock_aws
+def test_a_page_sentinel_is_ok_once_then_attention_without_cadence_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("FLEET_CHECK_RESULT_ALLOW_TEST_WRITES", "1")
+    client = _client()
+    _put_json(client, "spend.json", {"rows": [{"amount": 10}]})
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Spend", "unit": "usd",
+         "sql": "SELECT json_extract(j, '$.amount') FROM spend", "sources": ["spend"]},
+    ], {"spend": "spend.json"})
+    with _pages_server({"/": "home\n", "/home": "- Spend: not known\n"}) as url:
+        args = ["--figures", str(figures), "--pages", url, "--bucket", BUCKET,
+                "--check-id", CHECK, "--publish"]
+        first = console_figures.main(args)
+        _ = capsys.readouterr()
+        second = console_figures.main(args)
+        output = capsys.readouterr().out
+    assert first == 0
+    assert second == run_check.ATTENTION_EXIT
+    record = json.loads(client.get_object(
+        Bucket=BUCKET, Key=namespaced_key(key_for(CHECK), rehearsal_token()),
+    )["Body"].read())
+    assert record["status"] == "attention"
+    assert any(item["key"] == "home: Spend" and item["detail"].startswith("not_known")
+               for item in record["findings"])
+    assert sum(1 for line in output.splitlines() if '"step": "figures"' in line) == 1
+
+
+@mock_aws
+def test_a_previous_mismatch_does_not_make_a_page_sentinel_persistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("FLEET_CHECK_RESULT_ALLOW_TEST_WRITES", "1")
+    client = _client()
+    _put_json(client, "spend.json", {"rows": [{"amount": 10}]})
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Spend", "unit": "usd",
+         "sql": "SELECT json_extract(j, '$.amount') FROM spend", "sources": ["spend"]},
+    ], {"spend": "spend.json"})
+    with _pages_server({"/": "home\n", "/home": "- Spend: $11\n"}) as url:
+        args = ["--figures", str(figures), "--pages", url, "--bucket", BUCKET,
+                "--check-id", CHECK, "--publish"]
+        first = console_figures.main(args)
+        _ = capsys.readouterr()
+    with _pages_server({"/": "home\n", "/home": "- Spend: \u2013\n"}) as url:
+        second = console_figures.main([
+            "--figures", str(figures), "--pages", url, "--bucket", BUCKET,
+            "--check-id", CHECK, "--publish",
+        ])
+        _ = capsys.readouterr()
+    assert first == run_check.ATTENTION_EXIT
+    assert second == 0
+
+
+@mock_aws
+def test_a_partial_or_duplicate_key_previous_record_is_unknown(tmp_path: Path) -> None:
+    client = _client()
+    _put_json(client, "spend.json", {"rows": [{"amount": 10}]})
+    previous_key = namespaced_key(key_for(CHECK), rehearsal_token())
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Spend", "unit": "usd",
+         "sql": "SELECT json_extract(j, '$.amount') FROM spend", "sources": ["spend"]},
+    ], {"spend": "spend.json"})
+    partial = {"check_id": CHECK, "status": "ok", "findings": []}
+    duplicate = ('{"check_id": "console-figures", "check_id": "console-figures", "status": "ok", '
+                 '"ran_at": "2026-01-01T00:00:00+00:00", "summary": "x", "findings": [], '
+                 '"rows": [{"day": "2026-01-01"}]}')
+    with _pages_server({"/": "home\n", "/home": "- Spend: $10\n"}) as url:
+        client.put_object(Bucket=BUCKET, Key=previous_key, Body=json.dumps(partial).encode())
+        partial_result = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+        client.put_object(Bucket=BUCKET, Key=previous_key, Body=duplicate.encode())
+        duplicate_result = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+    assert _by_key(partial_result)["figures_checked"].state == "unknown"
+    assert _by_key(duplicate_result)["figures_checked"].state == "unknown"
+
+
+@mock_aws
+def test_malformed_rows_do_not_match_through_the_document_table(tmp_path: Path) -> None:
+    client = _client()
+    _put_json(client, "missing.json", {"total": 0})
+    _put_json(client, "null.json", {"rows": None, "total": 0})
+    _put_json(client, "object.json", {"rows": {}, "total": 0})
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Missing", "unit": "count",
+         "sql": "SELECT count(*) FROM missing_doc, json_each(missing_doc.j, '$.rows')",
+         "sources": ["missing"]},
+        {"page": "home", "label": "Null", "unit": "count",
+         "sql": "SELECT count(*) FROM nullrows_doc, json_each(nullrows_doc.j, '$.rows')",
+         "sources": ["nullrows"]},
+        {"page": "home", "label": "Object", "unit": "count",
+         "sql": "SELECT count(*) FROM object_doc, json_each(object_doc.j, '$.rows')",
+         "sources": ["object"]},
+    ], {"missing": "missing.json", "nullrows": "null.json", "object": "object.json"})
+    with _pages_server({
+        "/": "home\n",
+        "/home": "- Missing: 0\n- Null: 0\n- Object: 0\n",
+    }) as url:
+        measurements = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+    found = _by_key(measurements)
+    for key in ("home: Missing", "home: Null", "home: Object"):
+        assert found[key].state == "attention"
+        assert "not_known" in found[key].detail
+    assert found["mismatches"].value == 0.0
+
+
+@mock_aws
+def test_conflicting_containers_and_malformed_source_kinds_are_refused(tmp_path: Path) -> None:
+    _ = _client()
+    conflict = tmp_path / "conflict.json"
+    _ = conflict.write_text(json.dumps({
+        "scripts": [],
+        "figures": [{"page": "home", "label": "A", "unit": "count", "sql": "SELECT 1"}],
+    }), encoding="utf-8")
+    malformed_kind = _figures(tmp_path / "kind.json", [
+        {"page": "home", "label": "A", "unit": "count", "sql": "SELECT 1", "sources": ["s"]},
+    ], {"s": {"key": "a.json", "kind": False}})
+    with _pages_server({"/": "home\n", "/home": "- A: 1\n"}) as url:
+        first = console_figures.measure(Options(conflict, url, BUCKET, CHECK), NOW)
+        second = console_figures.measure(Options(malformed_kind, url, BUCKET, CHECK), NOW)
+    assert _by_key(first)["figures_checked"].state == "unknown"
+    assert _by_key(second)["figures_checked"].state == "unknown"
+
+
+@mock_aws
+def test_a_text_value_may_contain_colons_and_unknown_is_not_a_sentinel(tmp_path: Path) -> None:
+    client = _client()
+    _put_json(client, "spend.json", {"rows": [{"phase": "State: done"}]})
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Phase", "unit": "text",
+         "sql": "SELECT json_extract(j, '$.phase') FROM spend", "sources": ["spend"]},
+        {"page": "home", "label": "State", "unit": "text",
+         "sql": "SELECT 'unknown'", "sources": ["spend"]},
+        {"page": "home", "label": "Wide", "unit": "text",
+         "sql": "SELECT 'yes', 'no'", "sources": ["spend"]},
+    ], {"spend": "spend.json"})
+    with _pages_server({
+        "/": "home\n",
+        "/home": "- Phase: State: done (note) [green]\n- State: unknown\n- Wide: yes\n",
+    }) as url:
+        measurements = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+    found = _by_key(measurements)
+    assert found["home: Phase"].state == "ok"
+    assert found["home: State"].state == "ok"
+    assert found["home: Wide"].state == "attention"
+    assert "not_known" not in found["home: State"].detail
+
+
+@mock_aws
+def test_an_expired_json_valid_until_and_an_old_copy_are_unknown(tmp_path: Path) -> None:
+    client = _client()
+    _put_json(client, "spend.json", {
+        "rows": [{"amount": 10}],
+        "valid_until": (NOW - timedelta(minutes=1)).isoformat(),
+    })
+    _put_copy(client, "copy.sqlite", NOW - timedelta(days=1))
+    figures = _figures(tmp_path / "figures.json", [
+        {"page": "home", "label": "Spend", "unit": "usd",
+         "sql": "SELECT json_extract(j, '$.amount') FROM spend", "sources": ["spend"]},
+    ], {"spend": "spend.json"})
+    copy_figures = _figures(tmp_path / "copy.json", [
+        {"page": "home", "label": "Spend", "unit": "count",
+         "sql": "SELECT count(*) FROM spend", "sources": ["copy"]},
+    ], {"copy": "copy.sqlite"})
+    with _pages_server({"/": "home\n", "/home": "- Spend: $10\n"}) as url:
+        expired = console_figures.measure(Options(figures, url, BUCKET, CHECK), NOW)
+        old_copy = console_figures.measure(Options(copy_figures, url, BUCKET, CHECK), NOW)
+    assert _by_key(expired)["home: Spend"].state == "unknown"
+    assert "stale" in _by_key(expired)["home: Spend"].detail
+    assert _by_key(old_copy)["figures_checked"].state == "unknown"
+    assert "stale" in _by_key(old_copy)["figures_checked"].detail

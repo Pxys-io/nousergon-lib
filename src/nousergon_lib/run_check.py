@@ -60,14 +60,24 @@ def _positive_minutes(text: str) -> int:
     return minutes
 
 
-def add_arguments(parser: argparse.ArgumentParser, *, check_id: str) -> None:
-    """A module calls this instead of declaring the five scheduled-check arguments itself."""
+def add_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    check_id: str,
+    cadence_default: int | None = None,
+    grace_default: int | None = None,
+) -> None:
+    """A module calls this instead of declaring the five scheduled-check arguments itself.
+
+    ``cadence_default`` and ``grace_default`` make the matching option optional for a check
+    whose issue-specified command omits it; by default both are required.
+    """
     _ = parser.add_argument("--bucket", required=True, help="S3 bucket the check is published to")
     _ = parser.add_argument("--check-id", default=check_id, help="fleet check to publish (default %(default)s)")
-    _ = parser.add_argument("--cadence-minutes", type=_positive_minutes, required=True,
-                            help="minutes between scheduled runs")
-    _ = parser.add_argument("--grace-minutes", type=_positive_minutes, required=True,
-                            help="minutes a run may be late before the record is stale")
+    _ = parser.add_argument("--cadence-minutes", type=_positive_minutes, required=cadence_default is None,
+                            default=cadence_default, help="minutes between scheduled runs")
+    _ = parser.add_argument("--grace-minutes", type=_positive_minutes, required=grace_default is None,
+                            default=grace_default, help="minutes a run may be late before the record is stale")
     _ = parser.add_argument("--publish", action="store_true",
                             help="store and publish; only the scheduled unit passes this")
 
@@ -296,6 +306,7 @@ def run_check(
     grace_minutes: int,
     publish: bool = False,
     on_published: Callable[[], None] | None = None,
+    on_result: Callable[[str, str, str], None] | None = None,
 ) -> int:
     """Measure, derive the verdict with :func:`derive`, publish the record, and return the exit status.
 
@@ -323,6 +334,9 @@ def run_check(
     stays unmarked and the next run repeats it. A failure or a kill never loses it. If
     ``on_published`` raises, the run failed: the exit status is not 0.
 
+    ``on_result`` runs once after the log line with the validated status, summary and publish
+    outcome, so a caller's own step log is written from the verdict ``run_check`` actually returned.
+
     The log line names the check, its status and the publish outcome. The findings are only in the
     record. An exception while measuring, publishing or in ``on_published`` does not leave this
     function: it is reported by type and code location. That includes an interrupt, which returns 130
@@ -341,6 +355,7 @@ def run_check(
         raise ValueError("a positive cadence and grace are required: without them an old record never reads as stale")
     with _text_withheld():
         code, status, count, row = 1, STATUS_ERROR, 0, None
+        summary, outcome = "The check failed before it could measure", "failed"
         try:
             started = datetime.now(timezone.utc)
             try:
@@ -378,4 +393,6 @@ def run_check(
             code, outcome = _exit_status(exc), f"failed: {failure_location(exc)}"
         print(json.dumps({"component": check_id, "step": "check", "status": status, "findings": count,
                           "publish": outcome}), flush=True)
+        if on_result is not None:
+            on_result(status, summary, outcome)
     return code

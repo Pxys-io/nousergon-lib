@@ -1,18 +1,19 @@
 """Compare every figure shown on a console page with the source query behind it.
 
     python -m nousergon_lib.console_figures --figures FILE --pages URL --bucket BUCKET --check-id ID
-        --cadence-minutes N --grace-minutes N [--publish]
+        [--cadence-minutes N] [--grace-minutes N] [--publish]
 
 The figures file names the page and tile label of each figure, the SQL that computes its expected
 value, its unit (``usd``, ``pct``, ``count``, ``fraction`` or ``text``), and the S3 sources the
 query reads. A JSON source named ``spend`` becomes the table ``spend(j)``, one row per element of
 its ``rows`` list, and ``spend_doc(j)`` holding the whole document. A source named ``copy`` is a
 SQLite copy attached read-only; its ``copy_info.copied_at`` says how old the copy is. A source
-record written after that moment is ``moved`` and is never called a mismatch.
+record written after that moment is ``moved`` and is never called a mismatch. A JSON source whose
+``valid_until`` has passed, and a copy older than two hours, are ``not_known``.
 
 The page index at ``--pages`` has one page slug per line; each page's text is at
-``<pages>/<slug>``. Tile lines have the form ``- <label>: <value> (<note>) [<colour>]``; the label
-is everything before the ``: `` that precedes the value, so labels and values may contain colons.
+``<pages>/<slug>``. Tile lines have the form ``- <label>: <value> (<note>) [<colour>]``; labels and
+values may contain colons.
 
 ``run_check`` publishes one verdict with measurements ``figures_checked``, ``mismatches``,
 ``moved`` and ``not_known``, plus one finding per mismatch, per missing tile, per failed expected
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import re
 import sqlite3
 import tempfile
@@ -35,29 +37,30 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, cast, get_args
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
+from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
 from krepis.http_retry import request_with_retry
 from krepis.rehearsal import namespaced_key, rehearsal_token
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
-from nousergon_lib.costs.ledger.cur import S3Client, read_json_strict
+from nousergon_lib.costs.ledger.cur import S3Client
 from nousergon_lib.fleet_check_result import failure_location, key_for
 from nousergon_lib.run_check import Measurement, add_arguments, run_check
 from nousergon_lib.step_log import step_log
 
 COMPONENT = "console-figures"
 MAX_AGE = timedelta(hours=2)
-MAX_COPY_AGE = timedelta(days=2)
 CLOCK_SKEW = timedelta(minutes=5)
+DEFAULT_CADENCE_MINUTES = 1440
+DEFAULT_GRACE_MINUTES = 60
 MEASUREMENTS = ("figures_checked", "mismatches", "moved", "not_known")
 RESERVED_KEYS = frozenset((*MEASUREMENTS, "day"))
-UNITS = ("usd", "pct", "count", "fraction", "text")
-
 Unit = Literal["usd", "pct", "count", "fraction", "text"]
+UNITS = cast("tuple[Unit, ...]", get_args(Unit))
 Kind = Literal["json", "copy"]
 State = Literal["ok", "attention", "unknown"]
 TileState = Literal["found", "missing", "ambiguous"]
@@ -77,7 +80,6 @@ class Options:
     pages: str
     bucket: str
     check_id: str
-    publish: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,8 +112,9 @@ class Entry:
 class LoadedSource:
     source: Source
     document: object | None = None
+    rows: tuple[object, ...] | None = None
+    rows_invalid: bool = False
     last_modified: datetime | None = None
-    write_times: tuple[datetime, ...] = ()
     path: Path | None = None
     copied_at: datetime | None = None
     error: str = ""
@@ -135,22 +138,18 @@ class Outcome:
     value: float | None = None
 
 
+class QueryRefused(Exception):
+    """The read-only authorizer refused a statement."""
+
+
+class SourceUnusable(Exception):
+    """A source's required rows are missing or malformed."""
+
+
 def _mapping(value: object) -> dict[str, object] | None:
     if isinstance(value, dict):
         return cast("dict[str, object]", value)
     return None
-
-
-def _text(value: object) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def _first_text(values: dict[str, object], *names: str) -> str:
-    for name in names:
-        found = _text(values.get(name))
-        if found:
-            return found
-    return ""
 
 
 def _parse_iso(value: object) -> datetime | None:
@@ -169,7 +168,10 @@ def _parse_iso(value: object) -> datetime | None:
     return moment.astimezone(timezone.utc)
 
 
-def _finite_decimal(value: object) -> Decimal | None:
+_NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+
+
+def _decimal(value: object) -> Decimal | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float, Decimal)):
@@ -179,15 +181,36 @@ def _finite_decimal(value: object) -> Decimal | None:
             return None
     elif isinstance(value, str):
         text = value.strip()
-        if not text or re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", text) is None:
+        if re.fullmatch(rf"[+-]?(?:{_NUMBER}|\.[0-9]+)", text) is None:
             return None
         try:
-            number = Decimal(text)
+            number = Decimal(text.replace(",", ""))
         except InvalidOperation:
             return None
     else:
         return None
     return number if number.is_finite() else None
+
+
+def _only_alias(values: dict[str, object], names: Sequence[str], what: str) -> str | None:
+    present = [name for name in names if name in values]
+    if len(present) > 1:
+        raise ValueError(f"{what} is declared more than once")
+    return present[0] if present else None
+
+
+def _alias_text(
+    values: dict[str, object], names: Sequence[str], what: str, *, required: bool = False
+) -> str | None:
+    name = _only_alias(values, names, what)
+    if name is None:
+        if required:
+            raise ValueError(f"{what} is required")
+        return None
+    value = values[name]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{what} must be text")
+    return value.strip()
 
 
 def _source(name: str, raw: object, default_bucket: str) -> Source:
@@ -196,26 +219,33 @@ def _source(name: str, raw: object, default_bucket: str) -> Source:
     bucket = default_bucket
     local: Path | None = None
     kind_name = ""
-    key = ""
     if isinstance(raw, str):
         key = raw
     else:
         values = _mapping(raw)
         if values is None:
             raise ValueError("a source must be a key or an object")
-        key = _first_text(values, "key", "path", "url", "uri", "s3", "object", "file", "s3_key", "object_key")
+        key = _alias_text(
+            values,
+            ("key", "path", "url", "uri", "s3", "object", "file", "s3_key", "object_key"),
+            "source key",
+        ) or ""
         if "bucket" in values:
-            if not isinstance(values["bucket"], str) or not values["bucket"].strip():
+            raw_bucket = values["bucket"]
+            if not isinstance(raw_bucket, str) or not raw_bucket.strip():
                 raise ValueError("a source bucket must be text")
-            bucket = values["bucket"].strip()
-        kind_name = (_first_text(values, "kind", "type", "format") or "").strip().lower()
+            bucket = raw_bucket.strip()
+        kind_name = (_alias_text(values, ("kind", "type", "format"), "source kind") or "").lower()
+    if not key.strip():
+        raise ValueError("a source needs a key")
+    key = key.strip()
     if key.startswith("s3://"):
         parsed = urlparse(key)
         bucket = parsed.netloc or bucket
         key = parsed.path.lstrip("/")
     elif key.startswith("file://"):
         local = Path(unquote(urlparse(key).path))
-    elif key.startswith("/") and Path(key).exists():
+    elif key.startswith("/"):
         local = Path(key)
     if kind_name in ("copy", "sqlite", "sqlite3"):
         kind: Kind = "copy"
@@ -236,6 +266,8 @@ def _source_specs(value: object) -> dict[str, object]:
         for raw_name, spec in cast("dict[object, object]", value).items():
             if not isinstance(raw_name, str) or not raw_name.strip():
                 raise ValueError("a source name must be text")
+            if raw_name in found:
+                raise ValueError("a source is named more than once")
             found[raw_name] = spec
         return found
     if isinstance(value, list):
@@ -246,45 +278,48 @@ def _source_specs(value: object) -> dict[str, object]:
                 values = _mapping(item)
                 if values is None:
                     raise ValueError(f"source {position} is not a name or object")
-                name = _first_text(values, "name", "id", "source")
+                name = _alias_text(values, ("name", "id", "source"), f"source {position} name", required=True)
                 spec = values
-            if not name:
+            if not name or not name.strip():
                 raise ValueError(f"source {position} has no name")
             if name in found:
                 raise ValueError("a source is named more than once")
             found[name] = spec
         return found
-    if isinstance(value, str) and value:
-        return {value: value}
+    if isinstance(value, str) and value.strip():
+        return {value.strip(): value.strip()}
     raise ValueError("sources must be a list or object")
 
 
 def _entry_sources(
     raw_entry: dict[str, object], root_sources: dict[str, object], bucket: str
 ) -> tuple[Source, ...]:
-    if "sources" in raw_entry:
-        raw = raw_entry["sources"]
-    elif "inputs" in raw_entry:
-        raw = raw_entry["inputs"]
-    elif "source" in raw_entry:
-        raw = raw_entry["source"]
-    else:
-        raw = None
+    container = _only_alias(raw_entry, ("sources", "inputs", "source"), "entry sources")
+    if container is None:
         specs = dict(root_sources)
         return tuple(_source(name, spec, bucket) for name, spec in sorted(specs.items()))
+    raw = raw_entry[container]
     specs: dict[str, object] = {}
     if isinstance(raw, str):
-        specs[raw] = root_sources.get(raw, raw)
+        if not raw.strip():
+            raise ValueError("entry source name must be text")
+        name = raw.strip()
+        specs[name] = root_sources.get(name, raw)
     elif isinstance(raw, list):
         for position, item in enumerate(cast("list[object]", raw), start=1):
             if isinstance(item, str):
-                name, spec = item, root_sources.get(item, item)
+                if not item.strip():
+                    raise ValueError(f"entry source {position} has no name")
+                name = item.strip()
+                spec = root_sources.get(name, item)
             else:
                 values = _mapping(item)
                 if values is None:
                     raise ValueError(f"entry source {position} is not a name or object")
-                name = _first_text(values, "name", "id", "source") or _first_text(values, "key")
-                if not name:
+                name = _alias_text(values, ("name", "id", "source"), f"entry source {position} name")
+                if name is None:
+                    name = _alias_text(values, ("key",), f"entry source {position} name", required=True)
+                if name is None:
                     raise ValueError(f"entry source {position} has no name")
                 only_name = len(values) == 1 and next(iter(values)) in ("name", "id", "source")
                 spec = root_sources[name] if name in root_sources and only_name else values
@@ -303,13 +338,11 @@ def _entry_sources(
     return tuple(_source(name, spec, bucket) for name, spec in sorted(specs.items()))
 
 
-def _tolerance(value: object) -> Tolerance | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
+def _tolerance(value: object) -> Tolerance:
+    if isinstance(value, bool) or value is None:
         raise ValueError("tolerance must be a number or object")
     if isinstance(value, (int, float, Decimal, str)):
-        absolute = _finite_decimal(value)
+        absolute = _decimal(value)
         if absolute is None or absolute < 0:
             raise ValueError("tolerance must be non-negative")
         return Tolerance(absolute=absolute)
@@ -319,10 +352,12 @@ def _tolerance(value: object) -> Tolerance | None:
     allowed = {"abs", "absolute", "rel", "relative"}
     if any(key not in allowed for key in values):
         raise ValueError("unknown tolerance field")
-    absolute_value = values.get("abs", values.get("absolute"))
-    relative_value = values.get("rel", values.get("relative"))
-    absolute = _finite_decimal(absolute_value) if absolute_value is not None else Decimal(0)
-    relative = _finite_decimal(relative_value) if relative_value is not None else Decimal(0)
+    abs_name = _only_alias(values, ("abs", "absolute"), "absolute tolerance")
+    rel_name = _only_alias(values, ("rel", "relative"), "relative tolerance")
+    if abs_name is None and rel_name is None:
+        raise ValueError("tolerance needs abs or rel")
+    absolute = _decimal(values[abs_name]) if abs_name is not None else Decimal(0)
+    relative = _decimal(values[rel_name]) if rel_name is not None else Decimal(0)
     if absolute is None or relative is None or absolute < 0 or relative < 0:
         raise ValueError("tolerance must be non-negative")
     return Tolerance(absolute=absolute, relative=relative)
@@ -341,7 +376,9 @@ def _raw_entries(value: object) -> list[object]:
                 raise ValueError("a script is not an object")
             if "id" in mapped and mapped["id"] != raw_key:
                 raise ValueError("a script has two ids")
-            result.append({"id": raw_key, **mapped})
+            if "key" in mapped and mapped["key"] != raw_key:
+                raise ValueError("a script has two ids")
+            result.append({"id": raw_key, **mapped} if "key" not in mapped and "id" not in mapped else mapped)
         return result
     raise ValueError("scripts must be a list or object")
 
@@ -357,57 +394,48 @@ def _document_entries(document: object, bucket: str) -> list[Entry]:
         unit_tolerances: dict[Unit, Tolerance] = {}
         raw_list = list(cast("list[object]", document))
     else:
-        root_sources = {}
-        for name in ("sources", "inputs", "keys"):
-            if name in values:
-                root_sources = _source_specs(values[name])
-                break
+        root_container = _only_alias(values, ("sources", "inputs", "keys"), "root sources")
+        root_sources = _source_specs(values[root_container]) if root_container is not None else {}
         if "copy" in values:
             copy_spec = values["copy"]
-            if not isinstance(copy_spec, (str, dict)):
+            if not isinstance(copy_spec, (str, dict)) or (isinstance(copy_spec, str) and not copy_spec.strip()):
                 raise ValueError("copy must be a source key or object")
-            if "copy" in root_sources and root_sources["copy"] != copy_spec:
+            if "copy" in root_sources:
                 raise ValueError("copy is declared two ways")
-            root_sources.setdefault("copy", cast("object", copy_spec))
+            root_sources["copy"] = copy_spec
         default_tolerance = None
-        for name in ("tolerance", "approx", "compare"):
-            if name in values:
-                default_tolerance = _tolerance(values[name])
-                break
+        tolerance_container = _only_alias(values, ("tolerance", "approx", "compare"), "tolerance")
+        if tolerance_container is not None:
+            default_tolerance = _tolerance(values[tolerance_container])
         defaults = values.get("defaults")
         if defaults is not None:
             default_values = _mapping(defaults)
             if default_values is None:
                 raise ValueError("defaults must be an object")
-            for name in ("tolerance", "compare"):
-                if name in default_values:
-                    parsed_default = _tolerance(default_values[name])
-                    if parsed_default is not None:
-                        default_tolerance = parsed_default
-                    break
+            default_container = _only_alias(default_values, ("tolerance", "compare"), "default tolerance")
+            if default_container is not None:
+                if default_tolerance is not None:
+                    raise ValueError("tolerance is declared twice")
+                default_tolerance = _tolerance(default_values[default_container])
         unit_tolerances = {}
         if "tolerances" in values:
             raw_tolerances = _mapping(values["tolerances"])
             if raw_tolerances is None:
                 raise ValueError("tolerances must be an object")
             if {"abs", "absolute", "rel", "relative"} & set(raw_tolerances):
-                parsed_tolerance = _tolerance(raw_tolerances)
-                if parsed_tolerance is not None:
-                    default_tolerance = parsed_tolerance
+                if default_tolerance is not None:
+                    raise ValueError("tolerance is declared twice")
+                default_tolerance = _tolerance(raw_tolerances)
             else:
                 for raw_unit, raw_tolerance in raw_tolerances.items():
                     if raw_unit not in UNITS:
                         raise ValueError("unknown tolerance unit")
-                    parsed_unit = _tolerance(raw_tolerance)
-                    if parsed_unit is not None:
-                        unit_tolerances[raw_unit] = parsed_unit
-        if "scripts" in values:
-            raw_list = _raw_entries(values["scripts"])
-        elif any(name in values for name in ("figures", "entries", "tiles")):
-            for name in ("figures", "entries", "tiles"):
-                if name in values:
-                    raw_list = _raw_entries(values[name])
-                    break
+                    unit_tolerances[raw_unit] = _tolerance(raw_tolerance)
+        list_container = _only_alias(values, ("scripts", "figures", "entries", "tiles"), "figure container")
+        if list_container is not None:
+            if "sql" in values:
+                raise ValueError("figure container conflicts with sql")
+            raw_list = _raw_entries(values[list_container])
         elif "sql" in values:
             raw_list = [values]
         elif not values:
@@ -424,21 +452,40 @@ def _document_entries(document: object, bucket: str) -> list[Entry]:
             raise ValueError(f"figure {position} is not an object")
         script = raw.get("script")
         if isinstance(script, dict):
-            raw = {**cast("dict[str, object]", script), **raw}
-        elif isinstance(script, str) and "sql" not in raw:
+            script_values = cast("dict[str, object]", script)
+            outer = {key: value for key, value in raw.items() if key != "script"}
+            overlap = set(script_values) & set(outer)
+            if overlap:
+                raise ValueError(f"figure {position} repeats a script field")
+            raw = {**script_values, **outer}
+        elif isinstance(script, str):
+            if not script.strip():
+                raise ValueError(f"figure {position} has an empty script")
+            if any(name in raw for name in ("sql", "query", "select")):
+                raise ValueError(f"figure {position} repeats its sql")
             raw = {**raw, "sql": script}
-        elif script is not None and not isinstance(script, dict):
+        elif script is not None:
             raise ValueError(f"figure {position} has a malformed script")
         page_value = raw.get("page")
         if isinstance(page_value, dict):
-            page = _first_text(cast("dict[str, object]", page_value), "slug", "id", "name")
+            if any(name in raw for name in ("slug", "page_slug", "page_id")):
+                raise ValueError(f"figure {position} repeats its page")
+            page = _alias_text(cast("dict[str, object]", page_value), ("slug", "id", "name"),
+                               f"figure {position} page", required=True)
         else:
-            page = _first_text(raw, "page", "slug", "page_slug", "page_id")
+            page = _alias_text(raw, ("page", "slug", "page_slug", "page_id"), f"figure {position} page",
+                               required=True)
         label_value = raw.get("label")
         if isinstance(label_value, dict):
-            label = _first_text(cast("dict[str, object]", label_value), "label", "text", "name")
+            if any(name in raw for name in ("tile", "title", "name")):
+                raise ValueError(f"figure {position} repeats its label")
+            label = _alias_text(cast("dict[str, object]", label_value), ("label", "text", "name"),
+                                f"figure {position} label", required=True)
         else:
-            label = _first_text(raw, "label", "tile", "title") or _first_text(raw, "name")
+            label = _alias_text(raw, ("label", "tile", "title", "name"), f"figure {position} label",
+                                required=True)
+        if page is None or label is None:
+            raise ValueError(f"figure {position} needs a page and label")
         page, label = page.strip(), label.strip()
         if not page or not label:
             raise ValueError(f"figure {position} needs a page and label")
@@ -446,40 +493,30 @@ def _document_entries(document: object, bucket: str) -> list[Entry]:
         if target in used_tiles:
             raise ValueError("two figures name the same tile")
         used_tiles.add(target)
-        raw_unit = raw.get("unit")
-        if not isinstance(raw_unit, str) or raw_unit not in UNITS:
+        raw_unit = _alias_text(raw, ("unit",), f"figure {position} unit", required=True)
+        if raw_unit not in UNITS:
             raise ValueError(f"figure {position} has an unknown unit")
         unit = raw_unit
-        if "sql" in raw:
-            raw_sql = raw["sql"]
-        else:
-            raw_sql = _first_text(raw, "query", "select")
-        if not isinstance(raw_sql, str) or not raw_sql.strip():
+        raw_sql = _alias_text(raw, ("sql", "query", "select"), f"figure {position} sql", required=True)
+        if raw_sql is None:
             raise ValueError(f"figure {position} needs sql")
-        sql = raw_sql
-        explicit_key = ""
-        if "key" in raw or "id" in raw:
-            explicit = raw["key"] if "key" in raw else raw["id"]
-            if not isinstance(explicit, str) or not explicit.strip():
-                raise ValueError(f"figure {position} has an empty key")
-            explicit_key = explicit.strip()
+        explicit_key = _alias_text(raw, ("key", "id"), f"figure {position} key")
         key = explicit_key or f"{page}: {label}"
         if key in used_keys:
             raise ValueError("a figure key repeats or is reserved")
         used_keys.add(key)
-        tolerance = None
-        for name in ("tolerance", "approx", "compare"):
-            if name in raw:
-                tolerance = _tolerance(raw[name])
-                break
-        if tolerance is None:
+        tolerance: Tolerance | None = None
+        tolerance_alias = _only_alias(raw, ("tolerance", "approx", "compare"), f"figure {position} tolerance")
+        if tolerance_alias is not None:
+            tolerance = _tolerance(raw[tolerance_alias])
+        else:
             tolerance = unit_tolerances.get(unit, default_tolerance)
         entries.append(Entry(
             key=key,
             page=page,
             label=label,
             unit=unit,
-            sql=sql,
+            sql=raw_sql,
             sources=_entry_sources(raw, root_sources, bucket),
             tolerance=tolerance,
         ))
@@ -545,12 +582,12 @@ def _tile_bodies(text: str) -> list[str]:
 
 def _lookup_tile(bodies: Sequence[str], label: str) -> tuple[TileState, str]:
     found: list[str] = []
+    prefix = f"{label}: "
     for body in bodies:
-        if ": " not in body:
-            continue
-        found_label, value = body.rsplit(": ", 1)
-        if found_label.strip() == label:
-            found.append(value.strip())
+        if body.startswith(prefix):
+            found.append(body[len(prefix):].strip())
+        elif body == f"{label}:":
+            found.append("")
     if not found:
         return "missing", ""
     if len(found) != 1:
@@ -590,40 +627,38 @@ def _fetch_bytes(source: Source, s3: S3Client) -> tuple[bytes, datetime | None]:
     return data, _parse_iso(response.get("LastModified"))
 
 
-_WRITE_TIME_KEYS = (
-    "generated_utc", "written_utc", "updated_utc", "timestamp",
-    "generated_at", "written_at", "updated_at",
-)
-
-
-def _write_times(document: object, last_modified: datetime | None) -> tuple[datetime, ...]:
-    found: list[datetime] = []
-    values = _mapping(document)
-    if values is not None:
-        for name in _WRITE_TIME_KEYS:
-            moment = _parse_iso(values.get(name))
-            if moment is not None:
-                found.append(moment)
-    if last_modified is not None:
-        found.append(last_modified)
-    return tuple(found)
-
-
-def _load_json(source: Source, s3: S3Client) -> LoadedSource:
+def _load_json(source: Source, s3: S3Client, now: datetime) -> LoadedSource:
     try:
         data, modified = _fetch_bytes(source, s3)
         raw_document = json_document(data.decode("utf-8"))
+        rows: tuple[object, ...] | None = None
+        rows_invalid = False
         if isinstance(raw_document, dict):
             document: object = cast("dict[str, object]", raw_document)
+            values = cast("dict[str, object]", raw_document)
+            if "rows" in values:
+                raw_rows = values["rows"]
+                if isinstance(raw_rows, list):
+                    rows = tuple(cast("list[object]", raw_rows))
+                else:
+                    rows_invalid = True
+            if "valid_until" in values:
+                valid_until = _parse_iso(values["valid_until"])
+                if valid_until is None:
+                    raise ValueError("valid_until is not a time")
+                if now > valid_until:
+                    return LoadedSource(source=source, error="stale")
         elif isinstance(raw_document, list):
             document = cast("list[object]", raw_document)
+            rows = tuple(cast("list[object]", raw_document))
         else:
             raise ValueError("json source must be an object or a list")
         return LoadedSource(
             source=source,
             document=document,
+            rows=rows,
+            rows_invalid=rows_invalid,
             last_modified=modified,
-            write_times=_write_times(document, modified),
         )
     except Exception as exc:  # noqa: BLE001 - an unreadable source is not_known, never a match
         return LoadedSource(source=source, error=type(exc).__name__)
@@ -658,58 +693,43 @@ def _quote(name: str) -> str:
 
 
 def _create_json_source(connection: sqlite3.Connection, source: LoadedSource) -> None:
-    document = source.document
-    values = _mapping(document)
-    rows: list[object] | None = None
-    if values is not None:
-        if isinstance(values.get("rows"), list):
-            rows = list(cast("list[object]", values["rows"]))
-    elif isinstance(document, list):
-        rows = list(cast("list[object]", document))
+    if source.rows_invalid:
+        raise SourceUnusable("source rows are malformed")
     doc_table = _quote(f"{source.source.name}_doc")
     _ = connection.execute(f"CREATE TABLE {doc_table} (j TEXT)")  # noqa: S608 - quoted identifier
     _ = connection.execute(
         f"INSERT INTO {doc_table} (j) VALUES (?)",  # noqa: S608 - quoted identifier
-        (json.dumps(document),),
+        (json.dumps(source.document),),
     )
-    if rows is None:
-        return
     table = _quote(source.source.name)
+    if source.rows is None:
+        _ = connection.execute(
+            f"CREATE VIEW {table} AS SELECT cf_unavailable() AS j"  # noqa: S608 - quoted identifier
+        )
+        return
     _ = connection.execute(f"CREATE TABLE {table} (j TEXT)")  # noqa: S608 - quoted identifier
     _ = connection.executemany(
         f"INSERT INTO {table} (j) VALUES (?)",  # noqa: S608 - quoted identifier
-        [(json.dumps(row),) for row in rows],
+        [(json.dumps(row),) for row in source.rows],
     )
 
 
-def _read_only_authorizer(
-    action: int, arg1: str | None, arg2: str | None, _db: str | None, _source: str | None
-) -> int:
-    # json_each/json_tree initialise their eponymous virtual table by updating sqlite_master.
-    # query_only is already ON, so a user statement cannot use that exception to write.
-    if action == sqlite3.SQLITE_UPDATE and arg1 == "sqlite_master":
-        return sqlite3.SQLITE_OK
-    allowed = {
-        sqlite3.SQLITE_SELECT,
-        sqlite3.SQLITE_READ,
-        sqlite3.SQLITE_FUNCTION,
-        sqlite3.SQLITE_RECURSIVE,
-    }
-    if action not in allowed:
-        return sqlite3.SQLITE_DENY
-    if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() == "load_extension":
-        return sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_OK
+def _unavailable() -> None:
+    raise sqlite3.OperationalError("source rows unavailable")
 
 
 def _run_query(
     entry: Entry, json_sources: Sequence[LoadedSource], copies: Sequence[LoadedSource]
 ) -> list[tuple[object, ...]]:
+    for source in json_sources:
+        if source.rows is None and re.search(r"\$\s*\.\s*rows\b", entry.sql, re.IGNORECASE):
+            raise SourceUnusable("source rows are unavailable")
     with closing(sqlite3.connect(":memory:", uri=True)) as connection:
+        connection.create_function("cf_unavailable", 0, _unavailable)
         table_names: set[str] = set()
         for source in json_sources:
-            if source.document is None:
-                continue
+            if source.document is None and not source.rows_invalid:
+                raise SourceUnusable("source document is unavailable")
             for name in (source.source.name, f"{source.source.name}_doc"):
                 if name in table_names:
                     raise ValueError("source table names collide")
@@ -717,42 +737,46 @@ def _run_query(
             _create_json_source(connection, source)
         for copy in copies:
             if copy.path is None:
-                continue
+                raise SourceUnusable("copy file is unavailable")
             alias = _quote(copy.source.name)
             uri = f"{copy.path.as_uri()}?mode=ro"
             _ = connection.execute(f"ATTACH DATABASE ? AS {alias}", (uri,))
         _ = connection.execute("PRAGMA query_only = ON")
-        connection.set_authorizer(_read_only_authorizer)
-        cursor = connection.execute(entry.sql)
-        return cast("list[tuple[object, ...]]", cursor.fetchall())
+        denied = False
 
+        def authorizer(action: int, arg1: str | None, arg2: str | None, db: str | None, _source: str | None) -> int:
+            nonlocal denied
+            if action == sqlite3.SQLITE_UPDATE and arg1 == "sqlite_master" and db == "main":
+                return sqlite3.SQLITE_OK
+            allowed = {
+                sqlite3.SQLITE_SELECT,
+                sqlite3.SQLITE_READ,
+                sqlite3.SQLITE_FUNCTION,
+                sqlite3.SQLITE_RECURSIVE,
+            }
+            if action not in allowed or (action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() == "load_extension"):
+                denied = True
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
 
-_NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
-
-
-def _decimal(value: object) -> Decimal | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float, Decimal)):
+        connection.set_authorizer(authorizer)
         try:
-            number = Decimal(str(value))
-        except InvalidOperation:
-            return None
-    elif isinstance(value, str):
-        text = value.strip()
-        if re.fullmatch(rf"[+-]?(?:{_NUMBER}|\.[0-9]+)", text) is None:
-            return None
-        try:
-            number = Decimal(text.replace(",", ""))
-        except InvalidOperation:
-            return None
-    else:
-        return None
-    return number if number.is_finite() else None
+            cursor = connection.execute(entry.sql)
+            rows = cast("list[tuple[object, ...]]", cursor.fetchmany(2))
+        except sqlite3.DatabaseError as exc:
+            text = str(exc).lower()
+            if denied or "not authorized" in text or "readonly" in text or "read-only" in text:
+                raise QueryRefused() from exc
+            if "user-defined function raised exception" in text:
+                raise SourceUnusable("source rows are unavailable") from exc
+            raise
+        return rows
 
 
 def _qualifier(text: str) -> tuple[str, str]:
-    match = re.match(r"^(at least|at most|more than|less than|over|under|>=|<=|>|<|≥|≤)\s+", text, re.IGNORECASE)
+    match = re.match(
+        r"^(at least|at most|more than|less than|over|under|>=|<=|>|<|≥|≤)\s+", text, re.IGNORECASE
+    )
     if match is None:
         return "", text
     word = match.group(1).lower()
@@ -816,6 +840,8 @@ def _parse_expected(value: object, unit: Unit, row: tuple[object, ...]) -> Parse
     if value is None:
         return None
     if unit == "text":
+        if len(row) != 1:
+            return None
         return Parsed(kind="text", text=str(value))
     if unit == "fraction":
         if len(row) == 2:
@@ -931,25 +957,47 @@ def _source_names(entry: Entry) -> str:
 
 
 def _is_not_known(raw: str) -> bool:
-    stripped = raw.strip().lower()
-    return stripped in ("", "-", "–", "—", "not known", "unknown")
+    return raw.strip().casefold() in ("–", "not known")
+
+
+def _read_previous_record(s3: S3Client, bucket: str, key: str) -> dict[str, object] | None:
+    try:
+        found = s3.get_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        response = cast("dict[str, dict[str, str]]", exc.response)
+        if response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            return None
+        raise
+    raw = cast("_Readable", found["Body"]).read()
+    parsed = json_document(raw.decode("utf-8"))
+    values = _mapping(parsed)
+    if values is None:
+        raise ValueError("previous record is not an object")
+    return values
 
 
 def _previous_not_known(s3: S3Client, bucket: str, check_id: str, entries: Sequence[Entry]) -> set[str]:
     key = namespaced_key(key_for(check_id), rehearsal_token())
-    record = read_json_strict(s3, bucket, key)
-    if record is None:
+    values = _read_previous_record(s3, bucket, key)
+    if values is None:
         return set()
-    values = dict(record)
     if values.get("check_id") != check_id:
         raise ValueError("previous record has another check_id")
-    if values.get("status") not in ("ok", "attention", "error"):
+    status = values.get("status")
+    if status not in ("ok", "attention", "error"):
         raise ValueError("previous record has no valid status")
+    if _parse_iso(values.get("ran_at")) is None:
+        raise ValueError("previous record has no run time")
+    if not isinstance(values.get("summary"), str):
+        raise ValueError("previous record has no summary")
+    if "label" in values and not isinstance(values["label"], str):
+        raise ValueError("previous record label is not text")
     findings = values.get("findings")
     if not isinstance(findings, list):
         raise ValueError("previous record findings is not a list")
     entry_keys = {entry.key for entry in entries}
     found: set[str] = set()
+    mismatch_keys: set[str] = set()
     for item in cast("list[object]", findings):
         finding = _mapping(item)
         if finding is None:
@@ -957,23 +1005,46 @@ def _previous_not_known(s3: S3Client, bucket: str, check_id: str, entries: Seque
         item_key = finding.get("key")
         detail = finding.get("detail")
         condition = finding.get("condition")
-        if not isinstance(item_key, str) or not isinstance(detail, str):
+        if not isinstance(item_key, str) or not item_key or not isinstance(detail, str):
             raise ValueError("previous finding has no key or detail")
         if condition is not None and not isinstance(condition, str):
             raise ValueError("previous finding condition is not text")
+        if "pages" in finding and not isinstance(finding["pages"], bool):
+            raise ValueError("previous finding pages is not a bool")
         if item_key in entry_keys and (detail.startswith("not_known ") or condition == "not_known"):
             found.add(item_key)
+        if detail.startswith("mismatch ") or condition == "mismatch":
+            mismatch_keys.add(item_key)
     rows = values.get("rows")
-    if rows is not None:
-        if not isinstance(rows, list):
-            raise ValueError("previous record rows is not a list")
+    if rows is None:
+        if status in ("ok", "attention"):
+            raise ValueError("previous record has no day row")
+    else:
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("previous record rows is not a non-empty list")
         for item in cast("list[object]", rows):
             row = _mapping(item)
             if row is None:
                 raise ValueError("previous row is not an object")
-            for item_key in entry_keys:
-                marker = row.get(item_key)
-                if isinstance(marker, (int, float)) and not isinstance(marker, bool) and marker == 1:
+            if not isinstance(row.get("day"), str) or not cast("str", row.get("day")):
+                raise ValueError("previous row has no day")
+            for metric in MEASUREMENTS:
+                value = row.get(metric)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError("previous row is missing a count")
+                if not math.isfinite(float(value)):
+                    raise ValueError("previous row value is not finite")
+            for item_key, value in row.items():
+                if not item_key:
+                    raise ValueError("previous row key is not text")
+                if item_key == "day" or item_key in MEASUREMENTS:
+                    continue
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError("previous row value is not a number")
+                if not math.isfinite(float(value)):
+                    raise ValueError("previous row value is not finite")
+                not_known_count = cast("int | float", row["not_known"])
+                if item_key in entry_keys and item_key not in mismatch_keys and value == 1 and not_known_count > 0:
                     found.add(item_key)
     return found
 
@@ -990,7 +1061,7 @@ def _unknown_measurements(entries: Sequence[Entry], detail: str, now: datetime) 
     return results
 
 
-def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, str]:
+def measure(options: Options, now: datetime) -> list[Measurement]:
     boto3 = importlib.import_module("boto3")
     s3 = cast("S3Client", cast("_Boto3", boto3).client("s3"))
     entries: list[Entry] = []
@@ -1012,10 +1083,12 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
     with tempfile.TemporaryDirectory() as folder:
         if not fatal:
             needed: set[Source] = {source for entry in entries for source in entry.sources}
-            ordered = sorted(needed, key=lambda item: (item.kind, item.name, item.key, item.bucket, str(item.local)))
+            ordered = sorted(
+                needed, key=lambda item: (item.kind, item.name, item.key, item.bucket, str(item.local))
+            )
             for position, source in enumerate(ordered, start=1):
                 if source.kind == "json":
-                    loaded[source] = _load_json(source, s3)
+                    loaded[source] = _load_json(source, s3, now)
                 else:
                     loaded[source] = _load_copy(source, s3, Path(folder), position)
             for source in ordered:
@@ -1031,7 +1104,7 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                 if item.copied_at > now + CLOCK_SKEW:
                     fatal = f"copy {source.key} copied_at is in the future"
                     break
-                if now - item.copied_at > MAX_COPY_AGE:
+                if now - item.copied_at > MAX_AGE:
                     fatal = f"copy {source.key} is stale: copied_at {item.copied_at.isoformat()}"
                     break
             if not fatal:
@@ -1040,7 +1113,7 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                 except Exception as exc:  # noqa: BLE001 - an unreadable previous record is not no history
                     fatal = f"previous record could not be read: {failure_location(exc)}"
         if fatal:
-            return _unknown_measurements(entries, fatal, now), fatal, "unknown"
+            return _unknown_measurements(entries, fatal, now)
 
         outcomes: list[Outcome] = []
         checked = mismatches = moved = not_known = 0
@@ -1071,7 +1144,7 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                 detail = f"not_known {entry.page} {entry.label}: source could not be read: {names}"
                 persistent = entry.key in previous
                 outcomes.append(Outcome(
-                    entry, detail, "attention" if persistent else "unknown", 1.0 if persistent else None,
+                    entry, detail, "attention" if persistent else "unknown", None,
                 ))
                 continue
             copies = [
@@ -1083,9 +1156,8 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                 copy_times = [item.copied_at for item in copies if item.copied_at is not None]
                 copied_at = min(copy_times)
                 if any(
-                    moment > copied_at
+                    item.last_modified is not None and item.last_modified > copied_at
                     for item in json_sources
-                    for moment in item.write_times
                 ):
                     moved += 1
                     outcomes.append(Outcome(
@@ -1094,15 +1166,40 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                         "ok",
                     ))
                     continue
+            page_sentinel = _is_not_known(shown_raw)
             try:
                 rows = _run_query(entry, json_sources, copies)
-            except Exception as exc:  # noqa: BLE001 - a refused or broken query is never a match
+            except QueryRefused:
                 not_known += 1
                 detail = (
                     f"not_known {entry.page} {entry.label}: query refused or failed: "
-                    f"{type(exc).__name__}; source {_source_names(entry)}"
+                    f"QueryRefused; source {_source_names(entry)}"
                 )
-                outcomes.append(Outcome(entry, detail, "attention", 1.0))
+                outcomes.append(Outcome(entry, detail, "attention"))
+                continue
+            except SourceUnusable:
+                not_known += 1
+                detail = (
+                    f"not_known {entry.page} {entry.label}: expected source rows are unavailable; "
+                    f"source {_source_names(entry)}"
+                )
+                outcomes.append(Outcome(entry, detail, "attention"))
+                continue
+            except Exception as exc:  # noqa: BLE001 - a refused or broken query is never a match
+                not_known += 1
+                if page_sentinel:
+                    persistent = entry.key in previous
+                    detail = f"not_known {entry.page} {entry.label}: page shows no value"
+                    outcomes.append(Outcome(
+                        entry, detail, "attention" if persistent else "ok",
+                        1.0 if not persistent else None,
+                    ))
+                else:
+                    detail = (
+                        f"not_known {entry.page} {entry.label}: query refused or failed: "
+                        f"{type(exc).__name__}; source {_source_names(entry)}"
+                    )
+                    outcomes.append(Outcome(entry, detail, "attention"))
                 continue
             if not rows:
                 not_known += 1
@@ -1110,17 +1207,37 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                     f"not_known {entry.page} {entry.label}: sql returned no row; "
                     f"source {_source_names(entry)}"
                 )
-                outcomes.append(Outcome(entry, detail, "attention", 1.0))
+                outcomes.append(Outcome(entry, detail, "attention"))
                 continue
             if len(rows) != 1:
                 not_known += 1
                 detail = (
-                    f"not_known {entry.page} {entry.label}: sql returned {len(rows)} rows; "
+                    f"not_known {entry.page} {entry.label}: sql returned more than one row; "
                     f"source {_source_names(entry)}"
                 )
-                outcomes.append(Outcome(entry, detail, "attention", 1.0))
+                outcomes.append(Outcome(entry, detail, "attention"))
                 continue
             row = rows[0]
+            if page_sentinel:
+                width = 2 if entry.unit == "fraction" else 1
+                bad_width = len(row) != width and not (entry.unit == "fraction" and len(row) == 1)
+                if bad_width or (any(value is not None for value in row)
+                                 and _parse_expected(row[0], entry.unit, row) is None):
+                    not_known += 1
+                    detail = (
+                        f"not_known {entry.page} {entry.label}: expected value could not be read; "
+                        f"source {_source_names(entry)}"
+                    )
+                    outcomes.append(Outcome(entry, detail, "attention"))
+                    continue
+                not_known += 1
+                persistent = entry.key in previous
+                detail = f"not_known {entry.page} {entry.label}: page shows no value"
+                outcomes.append(Outcome(
+                    entry, detail, "attention" if persistent else "ok",
+                    1.0 if not persistent else None,
+                ))
+                continue
             expected_value = row[0] if row else None
             expected = _parse_expected(expected_value, entry.unit, row)
             if expected is None:
@@ -1129,15 +1246,7 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                     f"not_known {entry.page} {entry.label}: expected value could not be read; "
                     f"source {_source_names(entry)}"
                 )
-                outcomes.append(Outcome(entry, detail, "attention", 1.0))
-                continue
-            if _is_not_known(shown_raw):
-                not_known += 1
-                detail = f"not_known {entry.page} {entry.label}: page shows no value"
-                persistent = entry.key in previous
-                outcomes.append(Outcome(
-                    entry, detail, "attention" if persistent else "ok", 1.0,
-                ))
+                outcomes.append(Outcome(entry, detail, "attention"))
                 continue
             expected = _rounded(expected, entry.unit)
             expected_text = _format_parsed(expected, entry.unit)
@@ -1148,7 +1257,7 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                     f"mismatch {entry.page} {entry.label}: shown value could not be parsed; "
                     f"expected {expected_text}; source {_source_names(entry)}"
                 )
-                outcomes.append(Outcome(entry, detail, "attention", 1.0))
+                outcomes.append(Outcome(entry, detail, "attention"))
                 continue
             shown_text = _format_parsed(shown, entry.unit)
             if _same(expected, shown, entry.unit, entry.tolerance):
@@ -1161,26 +1270,16 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                     f"mismatch {entry.page} {entry.label}: shown {shown_text}; expected {expected_text}; "
                     f"source {_source_names(entry)}"
                 )
-                outcomes.append(Outcome(entry, detail, "attention", 1.0))
+                outcomes.append(Outcome(entry, detail, "attention"))
 
-        results: list[Measurement] = [
-            Measurement(
-                key="figures_checked", state="ok", detail=f"{checked} figures checked",
-                observed_at=now, max_age=MAX_AGE, final_at=now, value=float(checked),
-            ),
-            Measurement(
-                key="mismatches", state="ok", detail=f"{mismatches} mismatches",
-                observed_at=now, max_age=MAX_AGE, final_at=now, value=float(mismatches),
-            ),
-            Measurement(
-                key="moved", state="ok", detail=f"{moved} moved",
-                observed_at=now, max_age=MAX_AGE, final_at=now, value=float(moved),
-            ),
-            Measurement(
-                key="not_known", state="ok", detail=f"{not_known} not known",
-                observed_at=now, max_age=MAX_AGE, final_at=now, value=float(not_known),
-            ),
-        ]
+        count_values = (checked, mismatches, moved, not_known)
+        results: list[Measurement] = []
+        for position, key in enumerate(MEASUREMENTS):
+            count = count_values[position]
+            results.append(Measurement(
+                key=key, state="ok", detail=f"{count} {key.replace('_', ' ')}",
+                observed_at=now, max_age=MAX_AGE, final_at=now, value=float(count),
+            ))
         for outcome in outcomes:
             results.append(Measurement(
                 key=outcome.entry.key,
@@ -1191,21 +1290,7 @@ def _measure(options: Options, now: datetime) -> tuple[list[Measurement], str, s
                 final_at=now,
                 value=outcome.value,
             ))
-        detail = (
-            f"{checked} checked: {mismatches} mismatches, {moved} moved, {not_known} not known; "
-            + "; ".join(f"{item.entry.key} {item.state}" for item in outcomes)
-        )
-        if any(item.state == "unknown" for item in outcomes):
-            state = "unknown"
-        elif any(item.state == "attention" for item in outcomes):
-            state = "attention"
-        else:
-            state = "ok"
-        return results, detail, state
-
-
-def measure(options: Options, now: datetime) -> list[Measurement]:
-    return _measure(options, now)[0]
+        return results
 
 
 def _figure_keys(path: Path, bucket: str) -> tuple[str, ...]:
@@ -1222,34 +1307,44 @@ def main(argv: Sequence[str] | None = None) -> int:
                             allow_abbrev=False)
     _ = parser.add_argument("--figures", type=Path, required=True, help="JSON file describing each figure")
     _ = parser.add_argument("--pages", required=True, help="URL of the page index, one slug per line")
-    add_arguments(parser, check_id=COMPONENT)
+    add_arguments(
+        parser, check_id=COMPONENT,
+        cadence_default=DEFAULT_CADENCE_MINUTES, grace_default=DEFAULT_GRACE_MINUTES,
+    )
     args = parser.parse_args(argv)
-    figures = cast("Path", args.figures)
-    pages = cast(str, args.pages)
-    bucket = cast(str, args.bucket)
-    check_id = cast(str, args.check_id)
-    publish = cast(bool, args.publish)
-    options = Options(figures=figures, pages=pages, bucket=bucket, check_id=check_id, publish=publish)
+    options = Options(
+        figures=cast("Path", args.figures),
+        pages=cast("str", args.pages),
+        bucket=cast("str", args.bucket),
+        check_id=cast("str", args.check_id),
+    )
     now = datetime.now(timezone.utc)
-    logged = {"detail": "", "state": "unknown"}
+    observed = {"status": "error", "summary": "", "outcome": "failed"}
 
     def measured() -> list[Measurement]:
-        results, detail, state = _measure(options, now)
-        logged["detail"] = detail
-        logged["state"] = state
-        return results
+        return measure(options, now)
+
+    def on_result(status: str, summary: str, outcome: str) -> None:
+        observed.update(status=status, summary=summary, outcome=outcome)
 
     code = run_check(
-        check_id,
+        options.check_id,
         measured,
         label="Console figures",
-        expected=_figure_keys(figures, bucket),
-        bucket=bucket,
-        cadence_minutes=cast(int, args.cadence_minutes),
-        grace_minutes=cast(int, args.grace_minutes),
-        publish=publish,
+        expected=_figure_keys(options.figures, options.bucket),
+        bucket=options.bucket,
+        cadence_minutes=cast("int", args.cadence_minutes),
+        grace_minutes=cast("int", args.grace_minutes),
+        publish=cast("bool", args.publish),
+        on_result=on_result,
     )
-    step_log(check_id, "figures", uuid4().hex, state=logged["state"], detail=logged["detail"])
+    status = observed["status"]
+    outcome = observed["outcome"]
+    log_state = status if outcome in ("published", "dry-run") else "error"
+    detail = observed["summary"]
+    if outcome not in ("published", "dry-run"):
+        detail = f"{detail}; publish {outcome}"
+    step_log(options.check_id, "figures", uuid4().hex, state=log_state, detail=detail)
     return code
 
 
