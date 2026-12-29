@@ -1246,6 +1246,7 @@ def _check_product(
         except CommandFailed as failure:
             raise Refused(f"{place} exited {failure.returncode}") from None
     rendered = _unit_lines(built / "systemd")
+    _check_aws_home(rendered, built / "config")
     if not release.staged:
         _check_deploy_home(block, rendered)
     for unit in sorted(rendered):
@@ -1257,6 +1258,50 @@ def _check_product(
     if extra.expected_units and _unit_lines(built / "config/expected-units") != rendered:
         raise Refused("the rendered units differ from expected-units/")
     return sorted(rendered), Path(python)
+
+
+_SYSTEMD_TRUE = {"yes", "true", "on", "1"}
+
+
+def _check_aws_home(units: Mapping[str, list[str]], config: Path) -> None:
+    """Check shell command starts, not every mention of aws in a configuration value."""
+    aws_command = re.compile(r"(?:^|\$\(|[|;!(]|&&)[ \t]*(?:(?:if|exec)[ \t]+)*aws[ \t]+[a-z]")
+    # systemd.service(5) and systemd.socket(5) put commands in Exec directives. A shell's
+    # -c argument can start a new command without any separator from the unit's point of view.
+    exec_line = re.compile(r"^[ \t]*Exec(?:Condition|Start(?:Pre|Post)?|Reload|Stop(?:Pre|Post)?)[ \t]*=[ \t]*[-@:+!|]*")
+    shell = re.compile(r"^(?:\S*/)?(?:sh|bash|dash|ksh|zsh)[ \t]+-[a-z]*c[a-z]*[ \t]+['\"]")
+    logical = {unit: "\n".join(lines).replace("\\\n", " ") for unit, lines in units.items()}
+    runs_aws = any(
+        aws_command.search(shell.sub("", line[start.end() :]))
+        for text in logical.values()
+        for line in text.splitlines()
+        if (start := exec_line.match(line))
+    )
+    for path in sorted(config.rglob("*.conf")):
+        if not path.is_dir():
+            runs_aws = any(aws_command.search(line) for line in _uncommented_lines(path)) or runs_aws
+    if not runs_aws:
+        return
+
+    for unit, text in sorted(logical.items()):
+        if not unit.endswith(".service"):
+            continue
+        parts = host_release.SECTION.split(text)
+        dynamic, home = "", False
+        for section, body in zip(parts[1::2], parts[2::2]):
+            if section != "Service":
+                continue
+            for line in body.splitlines():
+                name, separator, value = line.partition("=")
+                if not separator:
+                    continue
+                name, value = name.strip(), value.strip()
+                if name == "DynamicUser":
+                    dynamic = value.lower()
+                elif name == "Environment":
+                    home = bool(value) and (any(word.startswith("HOME=") for word in shlex.split(value)) or home)
+        if dynamic in _SYSTEMD_TRUE and not home:
+            raise Refused(f"{unit}: runs as a dynamic user and sets no HOME; the aws command does not start without one")
 
 
 def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
@@ -1282,7 +1327,7 @@ def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
                     starts.append(value)
                 else:
                     starts.clear()
-        if protect not in {"yes", "true", "on", "1", "tmpfs"}:
+        if protect not in _SYSTEMD_TRUE and protect != "tmpfs":
             continue
         for command in starts:
             # Any program that deploys this configuration: `python -m nousergon_lib.host_deploy` or a
@@ -1297,10 +1342,11 @@ def _check_deploy_home(block: Deploy, units: Mapping[str, list[str]]) -> None:
 
 def _unit_lines(folder: Path) -> dict[str, list[str]]:
     """Each unit file's lines, without comments."""
-    return {
-        path.name: [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
-        for path in folder.iterdir()
-    }
+    return {path.name: _uncommented_lines(path) for path in folder.iterdir()}
+
+
+def _uncommented_lines(path: Path) -> list[str]:
+    return [line for line in path.read_text().splitlines() if not line.lstrip().startswith(("#", ";"))]
 
 
 if __name__ == "__main__":
