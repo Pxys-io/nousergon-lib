@@ -66,11 +66,12 @@ class FakeGitHub:
 
 
 def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: tuple[str, ...] = (),
-             version: str = "1.0.0") -> Follower:
+             version: str = "1.0.0", pattern: str | None = None, lock_path: Path | None = None) -> Follower:
     config = tmp_path / "product" / "config.yaml"
     config.parent.mkdir()
     release = json.dumps({"version": version, "lock_sha256": hashlib.sha256(OLD).hexdigest(), "staged": False},
                          separators=(", ", ": "))
+    lock_source = f"lock_path: {lock_path}" if lock_path is not None else "lock_asset: host.lock"
     _ = config.write_text(f"""deploy:
   product: example
   user: root
@@ -81,12 +82,12 @@ def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: 
   release: {release}
   source: {{repository: example/config, config: product/config.yaml}}
   package: product
-  lock_asset: host.lock
+  {lock_source}
   release_url_template: "{TEMPLATE}"
   metric: {{namespace: Example, region: example-region}}
 """)
     settings = Settings(agent_pr_function=OPENER, follow=CONFIG,
-                        merge=merge)
+                        merge=merge, versions={} if pattern is None else {CONFIG[0]: pattern})
     return Follower(settings, tmp_path, "example/config", "b" * 40, github, fetch=lambda url: NEW,
                     open_pull=lambda branch, title, body: asked.append(title) or True,
                     merge_pull=lambda pull, head: asked.append((pull, head)) or True,
@@ -296,6 +297,68 @@ def test_a_post_release_pin_is_offered_the_newer_post_release(tmp_path: Path, ca
     ))
     line, asked = outcome(tmp_path, github, capsys, version="0.0.1.post9")
     assert (line["outcome"], asked) == ("opened", ["chore(example): follow release 0.0.1.post45"])
+
+
+POST_PIN = "0.0.1.post65"
+POST_NEW = "0.0.1.post66"
+POST_PATTERN = "0.0.1.post*"
+LINE_RELEASES = {
+    POST_NEW: "2026-12-23T00:00:00Z",
+    "0.1.0": "2026-12-21T00:00:00Z",
+    POST_PIN: "2026-12-01T00:00:00Z",
+}
+
+
+def line_follower(tmp_path: Path, asked: list[object], *, pattern: str = POST_PATTERN,
+                  pypi: bool = False, with_lock: bool = True) -> tuple[Follower, FakeGitHub]:
+    github = FakeGitHub(releases=tuple(
+        {"tag_name": f"v{version}", "draft": False, "prerelease": False, "published_at": published,
+         "assets": [{"name": "host.lock"}] if version == POST_PIN or (version == POST_NEW and with_lock) else []}
+        for version, published in LINE_RELEASES.items()
+    ))
+    event = follower(tmp_path, github, asked, version=POST_PIN, pattern=pattern,
+                     lock_path=Path("product/host.lock") if pypi else None)
+    if pypi:
+        event.fetch_json = lambda url: {"releases": {
+            version: [{"upload_time_iso_8601": published, "yanked": False}]
+            for version, published in LINE_RELEASES.items()
+        }}
+        event.compile_lock = lambda root, path, package, version: NEW
+    return event, github
+
+
+@pytest.mark.parametrize("pypi", [False, True], ids=["github", "pypi"])
+def test_a_pattern_leaves_out_the_public_release_line(tmp_path: Path, capsys, pypi: bool) -> None:
+    asked: list[object] = []
+    event, _ = line_follower(tmp_path, asked, pypi=pypi)
+    assert run(event, "test") == 0
+    line = json.loads(capsys.readouterr().out)
+    assert (line["outcome"], line["newest"], line["behind_hours"]) == ("opened", POST_NEW, 6.0)
+    assert asked == [f"chore(example): follow release {POST_NEW}"]
+
+
+def test_a_matching_release_without_its_lock_still_fails(tmp_path: Path, capsys) -> None:
+    asked: list[object] = []
+    event, github = line_follower(tmp_path, asked, with_lock=False)
+    assert run(event, "test") == 1
+    line = json.loads(capsys.readouterr().out)
+    assert (line["outcome"], line["reason"]) == ("failed", "release_without_lock")
+    assert not asked and not github.written
+
+
+@pytest.mark.parametrize("pypi", [False, True], ids=["github", "pypi"])
+def test_published_releases_outside_the_pattern_are_not_current(tmp_path: Path, capsys, pypi: bool) -> None:
+    asked: list[object] = []
+    event, github = line_follower(tmp_path, asked, pattern="0.0.2.*", pypi=pypi)
+    assert run(event, "test") == 1
+    line = json.loads(capsys.readouterr().out)
+    assert (line["outcome"], line["reason"]) == ("failed", "no_published_release")
+    assert not asked and not github.written
+
+
+def test_a_pattern_for_a_file_that_is_not_followed_is_refused() -> None:
+    with pytest.raises(ValueError, match="versions names a file that follow does not"):
+        _ = Settings(agent_pr_function=OPENER, follow=CONFIG, versions={"other.yaml": POST_PATTERN})
 
 
 def test_a_release_candidate_is_still_refused() -> None:
