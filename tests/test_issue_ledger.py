@@ -18,6 +18,7 @@ import boto3
 import psycopg2
 import pytest
 from moto import mock_aws
+from pydantic import ValidationError
 
 from nousergon_lib import issue_ledger
 from nousergon_lib.run_check import Measurement
@@ -43,6 +44,14 @@ def with_share(**share: object) -> issue_ledger.Settings:
         "author": "app/some-bot", "left_out_repos": ["old"], "left_out_titles": ["skip me"], **share}})
 
 
+REVIEW_LABEL, REVIEWER = "review: please / now", "judge[bot]"
+
+
+def with_reviews(settings: issue_ledger.Settings = SETTINGS, hours: float = 3) -> issue_ledger.Settings:
+    return issue_ledger.Settings.model_validate({**settings.model_dump(), "reviews": {
+        "label": REVIEW_LABEL, "reviewer": REVIEWER, "hours": hours}})
+
+
 def write_record(key: str, payload: object) -> None:
     client = boto3.client("s3", region_name="us-east-1")
     if "bucket" not in [bucket["Name"] for bucket in client.list_buckets()["Buckets"]]:
@@ -66,6 +75,10 @@ class World:
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
         self.shares: list[list[dict[str, Any]]] = []
+        self.reviews: list[list[dict[str, Any]]] = []
+        self.pulls: dict[tuple[str, int], dict[str, Any]] = {}
+        self.pushes: dict[tuple[str, str], list[dict[str, str]]] = {}
+        self.votes: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.incomplete = False
         self.incomplete_counts = False
         self.priorities: str | None = "Not a rank: #1\n"
@@ -85,6 +98,21 @@ class World:
             self.events[self.items[repo, int(name)]["node_id"]].append(
                 {"event": "cross-referenced", "created_at": iso(self.now), "source": {"type": "issue", "issue": item}})
         return item
+
+    def request(self, repo: str, number: int, *, body: str = "", draft: bool = False, fork: bool = False) -> dict[str, Any]:
+        item = self.add(repo, number, body=body, pull=True)
+        self.label(item, REVIEW_LABEL)
+        home = {"full_name": f"example/{repo}"}
+        self.pulls[repo, number] = {"draft": draft, "base": {"repo": home},
+                                    "head": {"ref": f"topic/{number}", "repo": {"full_name": f"fork/{repo}"} if fork else home}}
+        self.push(repo, number, "1" * 40)
+        return item
+
+    def push(self, repo: str, number: int, sha: str) -> None:
+        head = self.pulls[repo, number]["head"]
+        head["sha"] = sha
+        self.pushes.setdefault((repo, head["ref"]), []).insert(0, {"after": sha, "timestamp": iso(self.now)})
+        self.items[repo, number]["updated_at"] = iso(self.now)
 
     def event(self, item: dict[str, Any], kind: str, **fields: object) -> None:
         item["updated_at"] = iso(self.now)
@@ -151,6 +179,23 @@ class World:
                         "total_count": len(self._search(query)), "items": []}, ""
             return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
         repo = path.split("/")[3]
+        route, _, query_string = path.partition("?")
+        params = urllib.parse.parse_qs(query_string)
+        if pull := re.fullmatch(r"/repos/example/\w+/pulls/(\d+)", route):
+            key = (repo, int(pull[1]))
+            item = self.items[key]
+            return {**self.pulls[key], "state": item["state"], "labels": item["labels"]}, ""
+        if route.endswith("/activity"):
+            ref = params["ref"][0].removeprefix("refs/heads/")
+            return self.pushes[repo, ref], ""
+        if detail := re.fullmatch(r"/repos/example/\w+/(issues|pulls)/(\d+)/(events|reviews)", route):
+            key = (repo, int(detail[2]))
+            found = self.events[self.items[key]["node_id"]] if detail[3] == "events" else self.votes.get(key, [])
+            return self.review_page(route, params, found)
+        if "labels" in params:
+            found = [item for (name, _), item in self.items.items() if name == repo and item["state"] == params["state"][0]
+                     and set(params["labels"][0].split(",")) <= {label["name"] for label in item["labels"]}]
+            return self.review_page(route, params, found)
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
                  and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
@@ -158,6 +203,12 @@ class World:
             found = self.children.get(int(children[1]), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
         return page, "" if first or len(found) < 2 else f'<{path}&page=2>; rel="next"'
+
+    @staticmethod
+    def review_page(route: str, params: dict[str, list[str]], found: list[dict[str, Any]]) -> tuple[object, str]:
+        page = int(params["page"][0])
+        next_query = urllib.parse.urlencode({**params, "page": [str(page + 1)]}, doseq=True)
+        return found[page - 1:page], f'<https://api.github.com{route}?{next_query}>; rel="next"' if page < len(found) else ""
 
     def urlopen(self, request: Any, *, absent_ok: bool) -> io.BytesIO:
         assert absent_ok
@@ -192,10 +243,11 @@ class Ledger:
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths}[name].append(rows)
+        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -204,7 +256,6 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 
 @pytest.fixture
 def ledger(world: World, server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ledger]:
-    monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.setenv("DATABASE_URL", server)
     with closing(psycopg2.connect(server)) as conn, conn, conn.cursor() as cursor:
         cursor.execute("DROP SCHEMA IF EXISTS nousergon CASCADE; DROP SCHEMA IF EXISTS console CASCADE")
@@ -568,6 +619,185 @@ def test_a_ledger_without_a_share_asks_nothing_more(world: World, ledger: Ledger
     assert not any("author" in urllib.parse.unquote(path) for path in world.asked)
     assert not any("/search/issues?" in path and path.endswith("&per_page=1") for path in world.asked)
     assert world.shares == []
+
+
+def test_a_ledger_without_reviews_reads_and_measures_nothing_more(world: World) -> None:
+    world.request("a", 1)
+    measured = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
+    assert {one.key for one in measured} == set(issue_ledger.EXPECTED)
+    assert not world.reviews
+    assert not any("labels=" in path or "/pulls/" in path or "/activity?" in path for path in world.asked)
+
+
+@pytest.mark.parametrize("invalid", [{"hours": 0}, {"hours": -1}, {"hours": float("inf")}, {"hours": True},
+                                      {"hours": "3"}, {"hours": None}, {"label": ""}, {"reviewer": ""}, {"other": 1}])
+def test_invalid_review_settings_do_not_silently_disable_the_alarm(invalid: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        issue_ledger.Reviews.model_validate({"label": REVIEW_LABEL, "reviewer": REVIEWER, "hours": 3, **invalid})
+    with pytest.raises(ValidationError):
+        issue_ledger.Reviews.model_validate({"label": REVIEW_LABEL, "reviewer": REVIEWER})
+
+
+def test_reviews_are_lost_on_later_pages_or_shown_on_only_one_of_the_items_they_name(world: World) -> None:
+    track = world.add("plans", 1)
+    world.label(track, "track:work")
+    first, second, unrelated = (world.add("a", number) for number in range(1, 4))
+    track["sub_issues_summary"]["total"] = 3
+    world.children[1] = [first, second, unrelated]
+    world.label(unrelated, REVIEW_LABEL)
+    older = world.request("a", 4, body="Closes #1\nTracker: #2")
+    world.now += timedelta(hours=1)
+    world.request("a", 5, body="Closes #1")
+    world.request("b", 1)
+    world.request("a", 6, draft=True)
+    world.request("a", 7, fork=True)
+    world.add("a", 8, pull=True)
+    world.request("old", 1)
+    world.request("past", 1)
+    world.now = T0 + timedelta(hours=3)
+
+    counted = {one.key: one for one in issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False, world.now)}
+    assert (counted["open_reviews"].value, counted["oldest_review_hours"].state, counted["oldest_review_hours"].value) == (3, "ok", 3)
+    assert [row["pull"] for row in world.reviews[-1]] == ["example/a#4", "example/a#5", "example/b#1"]
+    assert world.reviews[-1][0] == {"table": "review", "pull": "example/a#4", "title": older["title"],
+                                    "url": older["html_url"], "commit": "1" * 40, "asked": T0.isoformat(),
+                                    "hours": 3.0, "items": ["a#1", "a#2"]}
+    assert world.reviews[-1][-1]["items"] == []
+    assert [(row["item"], row["review_since"], row["review_url"]) for row in world.plans[-1] if row["table"] == "item"] == [
+        ("a#1", T0.isoformat(), older["html_url"]), ("a#2", T0.isoformat(), older["html_url"]), ("a#3", None, None)]
+    assert not any("labels=" in path and ("/old/" in path or "/past/" in path) for path in world.asked)
+    assert any(f"labels={urllib.parse.quote(REVIEW_LABEL, safe='')}" in path for path in world.asked)
+
+
+@pytest.mark.parametrize("vote", ["APPROVED", "CHANGES_REQUESTED"])
+def test_an_answered_review_stays_open_or_its_next_commit_inherits_the_wait(world: World, vote: str) -> None:
+    world.request("a", 1)
+    settings = with_reviews()
+    world.now += timedelta(minutes=10)
+    world.votes["a", 1] = [{"user": {"login": REVIEWER}, "state": vote, "commit_id": "1" * 40, "submitted_at": iso(world.now)}]
+    measured = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
+    assert world.reviews[-1] == []
+    assert {one.key: one.value for one in measured}["open_reviews"] == 0
+    world.now += timedelta(minutes=10)
+    world.push("a", 1, "2" * 40)
+    issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now - timedelta(seconds=1))
+    assert [(row["asked"], row["commit"], row["hours"]) for row in world.reviews[-1]] == [(world.now.isoformat(), "2" * 40, 0.0)]
+
+
+def test_a_wait_just_over_the_limit_is_rounded_away_or_the_alarm_hides_late_pulls(world: World) -> None:
+    for number in reversed(range(1, issue_ledger.NAMED + 3)):
+        world.request("a", number)
+        world.now += timedelta(seconds=1)
+    measured = issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", False,
+                                    world.now + timedelta(hours=3))
+    oldest = next(one for one in measured if one.key == "oldest_review_hours")
+    names = ", ".join(f"example/a#{number}" for number in range(issue_ledger.NAMED + 2, 2, -1))
+    assert (oldest.state, oldest.value, oldest.detail) == ("attention", 3, f"waited more than 3 hours for a review: {names} and 2 more")
+
+
+@pytest.mark.parametrize("failure", ["list", "number", "kind", "pull", "events"])
+def test_a_failed_review_read_replaces_good_rows_or_advances_the_ledger(
+    world: World, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    item = world.request("a", 1)
+    if failure == "events":
+        world.broken = "/events?"
+    elif failure == "pull":
+        world.pulls["a", 1]["head"]["sha"] = None
+    elif failure == "number":
+        item["number"] = None
+    elif failure == "kind":
+        del item["pull_request"]
+    else:
+        monkeypatch.setattr(issue_ledger, "api_json", lambda *_: ({"message": "not a list"}, ""))
+    def unwritable(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a failed review read must not connect to Postgres or publish rows")
+    monkeypatch.setattr(psycopg2, "connect", unwritable)
+    monkeypatch.setattr(issue_ledger, "store_rows", unwritable)
+    monkeypatch.setenv("DATABASE_URL", "unused")
+    with pytest.raises({"list": ValidationError, "number": TypeError, "kind": TypeError,
+                        "pull": ValidationError, "events": urllib.error.HTTPError}[failure]):
+        issue_ledger.measure(with_reviews(), "issue-ledger", "console", "bucket", True, world.now)
+
+
+@pytest.mark.parametrize("enabled, broken", [(False, False), (True, False), (True, True)])
+def test_the_ledger_verdict_omits_review_measurements_or_exposes_github_errors(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], enabled: bool, broken: bool,
+) -> None:
+    world.now = datetime.now(timezone.utc) - timedelta(hours=4)
+    world.request("a", 1)
+    if broken:
+        world.broken = "/events?"
+    settings = with_reviews() if enabled else SETTINGS
+    monkeypatch.setattr(issue_ledger, "load_private", lambda _: settings.model_dump())
+    assert issue_ledger.main(["--config", "ledger.yml", "--bucket", "bucket", "--cadence-minutes", "60", "--grace-minutes", "5"]) == 1
+    output = capsys.readouterr().out
+    envelope, _ = json.JSONDecoder().raw_decode(output[output.index("{\n"):])
+    assert envelope["status"] == ("error" if broken else "attention" if enabled else "ok")
+    assert "secret text" not in output
+    if broken:
+        assert envelope["findings"][0]["key"] == "check-failed"
+        assert not world.reviews
+    elif enabled:
+        assert envelope["findings"][0]["key"] == "oldest_review_hours"
+        assert "example/a#1" in envelope["findings"][0]["detail"]
+
+
+def test_an_untouched_review_disappears_on_the_next_run_or_duplicates_ledger_moves(world: World, ledger: Ledger) -> None:
+    world.request("a", 1)
+    settings = with_reviews()
+    ledger.run(settings=settings)
+    moves = ledger.ask("SELECT * FROM nousergon.issue_move")
+    asked = list(world.reviews[-1])
+    world.now += timedelta(hours=1)
+    ledger.run(hours=0, settings=settings)
+    assert len(asked) == 1
+    assert [{**row, "hours": row["hours"] + 1} for row in asked] == world.reviews[-1]
+    ledger.run(hours=0, settings=settings)
+    assert world.reviews[-1] == world.reviews[-2]
+    assert ledger.ask("SELECT * FROM nousergon.issue_move") == moves
+
+
+@mock_aws
+def test_reviews_change_the_ledger_for_stale_claims_quiet_issues_or_waiting_comments(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    def passes(settings: issue_ledger.Settings) -> list[list[tuple[Any, ...]]]:
+        world.now = T0
+        for repo, number in (("a", 1), ("a", 2), ("a", 3), ("a", 4), ("b", 1), ("b", 2)):
+            world.add(repo, number)
+        world.label(world.items["b", 1], "started")
+        world.label(world.items["b", 2], "started")
+        stale = world.request("a", 5, body="Closes #1")
+        world.request("a", 6, body="Closes #2", draft=True)["user"] = {"login": "helper"}
+        world.request("a", 7, body="Closes #3", fork=True)["user"] = {"login": "helper"}
+        world.request("b", 3, body="Closes #1")
+        world.request("old", 1, body="Closes example/a#4")
+        world.request("past", 1, body="Closes example/a#4")
+        def moves() -> list[tuple[Any, ...]]:
+            return ledger.ask("SELECT to_jsonb(m) - 'run_id' FROM nousergon.issue_move m ORDER BY item, seq")
+        record = {"rows": [{"table": "issue", "item": f"example/a#{number}", "taken": iso(T0), "ended": None}
+                           for number in range(1, 5)]}
+        write_record("claims.json", {**record, "ran_at": iso(T0)})
+        ledger.run(hours=0.5, settings=settings)
+        first = moves()
+        world.say(world.items["b", 2], "Waiting for: the vendor")
+        ledger.run(hours=25, settings=settings)
+        quiet = moves()
+        world.close(stale)
+        ledger.run(settings=settings)
+        return [first, quiet, moves()]
+
+    settings = with_records(("worker", "claims.json"))
+    baseline = passes(settings)
+    with closing(psycopg2.connect(ledger.url)) as conn, conn, conn.cursor() as cursor:
+        cursor.execute("DROP SCHEMA console CASCADE; DROP SCHEMA nousergon CASCADE")
+    world.items.clear()
+    world.events.clear()
+    assert passes(with_reviews(settings)) == baseline
+    assert [row["pull"] for row in world.reviews[-2]] == ["example/a#5", "example/b#3"]
+    assert [row["pull"] for row in world.reviews[-1]] == ["example/b#3"]
 
 
 def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, ledger: Ledger) -> None:
