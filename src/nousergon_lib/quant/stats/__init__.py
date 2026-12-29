@@ -1,8 +1,0 @@
-"""Statistics that judge whether a strategy's result is skill. Import the submodule you need.
-
-Install ``nousergon-lib[quant-stats]``.
-
-  - ``dsr``               — Probabilistic Sharpe (López de Prado)
-"""
-
-from __future__ import annotations

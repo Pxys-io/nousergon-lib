@@ -20,7 +20,7 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 
 | Extra | For |
 |---|---|
-| `arcticdb` | `arcticdb`, and the ArcticDB checks in `preflight` |
+| `arcticdb` | `arcticdb` |
 | `console-metrics` | `console_metrics` |
 | `contracts` | `contracts` |
 | `costs-ledger` | `costs.ledger` |
@@ -29,28 +29,12 @@ A new version is released on almost every merge, so pin the one you tested. A mo
 | `postgres` | `actions_billing`, `alerts_catalog`, `issue_ledger`, `success_share`, `work_days` |
 | `pr-body` | Checking a body with `pr_rubric` |
 | `quant` | `quant.factor_risk` |
-| `quant-stats` | `quant.stats` |
-| `rag` | `rag`; it also needs `pip install voyageai` |
-| `rag-parquet`, `rag-local-ann` | `rag.parquet_mirror`, `rag.local_ann` |
 | `repo-lines` | `repo_lines` |
-| `series-contract` | `series_contract` |
 | `dev`, `type-check` | Working on this package |
 
 ## Examples
 
 These run offline with the plain install.
-
-Risk figures for a return series (standard library only):
-
-```python
-from nousergon_lib.quant.risk_measures import historical_cvar
-from nousergon_lib.quant.riskstats import max_drawdown, sharpe_ratio
-
-returns = [0.010, -0.020, 0.015, -0.005, 0.008, -0.012, 0.004, 0.011]
-print(round(sharpe_ratio(returns), 2))                      # 1.76
-print(historical_cvar(returns, confidence=0.75))            # 0.016
-print(round(max_drawdown([100, 105, 98, 110]), 3))          # -0.067
-```
 
 A scheduled check. The code says what it measured; `run_check` derives the verdict. Without `publish=True` it prints the record and returns 1; with it, it stores the record in S3 and returns 0 for ok, 3 for attention and 1 for an error:
 
@@ -107,12 +91,10 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `alert_delivery` †, `alert_transport_probe`: Prove that an alert sent from here arrives.
 - `agent_heartbeat`: Heartbeats and structured log lines for agents.
 - `box_units` †: The state, memory and CPU of a host's systemd units.
-- `preflight`: Check environment variables, S3 and ArcticDB before a job starts.
 - `artifact_freshness`: Find S3 files that are missing or late.
 - `pg_schema`: The SQL that makes a Postgres schema only when it is missing, for a login that may not make one.
 - `run_identity`, `run_manifest`: Run ids, and one record of what each run read, wrote and cost.
 - `phase_registry`: Run a long job in phases with checkpoints and time limits.
-- `guard_mode`: Let a new guard observe before it can stop a job.
 - `gates`: Judge project phases from stored evidence, and report on them.
 - `healthchecks` †: Keep the checks at Healthchecks, the outside watcher of silent jobs, as one list declares.
 - `open_asks` †: Close the GitHub issues that have met their own closing condition, and list the other asks.
@@ -120,7 +102,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 ### AWS and hosts
 
 - `env` †: Look up accounts, buckets and other resources by role, per environment.
-- `spot_dispatch`: Start EC2 spot instances from a Lambda, falling back to on-demand.
 - `vcpu_responder`: Lambda that stops unexpected EC2 instances when a vCPU alarm fires.
 - `sf_recovery`: Lambda that restarts a failed Step Functions run after a fix.
 - `backstop_telegram`: Lambda that forwards the backstop alarm topic to Telegram, with nothing but the standard library and boto3.
@@ -130,7 +111,6 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `retired_uses` †: Find systemd units that still use a retired repository.
 - `text_copies` †: Check that each selected section of a source file appears exactly once in each configured copy across GitHub repositories.
 - `security_findings` †: Report the open security findings: GitHub's three alert lists, container image scans (and start the next one), and host patch compliance.
-- `alarm_authorship`, `shell_contracts`, `shell_guards`, `systemd_install_guard`: Static checks on alarm, start-up and install scripts.
 
 ### Cost
 
@@ -157,31 +137,24 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 ### Language models and documents
 
-- `rag`: Store filings and transcripts in Postgres with pgvector.
-- `eval_artifacts`: The S3 keys of judgments about an agent's output.
 - `sft`: Records for fine-tuning data.
 
 ### Market data and statistics
 
-- `quant`: Risk, returns, attribution, factor models, transaction cost; `quant.stats` judges signals.
+- `quant`: Factor risk and transaction cost.
 - `arena`: Compare a champion with challengers without inflating false wins.
-- `series_contract`: Check a price series for gaps, stale rows and outliers.
-- `sources`: Shapes and interfaces for news, analyst and filing sources.
 - `arcticdb`: Open and read ArcticDB libraries on S3.
 
 ### Checks and tests
 
-- `testing`: Find new tests that run no new code, swallowed exceptions, and secrets read from the environment. Command: `testing.new_tests` †.
+- `testing`: Find new tests that run no new code, and secrets read from the environment. Command: `testing.new_tests` †.
 - `principles`: The rules that `principles_review` reads.
 - `yaml_strict`, `config_refusal`: YAML that refuses repeated keys; say why a config was refused, without quoting it.
 
 ### Made for Nous Ergon's own systems
 
 - `contracts` †: Shapes of exchanged files.
-- `decision_set`: Which tickers are in scope.
-- `config`: Find an experiment's config file.
 - `pipeline_status`, `rehearsal`, `health`: State of the pipelines, test runs, and module health files.
-- `collector_results`: Log each failed collector as an error of its own.
 
 ## GitHub App access
 
