@@ -60,6 +60,8 @@ output is shown, because the reader has the repository. `retired_repositories` n
 no tracked file or a unit it renders may name, outside comments and issue or pull request references, and
 `retired_uses` lists the files or folders still allowed to name them, each with a reason.
 `artifact_registry`, when configured, validates the repository's artifact registry and its lineage.
+`same_values` checks that copies of a setting in tracked files agree in value and type, even with `--since`.
+It reads `.yaml` as YAML, `.json` as JSON and other files as TOML; dotted keys can index lists from 0.
 Every enabled unit and worker of a product that is not staged must have a component row in an `observability.d`
 folder, with `origin` `systemd:<unit>` or the same name with only its final `.timer` or `.service` suffix swapped.
 A product whose own check failed is not compared, and a missing or invalid registry adds no coverage diagnostics.
@@ -92,6 +94,7 @@ import shutil
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, suppress
@@ -401,6 +404,20 @@ class _AgentConfig(BaseModel):
     )
 
 
+class ValueLocation(_Section):
+    file: Path
+    key: Annotated[str, StringConstraints(pattern=r"^[^.]+(\.[^.]+)*$")]
+
+    def __str__(self) -> str:
+        return f"{self.file}:{self.key}"
+
+
+class SameValues(_Section):
+    why: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    first: ValueLocation
+    others: Annotated[tuple[ValueLocation, ...], Field(min_length=1)]
+
+
 class RepositorySettings(_Section):
     """What `check-repository` is given, in a file at the repository's root."""
 
@@ -429,6 +446,7 @@ class RepositorySettings(_Section):
     #: the checker itself. A file at the root always does. Of a product's configuration only its `deploy.release` does.
     reaches_every_product: tuple[str, ...] = ()
     product_lists: dict[str, Path] = {}
+    same_values: tuple[SameValues, ...] = ()
 
 
 def _release_moved(name: str, repository: Path, since: str) -> bool:
@@ -935,6 +953,66 @@ def _log_coverage(
     return problems
 
 
+def _typed_value(value: object) -> tuple[type, object]:
+    """Keep types at every depth: Python otherwise equates True and 1 even inside lists and mappings."""
+    kind = type(value)
+    if isinstance(value, dict):
+        return kind, {_typed_value(k): _typed_value(v) for k, v in cast(dict[object, object], value).items()}
+    if isinstance(value, (list, tuple)):
+        return kind, tuple(map(_typed_value, cast(Sequence[object], value)))
+    if isinstance(value, set):
+        return kind, frozenset(map(_typed_value, cast(set[object], value)))
+    return kind, value
+
+
+def _invalid_json_constant(_: str) -> object:
+    raise ValueError("not a JSON constant")
+
+
+def _json_mapping(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("repeated JSON key")
+    return document
+
+
+def _value_at(repository: Path, tracked: set[str], where: ValueLocation) -> tuple[type, object]:
+    path = repository / where.file
+    if where.file.as_posix() not in tracked or path.resolve() != path or not path.is_file():
+        raise Refused("not a tracked regular file")
+    text = path.read_text(encoding="utf-8")
+    read = {
+        ".yaml": safe_load_unique,
+        ".json": partial(json.loads, parse_constant=_invalid_json_constant, object_pairs_hook=_json_mapping),
+    }
+    value = cast(object, read.get(path.suffix, tomllib.loads)(text))
+    for part in where.key.split("."):
+        if isinstance(value, dict) and part in value:
+            value = cast(dict[object, object], value)[part]
+        elif isinstance(value, list) and re.fullmatch(r"[0-9]+", part):
+            value = cast(list[object], value)[int(part)]
+        else:
+            raise Refused("key or list index not found")
+    return _typed_value(value)
+
+
+def _same_value_problems(repository: Path, tracked: set[str], rules: Sequence[SameValues]) -> list[str]:
+    problems: list[str] = []
+    for rule in rules:
+        first = None
+        for index, where in enumerate((rule.first, *rule.others)):
+            try:
+                value = _value_at(repository, tracked, where)
+            except (Refused, OSError, ValueError, IndexError, OverflowError, RuntimeError, yaml.YAMLError) as failure:
+                problems.append(f"same_values: {where}: {reason(failure)} ({rule.why})")
+                continue
+            if index == 0:
+                first = value
+            elif first is not None and value != first:
+                problems.append(f"same_values: {rule.first} differs from {where} ({rule.why})")
+    return problems
+
+
 def check_repository(settings_file: Path, *, since: str | None = None) -> int:
     settings = _validated(RepositorySettings, _document(settings_file))
     repository = settings_file.resolve().parent
@@ -944,6 +1022,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
         for name in tracked
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in settings.allowed_files)
     ]
+    if settings.same_values:
+        problems += _same_value_problems(repository, set(tracked), settings.same_values)
     for name in tracked:
         most = next((most for pattern, most in settings.max_words.items() if fnmatch.fnmatchcase(name, pattern)), None)
         if most is not None and (words := len((repository / name).read_text(encoding="utf-8").split())) > most:
