@@ -239,7 +239,8 @@ def template(unit: str) -> str:
 def timer_directives(file: Path) -> list[tuple[str, str]]:
     """The non-empty timer settings of a unit file's `[Timer]` sections, in order; an empty setting
     resets all earlier ones, as systemd does."""
-    section, found = "", []
+    section = ""
+    found: list[tuple[str, str]] = []
     for raw in file.read_text(errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
@@ -1148,9 +1149,27 @@ class Deployer:
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
         starts = units.enable if units else ()
+        active_before = {
+            unit
+            for unit in starts
+            if unit.endswith(".timer")
+            and before is None
+            and release
+            and units
+            and self.show(unit, "ActiveState")[0] == "active"
+        }
         # Not waited for: a unit may be, or start, the one this deploy runs in.
         if timers := [unit for unit in starts if unit.endswith(".timer")]:
             _ = self.run(["systemctl", "start", "--no-block", *timers])
+        if active_before and release:
+            for unit in timers:
+                if unit not in active_before:
+                    continue
+                realtime, monotonic = self.show(unit, "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
+                file = release / "systemd" / template(unit)
+                if not realtime and not monotonic and file.is_file() and timer_names_future(file):
+                    _ = self.run(["systemctl", "restart", unit])
+                    changed_timers.append(unit)
 
         retired, owned = stale(), self.owned()
         for unit in sorted({Path(link).name for link in retired} - set(enabled)):
