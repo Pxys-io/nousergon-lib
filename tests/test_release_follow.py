@@ -98,10 +98,10 @@ THIS, OLDER = "chore(example): follow release 1.0.1", "chore(example): follow re
 HEAD = "h" * 40
 
 
-def proposal(state: str, message: str, *, mergeable: bool | None = True, opened: str = "05:01",
+def proposal(state: str, message: str, *, mergeable: bool | None = True, opened: str = "05:01", number: int = 5,
              **more: Any) -> FakeGitHub:
     """GitHub with one open proposal whose commit offers what ``message`` says."""
-    pull: Json = {"number": 5, "state": "open", "merged_at": None, "head": {"sha": HEAD}}
+    pull: Json = {"number": number, "state": "open", "merged_at": None, "head": {"sha": HEAD}}
     return FakeGitHub(pulls=(pull,), commits={HEAD: message}, **{
         "pull": {**pull, "commits": 1, "created_at": f"2026-12-23T{opened}:00Z", "mergeable": mergeable, "mergeable_state": state}, **more})
 
@@ -175,48 +175,267 @@ def test_what_somebody_else_put_on_the_branch_is_neither_merged_nor_replaced(
     assert line["outcome"] == "pull_open" and not asked and not github.written
 
 
-def test_merge_only_merges_a_green_proposal_at_its_own_commit(tmp_path: Path, capsys) -> None:
-    github = proposal("clean", OLDER, computing=2)
+class Clock:
+    seconds = 0.0
+
+    def __init__(self, event: Follower, minutes: float) -> None:
+        self.sleeps: list[float] = []
+        event.wait_minutes = minutes
+        event.clock = lambda: self.seconds
+        event.sleep = self.sleep
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.seconds += seconds
+
+
+def lines(capsys) -> list[Json]:
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def test_a_proposal_opened_by_this_run_is_merged_when_its_checks_end(tmp_path: Path, capsys) -> None:
+    github = FakeGitHub()
     asked: list[object] = []
     event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.settings = Settings(agent_pr_function=OPENER, follow=(*CONFIG, "unreadable.yaml"), merge=CONFIG)
-    event.merge_only = True
+    clock = Clock(event, 5)
+    pull = proposal("blocked", THIS)
 
+    def opened(branch: str, title: str, body: str) -> bool:
+        asked.append(title)
+        github.pull = {**pull.pull, "head": {"sha": "c" * 40}}
+        github.pulls = (github.pull,)
+        return True
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if clock.seconds == 120:
+            github.pull["mergeable_state"] = "clean"
+
+    event.open_pull, event.sleep = opened, sleep
     assert run(event, "test") == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "merged"
+    assert clock.sleeps == [60, 60]
+    assert asked == [THIS, (5, "c" * 40)]
+    assert [line["outcome"] for line in lines(capsys)] == ["opened", "pull_open", "merged"]
+
+
+def test_an_overdue_pin_merged_while_waiting_is_not_failed(tmp_path: Path, capsys) -> None:
+    github = proposal("blocked", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    event.settings = event.settings.model_copy(update={"max_behind_hours": 1})
+    clock = Clock(event, 2)
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if clock.seconds == 60:
+            github.pull["mergeable_state"] = "clean"
+
+    event.sleep = sleep
+    assert run(event, "test") == 0
+    assert lines(capsys)[-1]["outcome"] == "merged"
+
+
+def test_one_that_stays_red_fails_the_run_at_the_deadline_and_the_others_are_merged(
+        tmp_path: Path, capsys, monkeypatch) -> None:
+    red, green = proposal("blocked", THIS), proposal("blocked", THIS, number=6)
+    asked: list[object] = []
+    event = follower(tmp_path, red, asked, merge=CONFIG)
+    clock = Clock(event, 2)
+    other = "other.yaml"
+    _ = (tmp_path / other).write_text((tmp_path / CONFIG[0]).read_text().replace("product: example", "product: other"))
+    configs = (*CONFIG, other)
+    event.settings = Settings(agent_pr_function=OPENER, follow=configs, merge=configs)
+    get_red = red.get
+
+    def get(path: str) -> object:
+        if path.endswith(":release-follow/other") or path.endswith("/pulls/6"):
+            return green.get(path)
+        return get_red(path)
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if clock.seconds == 120:
+            green.pull["mergeable_state"] = "clean"
+
+    monkeypatch.setattr(red, "get", get)
+    event.sleep = sleep
+    assert run(event, "test") == 1
+    assert clock.sleeps == [60, 60]
+    assert asked == [(6, HEAD)]
+    assert [(line["config"], line["outcome"], line.get("reason")) for line in lines(capsys)] == [
+        (CONFIG[0], "pull_open", None), (other, "pull_open", None),
+        (CONFIG[0], "failed", "not_merged_in_time"), (other, "merged", None),
+    ]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_refused_merge_is_tried_again(tmp_path: Path, capsys, accepted: bool) -> None:
+    github = proposal("blocked", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 2)
+    attempts: list[tuple[float, int, str]] = []
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        github.pull["mergeable_state"] = "clean"
+
+    def merged(number: int, head: str) -> bool:
+        attempts.append((clock.seconds, number, head))
+        return accepted and len(attempts) == 2
+
+    event.sleep, event.merge_pull = sleep, merged
+    assert run(event, "test") == (0 if accepted else 1)
+    assert attempts == [(60, 5, HEAD), (120, 5, HEAD)]
+    initial, final = lines(capsys)
+    assert initial["outcome"] == "pull_open"
+    assert (final["outcome"], final.get("reason")) == (("merged", None) if accepted else ("failed", "pull_not_merged"))
+
+
+def test_a_merge_refused_during_normal_work_is_retried_at_the_next_minute(tmp_path: Path, capsys) -> None:
+    github = proposal("clean", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 2)
+    attempts: list[float] = []
+
+    def merged(number: int, head: str) -> bool:
+        attempts.append(clock.seconds)
+        return len(attempts) == 2
+
+    event.merge_pull = merged
+    assert run(event, "test") == 0
+    assert attempts == [0, 60]
+    assert clock.sleeps == [60]
+    assert [line["outcome"] for line in lines(capsys)] == ["pull_open", "merged"]
+
+
+def test_the_last_look_is_at_the_deadline(tmp_path: Path, capsys, monkeypatch) -> None:
+    github = proposal("blocked", THIS)
+    asked: list[object] = []
+    event = follower(tmp_path, github, asked, merge=CONFIG)
+    clock = Clock(event, 1.5)
+    get = github.get
+    looks: list[float] = []
+
+    def read(path: str) -> object:
+        if "/pulls?state=open" in path:
+            looks.append(clock.seconds)
+            if clock.seconds == 90:
+                github.pull["mergeable_state"] = "clean"
+        return get(path)
+
+    monkeypatch.setattr(github, "get", read)
+    assert run(event, "test") == 0
+    assert looks == [0, 60, 90] and clock.sleeps == [60, 30]
     assert asked == [(5, HEAD)]
-    assert github.written == [("issues/5/labels", {"labels": ["complexity:low"]})]
+    assert lines(capsys)[-1]["outcome"] == "merged"
 
 
-@pytest.mark.parametrize("has_open_pull", [True, False])
-def test_merge_only_opens_and_replaces_nothing(tmp_path: Path, capsys, has_open_pull: bool) -> None:
-    github = proposal("blocked", OLDER, opened="01:00") if has_open_pull else FakeGitHub()
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.settings = Settings(agent_pr_function=OPENER, follow=CONFIG, merge=CONFIG, max_behind_hours=1)
-    event.merge_only = True
+def test_a_late_sleep_still_runs_the_final_look(tmp_path: Path, capsys) -> None:
+    github = proposal("blocked", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 1)
 
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds + 1)  # real sleep may return after its target
+        github.pull["mergeable_state"] = "clean"
+
+    event.sleep = sleep
     assert run(event, "test") == 0
-    line = json.loads(capsys.readouterr().out)
-    assert line["outcome"] == ("pull_open" if has_open_pull else "none")
-    assert "behind_hours" not in line
-    assert not any("/releases?" in path for path in github.reads)
-    assert not asked and not github.written
+    assert clock.sleeps == [61]
+    assert lines(capsys)[-1]["outcome"] == "merged"
 
 
-def test_merge_only_leaves_somebody_elses_commit_alone(tmp_path: Path, capsys) -> None:
+def test_a_slow_look_does_not_merge_after_the_deadline(tmp_path: Path, capsys, monkeypatch) -> None:
+    github = proposal("blocked", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 1.5)
+    get = github.get
+    looks: list[float] = []
+
+    def read(path: str) -> object:
+        if "/pulls?state=open" in path:
+            looks.append(clock.seconds)
+        if path.endswith("/pulls/5") and clock.seconds == 60:
+            clock.seconds = 91
+            github.pull["mergeable_state"] = "clean"
+        return get(path)
+
+    monkeypatch.setattr(github, "get", read)
+    assert run(event, "test") == 1
+    assert looks == [0, 60] and clock.sleeps == [60]
+    assert not github.written
+    assert lines(capsys)[-1]["reason"] == "not_merged_in_time"
+
+
+def test_a_final_look_that_crosses_the_deadline_does_not_merge(tmp_path: Path, capsys, monkeypatch) -> None:
+    github = proposal("blocked", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 1)
+    get = github.get
+
+    def read(path: str) -> object:
+        if path.endswith("/pulls/5") and clock.seconds == 60:
+            clock.seconds = 61
+            github.pull["mergeable_state"] = "clean"
+        return get(path)
+
+    monkeypatch.setattr(github, "get", read)
+    assert run(event, "test") == 1
+    assert not github.written
+    assert lines(capsys)[-1]["reason"] == "not_merged_in_time"
+
+
+def test_somebody_elses_commit_is_not_waited_for(tmp_path: Path, capsys) -> None:
     github = proposal("clean", THIS, committer="someone")
     asked: list[object] = []
     event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.merge_only = True
+    clock = Clock(event, 5)
 
     assert run(event, "test") == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "pull_open"
-    assert not asked and not github.written
+    assert [line["outcome"] for line in lines(capsys)] == ["pull_open"]
+    assert not clock.sleeps and not asked and not github.written
 
 
-def test_merge_only_dry_run_would_merge_without_writing(tmp_path: Path, capsys, monkeypatch) -> None:
-    github = proposal("clean", THIS)
+def test_a_pull_closed_after_listing_is_not_merged(tmp_path: Path, capsys) -> None:
+    github = proposal("blocked", THIS)
+    asked: list[object] = []
+    event = follower(tmp_path, github, asked, merge=CONFIG)
+    clock = Clock(event, 5)
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        github.pull.update(state="closed", mergeable_state="clean")
+
+    event.sleep = sleep
+    assert run(event, "test") == 0
+    assert [line["outcome"] for line in lines(capsys)] == ["pull_open", "closed"]
+    assert clock.sleeps == [60] and not asked and not github.written
+
+
+def test_a_pull_without_a_commit_count_fails_closed(tmp_path: Path, capsys) -> None:
+    github = proposal("blocked", THIS)
+    asked: list[object] = []
+    event = follower(tmp_path, github, asked, merge=CONFIG)
+    clock = Clock(event, 5)
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        del github.pull["commits"]
+
+    event.sleep = sleep
+    assert run(event, "test") == 1
+    assert lines(capsys)[-1]["reason"] == "answer_malformed"
+    assert clock.sleeps == [60] and not asked and not github.written
+
+
+def test_an_invalid_wait_does_not_echo_its_value(capsys) -> None:
+    with pytest.raises(SystemExit, match="2"):
+        _ = release_follow.main(["--config", "test.yaml", "--wait-minutes", "invalid-value"])
+    error = capsys.readouterr().err
+    assert "must be finite and nonnegative" in error and "invalid-value" not in error
+
+
+def test_a_dry_run_does_not_wait_or_write(tmp_path: Path, capsys, monkeypatch) -> None:
+    github = proposal("blocked", THIS)
     asked: list[object] = []
     event = follower(tmp_path, github, asked, merge=CONFIG)
     settings = tmp_path / "release-follow.yaml"
@@ -225,34 +444,21 @@ def test_merge_only_dry_run_would_merge_without_writing(tmp_path: Path, capsys, 
     monkeypatch.setenv("GITHUB_REPOSITORY", event.repository)
     monkeypatch.setenv("GITHUB_SHA", event.base_sha)
     monkeypatch.setenv("GITHUB_TOKEN", "test")
-    monkeypatch.setattr(release_follow, "RestGitHub", lambda token: github)
-    monkeypatch.setattr(agent_pr_lambda, "main", lambda argv: asked.append(argv) or 0)
 
-    assert release_follow.main(["--config", str(settings), "--merge-only", "--dry-run"]) == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "would_merge"
+    def make_follower(*args, **kwargs) -> Follower:
+        assert kwargs["wait_minutes"] == 5
+        event.wait_minutes = kwargs["wait_minutes"]
+        event.dry_run = kwargs["dry_run"]
+        event.sleep = lambda seconds: pytest.fail("dry run waited")
+        return event
+
+    monkeypatch.setattr(release_follow, "Follower", make_follower)
+    monkeypatch.setattr(agent_pr_lambda, "main", lambda argv: pytest.fail("dry run requested a write"))
+
+    assert release_follow.main(["--config", str(settings), "--wait-minutes", "5", "--dry-run"]) == 0
+    assert [line["outcome"] for line in lines(capsys)] == ["pull_open"]
+    assert not any("/pulls?state=open" in path for path in github.reads)
     assert not asked and not github.written
-
-
-def test_merge_only_does_not_request_a_second_merge_if_the_pull_closed_after_listing(tmp_path: Path, capsys) -> None:
-    github = proposal("clean", THIS)
-    github.pull["state"] = "closed"
-    asked: list[object] = []
-    event = follower(tmp_path, github, asked, merge=CONFIG)
-    event.merge_only = True
-
-    assert run(event, "test") == 0
-    assert json.loads(capsys.readouterr().out)["outcome"] == "none"
-    assert not asked and not github.written
-
-
-def test_merge_only_reports_a_refused_merge_as_failed(tmp_path: Path, capsys) -> None:
-    event = follower(tmp_path, proposal("clean", THIS), [], merge=CONFIG)
-    event.merge_only = True
-    event.merge_pull = lambda pull, head: False
-
-    assert run(event, "test") == 1
-    line = json.loads(capsys.readouterr().out)
-    assert (line["outcome"], line["reason"]) == ("failed", "pull_not_merged")
 
 
 def test_a_refused_merge_fails_the_run(tmp_path: Path, capsys) -> None:
@@ -270,14 +476,21 @@ def test_only_a_version_that_a_person_closed_is_declined(tmp_path: Path, capsys,
     assert line["outcome"] == expected
 
 
-def test_a_proposal_is_opened_and_merged_by_the_function_that_the_settings_name(monkeypatch) -> None:
+def test_a_proposal_is_opened_and_merged_by_the_function_that_the_settings_name(monkeypatch, capsys) -> None:
     asked = ["--function", "opener", "--region", "here"]
     calls: list[list[str]] = []
-    monkeypatch.setattr(agent_pr_lambda, "main", lambda argv: calls.append(argv) or 0)
+
+    def invoke(argv: list[str]) -> int:
+        calls.append(argv)
+        print('{"outcome": "ok"}')
+        return 0
+
+    monkeypatch.setattr(agent_pr_lambda, "main", invoke)
     settings = Settings(follow=CONFIG, agent_pr_function=OPENER)
     assert request_open(settings, "example/config")("branch", "Title", "Body") and request_merge(settings, "example/config")(5, HEAD)
     assert calls[0][:-1] == [*asked, "open", "--repo", "config", "--head", "branch", "--title", "Title", "--body-file"]
     assert calls[1] == [*asked, "merge", "--repo", "config", "--pull", "5", "--head", HEAD]
+    assert not capsys.readouterr().out
 
 
 def test_post_releases_order_after_their_base_and_before_the_next_version() -> None:
