@@ -96,6 +96,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `fleet_check_result`: The record that every check publishes.
 - `component_registry` †: Read and check one YAML declaration per running component.
 - `console_metrics` †: Copy check results and component rows into Postgres for dashboards.
+- `console_figures`: Run the SQL in `figures.json` against its S3 sources and report wrong or unreadable page figures.
 - `table_copy` †: Copy one Postgres schema into a SQLite file on S3, for an agent that writes its own SQL.
 - `alerts_catalog` †: Load the alert sorter's runs into Postgres as fault episodes and events, with console views.
 - `issue_expiry` †: Close the open issues that nobody will finish, so that every open issue is one that somebody will.
