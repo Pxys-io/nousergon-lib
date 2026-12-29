@@ -178,7 +178,7 @@ def measure(
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
         elif isinstance(source, GrantedCreditSource):
             balances[source.line] = read_granted_credit(
-                source, now, store.list_objects, store.fetch
+                source, now, store.list_objects, store.fetch, stored_balances.get(source.line)
             )
             step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
     document = Document(

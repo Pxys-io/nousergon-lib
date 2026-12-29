@@ -90,6 +90,7 @@ class DocumentStore:
         """The key and last-modified time of each object under an S3 prefix, with this store's client."""
         bucket, _, prefix = uri.removeprefix("s3://").partition("/")
         found: list[tuple[str, datetime]] = []
+        seen: set[str] = set()
         token: str | None = None
         while True:
             try:
@@ -100,11 +101,12 @@ class DocumentStore:
             except ClientError as exc:
                 raise SpendError(f"S3 answered {_code(exc)}") from exc
             found.extend((item["Key"], item["LastModified"]) for item in page.get("Contents", []))
-            if not page.get("IsTruncated"):
+            if page.get("IsTruncated") is False:
                 break
             next_token = page.get("NextContinuationToken")
-            if not next_token:
-                break
+            if not next_token or next_token in seen:
+                raise SpendError("incomplete S3 listing")
+            seen.add(next_token)
             token = next_token
         return found
 

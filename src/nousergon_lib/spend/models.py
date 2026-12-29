@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PlainSerializer, model_validator
 from typing_extensions import Self
 
 from nousergon_lib.check_settings import CheckSettings
@@ -145,7 +146,7 @@ class SpendConfig(_Model, CheckSettings):
     #: Each run writes ``<document>YYYY-MM.json``.
     document: Annotated[str, Field(pattern=r"^s3://[^/]+/(?:[^/]+/)+$")]
     sources: Annotated[list[DeepInfraSource], Field(min_length=1)]
-    #: Prepaid credits that stop every caller when they run out.
+    #: Prepaid balances and granted API credits.
     balances: list[BalanceSource] = []
 
     @model_validator(mode="after")
@@ -259,28 +260,13 @@ class BalanceRow(_Model):
     burn_unknown_since: AwareDatetime | None = None
     #: For ``granted_credit``: what was granted, what our calls spent since, what is left, and the share used.
     granted_usd: Usd | None = None
-    spent_usd: Usd | None = None
+    # Judge the exact sum, keeping the published dollar fields JSON numbers.
+    spent_usd: Annotated[Decimal, Field(ge=0, allow_inf_nan=False), PlainSerializer(float, when_used="json")] | None = None
     left_usd: Usd | None = None
     used_percent: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
     #: The spend in the last 3 days, per day.
     pace_usd_per_day: Usd | None = None
     #: When the newest router export was written.
-    exported_at: AwareDatetime | None = None
-
-
-class GrantedCreditRow(_Model):
-    """One granted credit's row: granted, spent, left and the share used."""
-
-    key: str
-    label: str
-    status: Literal["ok", "error"]
-    error: str | None
-    readings: list[BalanceReading] = []
-    granted_usd: Usd
-    spent_usd: Usd
-    left_usd: Usd
-    used_percent: Annotated[float, Field(ge=0, allow_inf_nan=False)]
-    pace_usd_per_day: Usd | None = None
     exported_at: AwareDatetime | None = None
 
 
