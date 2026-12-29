@@ -53,7 +53,7 @@ def console(tmp_path, monkeypatch):
             return response
 
         def run(self, *figures):
-            self.figures.write_text(json.dumps(figures), encoding="utf-8")
+            self.figures.write_text(json.dumps({"about": "test", "figures": figures}), encoding="utf-8")
             return console_figures.main([
                 "--figures", str(self.figures), "--pages", self.pages, "--bucket", self.bucket,
                 "--publish", "--cadence-minutes", "5", "--grace-minutes", "1",
@@ -91,7 +91,7 @@ def console(tmp_path, monkeypatch):
 def test_rounding_and_configured_tolerance_do_not_report_correct_numbers_or_hide_wrong_ones(
     console, shown, expected, unit, extra, right,
 ):
-    console.text["index.md"] = f"- Figure: {shown} (green)"
+    console.text["index.md"] = f"- Figure: {shown} [GREEN]"
     assert console.run(figure(f"SELECT {expected}", unit=unit, **extra)) == (0 if right else ATTENTION_EXIT)
     assert [(row["shown"], row["expected"]) for row in console.rows()] == ([] if right else [(shown, expected)])
 
@@ -104,7 +104,7 @@ def test_rounding_and_configured_tolerance_do_not_report_correct_numbers_or_hide
     ("5/12", "SELECT 5, 13", "fraction"),
 ])
 def test_number_prefixes_and_partial_fractions_do_not_pass(console, shown, sql, unit):
-    console.text["index.md"] = f"- Figure: {shown} (green)"
+    console.text["index.md"] = f"- Figure: {shown} [GREEN]"
     assert console.run(figure(sql, unit=unit)) == ATTENTION_EXIT
     [row] = console.rows()
     assert row["outcome"] == "wrong"
@@ -112,12 +112,12 @@ def test_number_prefixes_and_partial_fractions_do_not_pass(console, shown, sql, 
 
 @pytest.mark.parametrize("shown", ["5/12", "5 of 12"])
 def test_both_fraction_spellings_compare_both_parts(console, shown):
-    console.text["index.md"] = f"- Figure: {shown} (green)"
+    console.text["index.md"] = f"- Figure: {shown} [GREEN]"
     assert console.run(figure("SELECT 5, 12", unit="fraction")) == 0
 
 
 def test_a_label_with_a_colon_is_not_mistaken_for_its_prefix(console):
-    console.text["index.md"] = "- Shipru: finished: 5 (green)"
+    console.text["index.md"] = "- Shipru: finished: 5 [GREEN]"
     assert console.run(figure("SELECT 5", label="Shipru: finished"), figure("SELECT NULL", label="Shipru")) == 1
     [row] = console.rows()
     assert (row["label"], row["outcome"]) == ("Shipru", "unread")
@@ -125,14 +125,38 @@ def test_a_label_with_a_colon_is_not_mistaken_for_its_prefix(console):
 
 
 def test_colons_and_brackets_inside_text_are_not_tile_delimiters(console):
-    console.text["index.md"] = "- Figure: status: [waiting] (green) [yellow]"
-    assert console.run(figure("SELECT 'status: [waiting] (green)'", unit="text")) == 0
+    console.text["index.md"] = "- Figure: status: [waiting] (now) (a note) [AMBER, not known]"
+    assert console.run(figure("SELECT 'status: [waiting] (now)'", unit="text")) == 0
     assert console.run(figure("SELECT 'status: [waiting]'", unit="text")) == ATTENTION_EXIT
-    assert console.rows()[0]["shown"] == "status: [waiting] (green)"
+    assert console.rows()[0]["shown"] == "status: [waiting] (now) (a note)"
+
+
+@pytest.mark.parametrize(("line", "sql", "unit"), [
+    ("11 (of 276 read 14 min ago) [RED]", "SELECT 11", "count"),
+    ("5 of 12 (since: 1, a [draft] (of 3)) [GREY]", "SELECT 5, 12", "fraction"),
+    ("– (of 0 read) [AMBER, not known]", "SELECT NULL", "count"),
+])
+def test_a_tiles_note_does_not_make_its_value_unreadable(console, line, sql, unit):
+    console.text["index.md"] = f"- Figure: {line}"
+    assert console.run(figure(sql, unit=unit)) == 0
+
+
+@pytest.mark.parametrize(("line", "sql", "unit"), [
+    ("11 (unfinished [RED]", "SELECT 11", "count"),
+    ("5/12 (note) extra [GREEN]", "SELECT 5, 12", "fraction"),
+    ("11 (one) (two) [GREEN]", "SELECT 11", "count"),
+    ("11 () [RED]", "SELECT 11", "count"),
+    ("ready () [GREEN]", "SELECT 'ready'", "text"),
+    ("ready (unfinished [GREEN]", "SELECT 'ready'", "text"),
+    ("ready (note) extra [GREEN]", "SELECT 'ready'", "text"),
+])
+def test_a_tile_with_a_malformed_note_does_not_pass(console, line, sql, unit):
+    console.text["index.md"] = f"- Figure: {line}"
+    assert console.run(figure(sql, unit=unit)) == ATTENTION_EXIT
 
 
 def test_the_missing_marker_is_not_a_number_and_is_right_only_for_null(console):
-    console.text["index.md"] = "- Figure: – (red)"
+    console.text["index.md"] = "- Figure: – [RED]"
     assert console.run(figure("SELECT 0")) == ATTENTION_EXIT
     assert console.rows()[0]["shown"] == "–"
     assert console.run(figure("SELECT NULL")) == 0
@@ -141,21 +165,21 @@ def test_the_missing_marker_is_not_a_number_and_is_right_only_for_null(console):
 
 @pytest.mark.parametrize("sql", ["SELECT 1 WHERE 0", "SELECT 1 UNION ALL SELECT 2", "SELECT 1, 2"])
 def test_query_without_exactly_one_row_and_the_declared_width_is_unread(console, sql):
-    console.text["index.md"] = "- Figure: 1 (green)"
+    console.text["index.md"] = "- Figure: 1 [GREEN]"
     assert console.run(figure(sql)) == 1
     assert console.rows()[0]["outcome"] == "unread"
 
 
 def test_a_document_without_rows_does_not_make_an_empty_table(console):
     console.put("facts.json", {"total": 0})
-    console.text["index.md"] = "- Document: 0 (green)\n- Rows: 0 (green)"
+    console.text["index.md"] = "- Document: 0 [GREEN]\n- Rows: 0 [GREEN]"
     assert console.run(figure("SELECT json_extract(j, '$.total') FROM facts_doc", label="Document"),
                        figure("SELECT count(*) FROM facts", label="Rows")) == 1
     assert [(row["label"], row["outcome"]) for row in console.rows()] == [("Rows", "unread")]
 
 
 def test_a_moving_figure_recovers_and_a_persistent_mismatch_is_reported_once(console, monkeypatch):
-    old = "- Moving: 1 (green)\n- Wrong: 1/2 (green)"
+    old = "- Moving: 1 [GREEN]\n- Wrong: 1/2 [GREEN]"
     console.text["index.md"] = old
     console.put("facts.json", {"rows": [{"total": 8}]})
 
@@ -184,7 +208,7 @@ def test_a_moving_figure_recovers_and_a_persistent_mismatch_is_reported_once(con
 
 
 def test_failed_page_and_s3_reads_only_make_their_own_figures_unread(console):
-    console.text["index.md"] = "- Good: 1 (green)\n- Missing source: 1 (green)"
+    console.text["index.md"] = "- Good: 1 [GREEN]\n- Missing source: 1 [GREEN]"
     assert console.run(figure("SELECT 1", label="Good"),
                        figure("SELECT 1", label="Missing source", key="missing.json"),
                        figure("SELECT 1", label="Missing page", page="missing.md")) == 1
@@ -205,7 +229,7 @@ def test_rehearsal_uses_its_sources_and_leaves_live_rows_alone(console, monkeypa
     key = "data/facts.json"
     console.put(key, {"total": 5})
     console.put(namespaced_key(key, token), {"total": 7})
-    console.text["index.md"] = "- Figure: 7 (green)"
+    console.text["index.md"] = "- Figure: 7 [GREEN]"
     assert console.run(figure("SELECT json_extract(j, '$.total') FROM facts_doc", key=key),
                        {"check": "judged", "page": "not-read.md"}) == 0
     assert console.reads == {"index.md": 1}
@@ -216,7 +240,7 @@ def test_rehearsal_uses_its_sources_and_leaves_live_rows_alone(console, monkeypa
 
 def test_the_wrong_summary_is_bounded_but_does_not_drop_rows(console):
     labels = [f"Figure {index}" for index in range(12)]
-    console.text["index.md"] = "\n".join(f"- {label}: 2 (green)" for label in labels)
+    console.text["index.md"] = "\n".join(f"- {label}: 2 [GREEN]" for label in labels)
     assert console.run(*(figure("SELECT 1", label=label) for label in labels)) == ATTENTION_EXIT
     [finding] = console.verdict()["findings"]
     assert finding["detail"].endswith("index.md: Figure 9 and 2 more")
@@ -224,14 +248,14 @@ def test_the_wrong_summary_is_bounded_but_does_not_drop_rows(console):
 
 
 def test_a_partial_http_response_cannot_pass_even_if_it_contains_the_tile(console):
-    console.text["index.md"] = "- Figure: 1 (green)"
+    console.text["index.md"] = "- Figure: 1 [GREEN]"
     console.status["index.md"] = 206
     assert console.run(figure("SELECT 1")) == 1
     assert console.rows()[0]["outcome"] == "unread"
 
 
 def test_duplicate_tiles_cannot_pass_even_when_they_show_the_same_value(console):
-    console.text["index.md"] = "- Figure: 1 (green)\n- Figure: 1 (green)"
+    console.text["index.md"] = "- Figure: 1 [GREEN]\n- Figure: 1 [GREEN]"
     assert console.run(figure("SELECT 1")) == 1
     assert console.rows()[0]["outcome"] == "unread"
 
@@ -240,7 +264,7 @@ def test_duplicate_tiles_cannot_pass_even_when_they_show_the_same_value(console)
                                  figure("SELECT 1", tolerance={"abs": "1"}),
                                  figure("SELECT 'ready'", unit="text", tolerance={"abs": 0})])
 def test_invalid_script_fields_refuse_the_whole_list_before_publishing_ok(console, row):
-    console.text["index.md"] = "- Good: 1 (green)"
+    console.text["index.md"] = "- Good: 1 [GREEN]"
     assert console.run(figure("SELECT 1", label="Good"), row) == 1
     assert console.reads == {}
     verdict = console.verdict()

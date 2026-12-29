@@ -28,7 +28,7 @@ from urllib.parse import quote
 from krepis.http_retry import request_with_retry
 from krepis.rehearsal import namespaced_key, rehearsal_token
 from krepis.strict_config import json_document
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
@@ -43,7 +43,8 @@ _NUMBERS = {
     "count": re.compile(rf"(-?)({_WHOLE})"),
 }
 _FRACTION = re.compile(rf"({_WHOLE})(?: of |/)({_WHOLE})")
-_COLOUR = re.compile(r" [\[(](?:🟢|🟡|🔴|⚪|(?:green|yellow|amber|red|gr[ae]y)\b)", re.IGNORECASE)
+# The page writes a tile as "- label: value (note) [COLOUR]", and leaves out an empty note.
+_COLOUR = re.compile(r" \[(?:GREEN|AMBER|RED|GREY)(?:, not known)?\]$")
 # Without a declaration for a longer label, a colon before a numeric value still
 # identifies that line as another tile, not as a malformed number on this tile.
 _LABEL_SUFFIX = re.compile(r"^[^0-9$–-].*: [-$0-9–]")
@@ -90,11 +91,15 @@ class _Judged(BaseModel):
     check: Literal["judged"]
 
 
-_FIGURES = TypeAdapter(list[Annotated[_Figure | _Judged, Field(discriminator="check")]])
+class _Figures(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    about: str
+    figures: list[Annotated[_Figure | _Judged, Field(discriminator="check")]]
 
 
 def _load(path: Path) -> list[_Figure]:
-    figures = [item for item in _FIGURES.validate_python(json_document(path.read_text(encoding="utf-8")), strict=True)
+    figures = [item for item in _Figures.model_validate(json_document(path.read_text(encoding="utf-8"))).figures
                if isinstance(item, _Figure)]
     if not figures:
         raise ValueError("no scripted figures")
@@ -111,8 +116,8 @@ def _tile(text: str, figure: _Figure, prefixes: set[str]) -> str:
         if not line.startswith(prefix) or line.startswith(longer):
             continue
         rest = line.removeprefix(prefix)
-        colours = list(_COLOUR.finditer(rest))
-        shown = rest[:colours[-1].start()] if colours else None
+        colour = _COLOUR.search(rest)
+        shown = rest[:colour.start()] if colour else None
         if shown is not None and figure.unit != "text" and _LABEL_SUFFIX.search(shown):
             continue
         matches.append(shown)
@@ -159,12 +164,25 @@ def _number(value: object) -> _Number:
     return value
 
 
+def _without_note(shown: str) -> str:
+    """A tile's value without the note in brackets that ends the line. A note may hold brackets of its own; one that is
+    empty or isn't closed is no note, and the value then keeps it."""
+    depth = 0
+    for at in range(len(shown) - 1, 0, -1) if shown.endswith(")") else ():
+        depth += {")": 1, "(": -1}.get(shown[at], 0)
+        if depth == 0:
+            return shown[:at - 1] if shown[at - 1] == " " and shown[at + 1:-1].strip() else shown
+    return shown
+
+
 def _compare(figure: _Figure, shown: str, row: tuple[object, ...]) -> tuple[bool, str | None, object]:
-    """Return the comparison and its reportable values, omitting rejected page text."""
+    """Return the comparison and its reportable values, omitting rejected page text. ``shown`` is a tile's value with its
+    note, if it has one. A text that itself ends in brackets reads the same as a text with a note, so either may be right."""
     if figure.unit == "text":
         if not isinstance(row[0], str):
             raise ValueError("query must return text")
-        return shown == row[0], shown, row[0]
+        return row[0] in (shown, _without_note(shown)), shown, row[0]
+    shown = _without_note(shown)
     if figure.unit == "fraction":
         expected = None if all(part is None for part in row) else [_number(part) for part in row]
         match = _FRACTION.fullmatch(shown)
