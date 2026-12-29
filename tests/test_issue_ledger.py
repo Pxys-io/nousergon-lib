@@ -331,6 +331,16 @@ def test_a_refused_change_waits_for_the_reviewer_instead_of_its_author(world: Wo
     assert ledger.run(settings=REVIEWED)["open_reviews"].value == 1
 
 
+def test_a_refusal_after_a_quiet_day_sends_the_change_to_a_new_owner_instead_of_its_author(world: World, ledger: Ledger) -> None:
+    pull = asked(world, 1)
+    ledger.run(hours=30, settings=REVIEWED)
+    world.vote(pull, "CHANGES_REQUESTED")
+    ledger.run(settings=REVIEWED)
+    assert ledger.items() == {"a#1": ("in progress", None, pull["html_url"])}
+    ledger.run(hours=24, settings=REVIEWED)
+    assert ledger.items()["a#1"][:2] == ("waiting", "a new owner")
+
+
 def test_a_change_that_asks_for_no_review_shows_one(world: World, ledger: Ledger) -> None:
     for number, over in ((1, {"draft": True}), (2, {"labels": []}), (3, {"head": {"repo": {"full_name": "outsider/a"}}})):
         asked(world, number).update(over)

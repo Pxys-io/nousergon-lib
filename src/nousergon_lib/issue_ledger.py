@@ -652,7 +652,8 @@ def stand(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Seq
                   for one in claims if one.ended)]
         last = max(ends, key=lambda event: event.at)
         return Stand(WAITING, last.at, last.id, NEW_OWNER)
-    active = max(item.updated, *(pull.updated for pull in live), active_claim.since if active_claim else item.updated)
+    active = max(item.updated, *(pull.updated for pull in live), active_claim.since if active_claim else item.updated,
+                 review.answered if review and review.answered else item.updated)
     quiet_at = active + timedelta(hours=settings.quiet_hours)
     if now >= quiet_at:
         return Stand(WAITING, quiet_at, f"quiet@{active.isoformat()}", NEW_OWNER)
