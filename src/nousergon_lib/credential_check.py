@@ -25,6 +25,9 @@ to no other host. ``reads`` are read. ``creates`` are where the job creates some
 object, which a provider refuses as incomplete (422) only after it has checked the access. List there only an address
 that has a required field, as a GitHub issue has its title; an empty request to another would create something.
 ``expiry_header`` names the answer's header that holds the last day. A provider that sends none has none for this token.
+A credential with a fixed life instead names ``lifetime_days`` and no URL, headers, reads, creates or ``expiry_header``;
+it is never called, and its last day is the parameter's last-modified date plus ``lifetime_days``. ``warn_days`` can be
+set on a credential to override the config's default.
 
 ============= =====================================================================================================
 ok            accepted, with the access for all of ``reads`` and ``creates``, and good for more than ``warn_days``
@@ -47,9 +50,10 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
+import boto3  # pyright: ignore[reportMissingTypeStubs]
 import requests
 import yaml
 from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships none
@@ -80,14 +84,23 @@ class Credential(BaseModel):
 
     name: Text
     parameter: Text
-    url: Address
+    url: Address | None = None
     headers: dict[Text, Text] = {}
     reads: list[OnHost] = []
     creates: list[OnHost] = []
     expiry_header: Text | None = None
+    lifetime_days: Annotated[int, Field(gt=0)] | None = None
+    warn_days: Annotated[int, Field(gt=0)] | None = None
 
     @model_validator(mode="after")
     def _is_sent(self) -> Credential:
+        if self.lifetime_days is not None:
+            if self.url is not None or self.headers or self.reads or self.creates or self.expiry_header is not None:
+                raise ValueError(
+                    "lifetime_days cannot be combined with url, headers, reads, creates or expiry_header")
+            return self
+        if self.url is None:
+            raise ValueError("url is required unless lifetime_days is set")
         if not any(SECRET in text for text in (self.url, *self.headers.values())):
             raise ValueError("neither url nor headers holds {secret}, so the provider would never see it")
         return self
@@ -115,6 +128,29 @@ def _session() -> requests.Session:
     return session
 
 
+class _Parameter(TypedDict):
+    LastModifiedDate: datetime
+
+
+class _Description(TypedDict):
+    Parameters: list[_Parameter]
+
+
+class _SSM(Protocol):
+    def describe_parameters(
+        self, *, ParameterFilters: list[dict[str, object]]
+    ) -> _Description: ...
+
+
+def ssm_last_modified(parameter: str, *, region: str) -> datetime | None:
+    """The parameter's last-modified date from its metadata, without reading its value."""
+    client = cast(_SSM, boto3.client("ssm", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+    found = client.describe_parameters(
+        ParameterFilters=[{"Key": "Name", "Option": "Equals", "Values": [parameter]}]
+    )["Parameters"]
+    return found[0]["LastModifiedDate"] if found else None
+
+
 def _last_day(text: str) -> datetime:
     """GitHub writes ``2026-09-01 00:00:00 UTC`` or ``2026-09-01 00:00:00 +0000``; others ISO 8601 or an HTTP date."""
     try:
@@ -127,7 +163,8 @@ def _last_day(text: str) -> datetime:
 def ask(item: Credential, secret: str, now: datetime, warn_days: int) -> tuple[State, str]:
     """One credential's state, from its provider's answers."""
 
-    host = "https://" + urlsplit(item.url).netloc
+    url = cast(Address, item.url)
+    host = "https://" + urlsplit(url).netloc
 
     def send(session: requests.Session, method: Literal["GET", "POST"], address: str) -> requests.Response:
         headers = {name: value.replace(SECRET, secret) for name, value in item.headers.items()}
@@ -137,7 +174,7 @@ def ask(item: Credential, secret: str, now: datetime, warn_days: int) -> tuple[S
             return reply
 
     with _session() as session:
-        reply = send(session, "GET", item.url)
+        reply = send(session, "GET", url)
         if reply.status_code == 401:
             return "attention", "the provider refuses it (HTTP 401)"
         if not 200 <= reply.status_code < 300:
@@ -158,14 +195,33 @@ def ask(item: Credential, secret: str, now: datetime, warn_days: int) -> tuple[S
     return "attention" if soon else "ok", f"accepted, good until {ends:%Y-%m-%d}{': make a new one' if soon else ''}"
 
 
-def measure(config: Config, now: datetime, read: Callable[[str], str]) -> list[Measurement]:
+def _lifetime_state(stored: datetime, lifetime_days: int, now: datetime, warn_days: int) -> tuple[State, str]:
+    if stored.tzinfo is None:
+        stored = stored.replace(tzinfo=timezone.utc)
+    ends = stored + timedelta(days=lifetime_days)
+    soon = ends - now <= timedelta(days=warn_days)
+    return "attention" if soon else "ok", (
+        f"stored {stored:%Y-%m-%d}, good until {ends:%Y-%m-%d}{': make a new one' if soon else ''}")
+
+
+def measure(
+    config: Config, now: datetime, read: Callable[[str], str],
+    modified: Callable[[str], datetime | None] | None = None,
+) -> list[Measurement]:
     measured: list[Measurement] = []
     for item in config.credentials:
         state: State = "attention"
         detail = "no value is stored"
+        warn_days = item.warn_days if item.warn_days is not None else config.warn_days
         try:
-            if secret := read(item.parameter).strip():
-                state, detail = ask(item, secret, now, config.warn_days)
+            if item.lifetime_days is not None:
+                if modified is None:
+                    modified = partial(ssm_last_modified, region=resolve_region())
+                stored = modified(item.parameter)
+                if stored is not None:
+                    state, detail = _lifetime_state(stored, item.lifetime_days, now, warn_days)
+            elif secret := read(item.parameter).strip():
+                state, detail = ask(item, secret, now, warn_days)
         except ClientError as exc:
             if cast(dict[str, dict[str, str]], exc.response).get("Error", {}).get("Code") != "ParameterNotFound":
                 state, detail = "unknown", f"its value can't be read: {failure_location(exc)}"
@@ -192,8 +248,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
     read = partial(ssm_secret, region=resolve_region())
+    modified = partial(ssm_last_modified, region=resolve_region())
     return run_check(
-        config.check_id, lambda: measure(config, now, read), label="Long-lived secrets",
+        config.check_id, lambda: measure(config, now, read, modified), label="Long-lived secrets",
         expected=tuple(item.name for item in config.credentials), bucket=config.bucket,
         cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes, publish=cast(bool, args.publish))
 
