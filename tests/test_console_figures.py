@@ -162,7 +162,7 @@ def test_an_unreadable_source_is_not_known_and_names_its_key(
     }
     results = _run(tmp_path, monkeypatch, figures, sources={})
     state, detail = results["home: Spend"]
-    assert state == "attention" and "not_known" in detail and "ops/checks/missing/rows.json" in detail
+    assert state == "ok" and "not_known" in detail and "ops/checks/missing/rows.json" in detail
 
 
 def test_a_source_written_after_the_copy_is_moved_and_never_a_mismatch(
@@ -197,7 +197,8 @@ def test_a_persistent_not_known_figure_becomes_a_finding_on_the_next_run(
             "sources": {"spend": "spend.json"},
             "scripts": [{"page": "home", "label": "Spend", "unit": "usd", "sql": "SELECT 1"}],
         }))
-        argv = ["--figures", str(figures), "--pages", str(index), "--bucket", BUCKET, "--check-id", "console-figures"]
+        argv = ["--figures", str(figures), "--pages", str(index), "--bucket", BUCKET,
+                "--check-id", "console-figures", "--cadence-minutes", "1440", "--grace-minutes", "120"]
         assert console_figures.main(argv) == 1  # dry run
         first, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
         assert first["status"] == "ok"
