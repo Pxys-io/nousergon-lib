@@ -14,6 +14,10 @@ once the release is proven; an open record always runs the whole path again. Wha
 read from the links on the host, never from another release's configuration, and what
 `[Install]` means is left to `systemctl enable`.
 
+As with deb-systemd-invoke and Ansible handlers, a changed timer is restarted without
+interpreting its schedule. Its job must tolerate an extra run because a restart can fire
+it immediately for a missed run with `Persistent=true` or an elapsed `OnBootSec=` (systemd.timer(5)).
+
 Every open record is bounded, as a Kubernetes rollout is by `progressDeadlineSeconds` and a
 systemd unit by `StartLimitBurst`: a rollback or reinstall relinks on every run, but restarts a
 worker only when it is down, and only for `ROLLBACK_LIMIT` counted attempts. The record then
@@ -626,6 +630,22 @@ class Activation:
     origin_live_before: bool | None = None
     superseded: Path | None = None
 
+    def timer_changed(self, release: Path, unit: str) -> bool:
+        """Compare with either release that could still be loaded, including on rollback."""
+        other = self.origin if release == self.target else self.target
+        name = template(unit)
+        current = (release / "systemd" / name).read_bytes()
+        for prior in (other, self.superseded):
+            if prior is None:
+                continue
+            try:
+                previous = (prior / "systemd" / name).read_bytes()
+            except FileNotFoundError:
+                continue  # a new timer
+            if previous != current:
+                return True
+        return False
+
     @staticmethod
     def path(root: Path) -> Path:
         return root / "activation.json"
@@ -966,9 +986,15 @@ class Deployer:
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
         starts = units.enable if units else ()
+        timers = [unit for unit in starts if unit.endswith(".timer")]
+        changed: list[str] = []
+        if timers and release and (record := Activation.read(self.spec.root)):
+            changed = [unit for unit in timers if record.timer_changed(release, unit)]
         # Not waited for: a unit may be, or start, the one this deploy runs in.
-        if timers := [unit for unit in starts if unit.endswith(".timer")]:
-            _ = self.run(["systemctl", "start", "--no-block", *timers])
+        if changed:
+            _ = self.run(["systemctl", "restart", "--no-block", *changed])
+        if unchanged := [unit for unit in timers if unit not in changed]:
+            _ = self.run(["systemctl", "start", "--no-block", *unchanged])
 
         retired, owned = stale(), self.owned()
         for unit in sorted({Path(link).name for link in retired} - set(enabled)):
@@ -989,6 +1015,7 @@ class Deployer:
             retired=len(retired),
             restart=restart,
             restarted=restarted,
+            timers_restarted=changed,
         )
 
     def reloadable(self, origin: Path | None, release: Path) -> bool:
