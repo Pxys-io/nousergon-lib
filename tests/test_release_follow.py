@@ -22,8 +22,9 @@ class FakeGitHub:
 
     def __init__(self, *, assets: tuple[str, ...] = ("host.lock",), pulls: tuple[Json, ...] = (),
                  pull: Json | None = None, commits: dict[str, str] | None = None, committer: str = "web-flow",
-                 computing: int = 0) -> None:
+                 computing: int = 0, releases: tuple[Json, ...] | None = None) -> None:
         self.assets, self.pulls, self.pull, self.commits = assets, pulls, pull or {}, commits or {}
+        self.releases = releases
         self.committer, self.computing = committer, computing
         self.reads: list[str] = []
         self.written: list[tuple[str, Json]] = []
@@ -32,6 +33,8 @@ class FakeGitHub:
         self.reads.append(path)
         name = path.removeprefix("/repos/example/config/")
         if path.startswith("/repos/example/product/releases"):
+            if self.releases is not None:
+                return [] if "page=1" not in path else list(self.releases)
             return [] if "page=1" not in path else [
                 {"tag_name": "v1.0.1", "draft": False, "prerelease": False, "published_at": "2026-12-23T00:00:00Z",
                  "assets": [{"name": name, "digest": f"sha256:{hashlib.sha256(NEW).hexdigest()}"}
@@ -62,10 +65,11 @@ class FakeGitHub:
     patch = post
 
 
-def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: tuple[str, ...] = ()) -> Follower:
+def follower(tmp_path: Path, github: FakeGitHub, asked: list[object], *, merge: tuple[str, ...] = (),
+             version: str = "1.0.0") -> Follower:
     config = tmp_path / "product" / "config.yaml"
     config.parent.mkdir()
-    release = json.dumps({"version": "1.0.0", "lock_sha256": hashlib.sha256(OLD).hexdigest(), "staged": False},
+    release = json.dumps({"version": version, "lock_sha256": hashlib.sha256(OLD).hexdigest(), "staged": False},
                          separators=(", ", ": "))
     _ = config.write_text(f"""deploy:
   product: example
@@ -102,9 +106,9 @@ def proposal(state: str, message: str, *, mergeable: bool | None = True, opened:
 
 
 def outcome(tmp_path: Path, github: FakeGitHub, capsys: pytest.CaptureFixture[str],
-            merge: tuple[str, ...] = ()) -> tuple[Json, list[object]]:
+            merge: tuple[str, ...] = (), version: str = "1.0.0") -> tuple[Json, list[object]]:
     asked: list[object] = []
-    status = run(follower(tmp_path, github, asked, merge=merge), "test")
+    status = run(follower(tmp_path, github, asked, merge=merge, version=version), "test")
     line = json.loads(capsys.readouterr().out)
     assert status == (line["outcome"] == "failed")
     return line, asked
@@ -273,3 +277,28 @@ def test_a_proposal_is_opened_and_merged_by_the_function_that_the_settings_name(
     assert request_open(settings, "example/config")("branch", "Title", "Body") and request_merge(settings, "example/config")(5, HEAD)
     assert calls[0][:-1] == [*asked, "open", "--repo", "config", "--head", "branch", "--title", "Title", "--body-file"]
     assert calls[1] == [*asked, "merge", "--repo", "config", "--pull", "5", "--head", HEAD]
+
+
+def test_post_releases_order_after_their_base_and_before_the_next_version() -> None:
+    assert (release_follow.version_key("0.0.2")
+            > release_follow.version_key("0.0.1.post45")
+            > release_follow.version_key("0.0.1.post9")
+            > release_follow.version_key("0.0.1"))
+
+
+def test_a_post_release_pin_is_offered_the_newer_post_release(tmp_path: Path, capsys) -> None:
+    github = FakeGitHub(releases=(
+        {"tag_name": "v0.0.1.post45", "draft": False, "prerelease": False,
+         "published_at": "2026-12-23T00:00:00Z",
+         "assets": [{"name": "host.lock", "digest": f"sha256:{hashlib.sha256(NEW).hexdigest()}"}]},
+        {"tag_name": "v0.0.1.post9", "draft": False, "prerelease": False,
+         "published_at": "2026-12-01T00:00:00Z", "assets": [{"name": "host.lock"}]},
+    ))
+    line, asked = outcome(tmp_path, github, capsys, version="0.0.1.post9")
+    assert (line["outcome"], asked) == ("opened", ["chore(example): follow release 0.0.1.post45"])
+
+
+def test_a_release_candidate_is_still_refused() -> None:
+    with pytest.raises(release_follow.Failed) as refused:
+        _ = release_follow.version_key("0.0.1rc1")
+    assert refused.value.reason == "version_not_numeric"

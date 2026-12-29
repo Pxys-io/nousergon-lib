@@ -82,7 +82,9 @@ PYPI_JSON: Final = "https://pypi.org/pypi/{package}/json"
 #: A backstop on release pages read to find when a pin fell behind: 1,000 releases.
 MAX_RELEASE_PAGES: Final = 10
 RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
-NUMERIC: Final = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+#: PEP 440 post releases only: digits and dots, then optionally `.post` and a number. Other PEP 440 forms
+#: (pre-releases, dev releases, local versions) are refused.
+VERSION: Final = re.compile(r"(?P<release>[0-9]+(?:\.[0-9]+)*)(?:\.post(?P<post>[0-9]+))?")
 
 #: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
 REPLACED: Final = "replaced by: "
@@ -167,10 +169,13 @@ class Newest:
     behind_since: datetime | None
 
 
-def version_key(version: str) -> tuple[int, ...]:
-    if not NUMERIC.fullmatch(version):
+def version_key(version: str) -> tuple[tuple[int, ...], int]:
+    found = VERSION.fullmatch(version)
+    if not found:
         raise Failed("version_not_numeric")
-    return tuple(int(part) for part in version.split("."))
+    release = tuple(int(part) for part in found["release"].split("."))
+    post = found["post"]
+    return release, int(post) if post is not None else -1
 
 
 def _obj(value: object) -> Json:
@@ -217,7 +222,7 @@ def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch) -> N
         rows = _rows(github.get(f"/repos/{repo}/releases?per_page=100&page={page}"))
         for release in rows:
             match = tag.fullmatch(str(release.get("tag_name")))
-            if release.get("draft") or release.get("prerelease") or not match or not NUMERIC.fullmatch(match["version"]):
+            if release.get("draft") or release.get("prerelease") or not match or not VERSION.fullmatch(match["version"]):
                 continue
             published[match["version"]] = release
         if not rows or any(version_key(version) <= pinned for version in published):
@@ -243,7 +248,7 @@ def newest_pypi(deploy: host_deploy.Deploy, root: Path, fetch_json: FetchJson, c
     uploaded: dict[str, datetime] = {}
     for name, files in _obj(project.get("releases")).items():
         live = [row for row in _rows(files) if not row.get("yanked")]
-        if live and NUMERIC.fullmatch(name):
+        if live and VERSION.fullmatch(name):
             uploaded[name] = min(_when(row.get("upload_time_iso_8601")) for row in live)
     if not uploaded:
         raise Failed("no_published_release")
