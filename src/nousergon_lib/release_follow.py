@@ -62,9 +62,8 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
-from functools import partial
 from pathlib import Path
-from typing import Annotated, Final, Protocol, cast, overload
+from typing import Annotated, Final, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -101,7 +100,7 @@ FetchJson = Callable[[str], object]
 Fetch = Callable[[str], bytes]
 Compile = Callable[[Path, Path, str, str], bytes]
 OpenPull = Callable[[str, str, str], bool]
-MergePull = Callable[[int, str], bool]
+MergePull = Callable[[int, str], bool | str]
 
 
 class Failed(Exception):
@@ -372,9 +371,9 @@ class Follower:
     def follow(self, config: str) -> Json:
         return self.follow_product(config)[0]
 
-    def follow_product(self, config: str) -> tuple[Json, bool, bool]:
-        """The product's line, whether it has an open own proposal to wait for, and whether a merge was just
-        refused while waiting."""
+    def follow_product(self, config: str) -> tuple[Json, bool, bool, bool]:
+        """The product's line, whether it has an open own proposal to wait for, whether a merge was just
+        refused while waiting, and whether the merge is already queued."""
         deploy = self.load(config)
         result: Json = {"product": deploy.product, "pinned": deploy.release.version}
         branch = f"{BRANCH_PREFIX}{deploy.product}"
@@ -387,15 +386,15 @@ class Follower:
         if newest.behind_since is None:
             if sha256(newest.lock) != deploy.release.lock_sha256 and newest.version == deploy.release.version:
                 raise Failed("pinned_lock_differs")
-            return {**result, "outcome": "current"}, False, False
+            return {**result, "outcome": "current"}, False, False, False
         now = self.now or datetime.now(timezone.utc)
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)
         result |= {"behind_hours": hours, "branch": branch}
-        outcome, waitable, just_refused = self.offer(config, deploy, newest, branch, now)
+        outcome, waitable, just_refused, queued = self.offer(config, deploy, newest, branch, now)
         line = {**result, "outcome": outcome}
         if self.waiting and config in self.settings.merge and waitable:
-            return line, True, just_refused
-        return self.check_behind(line), False, False
+            return line, True, just_refused, queued
+        return self.check_behind(line), False, False, False
 
     def check_behind(self, line: Json) -> Json:
         hours = line.get("behind_hours")
@@ -405,9 +404,10 @@ class Follower:
         return line
 
     def offer(self, config: str, deploy: host_deploy.Deploy, newest: Newest, branch: str, now: datetime
-              ) -> tuple[str, bool, bool]:
+              ) -> tuple[str, bool, bool, bool]:
         """``declined``, ``pull_open``, ``merged``, ``opened`` or ``replaced``; in a dry run ``would_`` and the act.
-        Also says whether the product has an own open proposal to wait for, and whether a merge was just refused.
+        Also says whether the product has an own open proposal to wait for, whether a merge was just refused, and
+        whether its merge is queued.
 
         One branch and at most one open pull request per product, like Renovate's branch per dependency, so two
         proposals never race for the same line. A person who closed the proposal for a version without merging it
@@ -420,7 +420,7 @@ class Follower:
         if any(self.proposes(_obj(pull.get("head")).get("sha")) == title for pull in pulls
                if pull.get("state") == "closed" and not pull.get("merged_at")
                and not str(pull.get("title")).startswith(REPLACED)):
-            return "declined", False, False
+            return "declined", False, False, False
         number = self.open_number(pulls)
         if number is not None:
             pull = self.read_pull(number)
@@ -428,18 +428,25 @@ class Follower:
             if not isinstance(head, str) or not head:
                 raise Failed("answer_malformed")
             if not self.own(pull, head):
-                return "pull_open", False, False  # somebody else's commit is left alone, never waited for
+                return "pull_open", False, False, False  # somebody else's commit is left alone, never waited for
             if pull.get("mergeable_state") == "clean":
                 if config not in self.settings.merge:
-                    return "pull_open", False, False
+                    return "pull_open", False, False, False
                 try:
-                    return self.merge(pull, head), False, False
+                    result = self.merge(pull, head)
                 except MergeRefused:
                     if not self.waiting:
                         raise
-                    return "pull_open", True, True
+                    return "pull_open", True, True, False
+                if result == "merged":
+                    return "merged", False, False, False
+                if result == "would_merge":
+                    return "would_merge", False, False, False
+                if result == "enqueued":
+                    return "pull_open", self.waiting, False, True
+                raise Failed("answer_malformed")
             if pull.get("mergeable") is None or now - _when(pull.get("created_at")) < TESTING:
-                return "pull_open", True, False  # GitHub did not say, or not yet
+                return "pull_open", config in self.settings.merge, False, False  # GitHub did not say, or not yet
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
         moved = _load(self.root / config, files[config])
@@ -448,7 +455,7 @@ class Follower:
         if deploy.lock_path is not None:
             files[deploy.lock_path.as_posix()] = newest.lock.decode("utf-8")
         if self.dry_run:
-            return ("would_open" if number is None else "would_replace"), False, False
+            return ("would_open" if number is None else "would_replace"), False, False, False
         commit_sha = self.commit(files, title)
         if number is not None:
             _ = self.github.patch(f"{api}/pulls/{number}",
@@ -461,11 +468,10 @@ class Follower:
             _ = self.github.post(f"{api}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit_sha})
         if self.open_pull is None or not self.open_pull(branch, title, self.body(config, deploy, newest)):
             raise Failed("pull_not_opened")
-        return ("opened" if number is None else "replaced"), config in self.settings.merge, False
+        return ("opened" if number is None else "replaced"), config in self.settings.merge, False, False
 
-    def look(self, config: str, branch: str, *, deadline: float, final: bool) -> str | None:
+    def look(self, config: str, branch: str, *, deadline: float, queued: bool = False) -> str | None:
         """The outcome that ends waiting, or ``None`` while our own proposal is still open and not merged."""
-        began = self.clock()
         number = self.open_number(self.pulls(branch, state="open"))
         if number is None:
             return "closed"
@@ -479,9 +485,9 @@ class Follower:
             raise Failed("answer_malformed")
         if not self.own(pull, head):
             return "pull_open"  # somebody else's commit: left alone, not waited for
-        if pull.get("mergeable_state") != "clean":
+        if pull.get("mergeable_state") != "clean" or queued:
             return None
-        return self.merge(pull, head, deadline=deadline, final=final, began=began)
+        return self.merge(pull, head, deadline=deadline)
 
     def pulls(self, branch: str, *, state: str) -> list[Json]:
         owner = self.repository.split("/")[0]
@@ -501,10 +507,11 @@ class Follower:
 
     def read_pull(self, number: int, *, reads: int = MERGEABLE_READS) -> Json:
         """The pull request once GitHub has worked out whether it can merge. It forgets that whenever the base moves,
-        and only a read starts the work, so the first answer after a quiet time is always ``null``."""
+        and only a read starts the work, so the first answer after a quiet time is always ``null``. A dry run reads
+        once and never waits."""
         path = f"/repos/{self.repository}/pulls/{number}"
         pull = _obj(self.github.get(path))
-        for _ in range(reads - 1):
+        for _ in range(0 if self.dry_run else reads - 1):
             if pull.get("mergeable") is not None:
                 break
             self.sleep(MERGEABLE_SECONDS)
@@ -519,26 +526,20 @@ class Follower:
         count, verified = pull.get("commits"), verification.get("verified")
         if type(count) is not int or type(verified) is not bool:
             raise Failed("answer_malformed")
-        signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
+        signed_by: list[str] = []
+        for role in ("author", "committer"):
+            login = _obj(commit.get(role)).get("login")
+            if not isinstance(login, str) or not login:
+                raise Failed("answer_malformed")
+            signed_by.append(login)
         return count == 1 and verified and signed_by == ["github-actions[bot]", "web-flow"]
 
-    @overload
-    def merge(self, pull: Json, head: str, *, deadline: None = None, final: bool = False,
-              began: float = 0.0) -> str: ...
-    @overload
-    def merge(self, pull: Json, head: str, *, deadline: float, final: bool = False,
-              began: float = 0.0) -> str | None: ...
-    def merge(self, pull: Json, head: str, *, deadline: float | None = None, final: bool = False,
-              began: float = 0.0) -> str | None:
+    def merge(self, pull: Json, head: str, *, deadline: float | None = None) -> str | None:
         if self.dry_run:
             return "would_merge"
 
         def late() -> bool:
-            if deadline is None:
-                return False
-            # A sleep may return after its target; that final look still runs. A look begun by the deadline
-            # does not merge once it has crossed it.
-            return self.clock() > deadline and (not final or began <= deadline)
+            return deadline is not None and self.clock() > deadline
 
         if late():
             return None
@@ -547,9 +548,12 @@ class Follower:
         _ = self.github.post(f"/repos/{self.repository}/issues/{number}/labels", {"labels": [LOW]})
         if late():
             return None
-        if self.merge_pull is None or not isinstance(number, int) or not self.merge_pull(number, head):
-            raise MergeRefused()
-        return "merged"
+        result = self.merge_pull(number, head) if self.merge_pull is not None and isinstance(number, int) else False
+        if result is True or result == "merged":
+            return "merged"
+        if result == "enqueued":
+            return "enqueued"
+        raise MergeRefused()
 
     def proposes(self, sha: object) -> str | None:
         """The first line of a proposal commit's message: the version it proposes, fixed for good with the commit."""
@@ -582,13 +586,24 @@ class Follower:
 # ── command line ─────────────────────────────────────────────────────────────
 
 
-def ask(settings: Settings, repository: str, action: str, *request: str) -> bool:
-    """Ask for one action as the GitHub App and wait for the answer. A merge that is not green or on a red line is refused."""
+def ask(settings: Settings, repository: str, action: str, *request: str) -> Json | None:
+    """Ask for one action as the GitHub App and wait for the answer. A merge that is not green or on a red line is
+    refused. Only a successful answer is returned, without printing the function's raw response."""
     given = [action, "--repo", repository.split("/")[1], *request]
     function = settings.agent_pr_function
-    # The caller reports the outcome once, without the function's raw response or repeated refusals.
-    with redirect_stdout(io.StringIO()):
-        return agent_pr_lambda.main(["--function", function.name, "--region", function.region, *given]) == 0
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = agent_pr_lambda.main(["--function", function.name, "--region", function.region, *given])
+    lines = out.getvalue().splitlines()
+    if code != 0 or not lines:
+        return None
+    try:
+        answer = _obj(json.loads(lines[-1]))
+    except (json.JSONDecodeError, Failed):
+        return None
+    if answer.get("outcome") != "ok":
+        return None
+    return answer
 
 
 def request_open(settings: Settings, repository: str) -> OpenPull:
@@ -596,19 +611,33 @@ def request_open(settings: Settings, repository: str) -> OpenPull:
         with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as file:
             _ = file.write(body)
             file.flush()
-            return ask(settings, repository, "open", "--head", branch, "--title", title, "--body-file", file.name)
+            answer = ask(settings, repository, "open", "--head", branch, "--title", title,
+                         "--body-file", file.name)
+            return answer is not None
 
     return opened
 
 
 def request_merge(settings: Settings, repository: str) -> MergePull:
-    return lambda pull, head: ask(settings, repository, "merge", "--pull", str(pull), "--head", head)
+    def merged(pull: int, head: str) -> bool | str:
+        answer = ask(settings, repository, "merge", "--pull", str(pull), "--head", head)
+        if answer is None:
+            return False
+        state = answer.get("state")
+        if state == "enqueued":
+            return "enqueued"
+        if state in ("merged", None):
+            return "merged"
+        return False
+
+    return merged
 
 
 @dataclass
 class Waiting:
     line: Json
     skip_first: bool = False
+    queued: bool = False
 
 
 def report(run_id: str, config: str, line: Json) -> None:
@@ -616,37 +645,40 @@ def report(run_id: str, config: str, line: Json) -> None:
                      sort_keys=True), flush=True)
 
 
-def checked(action: Callable[[], Json]) -> Json:
-    try:
-        return action()
-    except Failed as stop:
-        return {"outcome": "failed", "reason": stop.reason}
-    except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or a token; the location is enough
-        return {"outcome": "failed", "reason": failure_location(exc)}
-
-
-def wait_line(follower: Follower, config: str, previous: Json, *, deadline: float, final: bool) -> Json:
+def wait_line(follower: Follower, config: str, previous: Json, *, deadline: float, final: bool,
+              queued: bool) -> tuple[Json, bool, bool]:
+    """The line for this look, whether the product stays pending, and whether its merge is queued."""
     product = previous.get("product") or follower.load(config).product
     branch = f"{BRANCH_PREFIX}{product}"
     try:
-        outcome = follower.look(config, branch, deadline=deadline, final=final)
+        outcome = follower.look(config, branch, deadline=deadline, queued=queued)
     except MergeRefused:
         if final or follower.clock() > deadline:
             raise
         outcome = None
     finished = follower.clock()
     # A merge started in time counts; a late read cannot tell us what was open at the deadline.
-    if outcome != "merged" and not final and finished > deadline:
-        raise Failed("not_merged_in_time")
-    if outcome is None:
-        if final:
+    if outcome == "enqueued":
+        if final or finished > deadline:
             raise Failed("not_merged_in_time")
-        line: Json = {"product": product, "branch": branch, "outcome": "pull_open", "pending": True}
+        line: Json = {"product": product, "branch": branch, "outcome": "pull_open"}
+        stays, is_queued = True, True
+    elif outcome == "merged":
+        line = {"product": product, "branch": branch, "outcome": "merged"}
+        stays, is_queued = False, False
+    elif outcome is None:
+        if final or finished > deadline:
+            raise Failed("not_merged_in_time")
+        line = {"product": product, "branch": branch, "outcome": "pull_open"}
+        stays, is_queued = True, queued
     else:
-        line = {"product": product, "branch": branch, "outcome": outcome, "pending": False}
+        if not final and finished > deadline:
+            raise Failed("not_merged_in_time")
+        line = {"product": product, "branch": branch, "outcome": outcome}
+        stays, is_queued = False, False
     if "behind_hours" in previous:
         line["behind_hours"] = previous["behind_hours"]
-    return line
+    return line, stays, is_queued
 
 
 def fail_pending(run_id: str, pending: dict[str, Waiting], reason: str) -> bool:
@@ -669,24 +701,26 @@ def wait(follower: Follower, run_id: str, pending: dict[str, Waiting]) -> bool:
         now = follower.clock()
         if look_time > now:
             follower.sleep(look_time - now)
-        final = look_time >= deadline
-        batch_started = follower.clock()
-        if not final and batch_started > deadline:
+        # A sleep may return at or after its target; a look at or past the deadline is the final one.
+        final = look_time >= deadline or follower.clock() >= deadline
+        if not final and follower.clock() > deadline:
             failed |= fail_pending(run_id, pending, "not_merged_in_time")
             break
         for config, entry in tuple(pending.items()):
-            if follower.clock() > deadline and (not final or batch_started <= deadline):
-                del pending[config]
-                line: Json = {"outcome": "failed", "reason": "not_merged_in_time"}
-                if (line["outcome"], line["reason"]) != (entry.line["outcome"], entry.line.get("reason")):
-                    report(run_id, config, line)
-                failed = True
-                continue
+            if not final and follower.clock() > deadline:
+                failed |= fail_pending(run_id, pending, "not_merged_in_time")
+                break
             if not final and entry.skip_first and look_time == start:
                 continue
-            line = checked(partial(wait_line, follower, config, entry.line, deadline=deadline, final=final))
-            if line.pop("pending", False):
-                pending[config] = Waiting(line)
+            try:
+                line, stays, queued = wait_line(
+                    follower, config, entry.line, deadline=deadline, final=final, queued=entry.queued)
+            except Failed as stop:
+                line, stays, queued = cast(Json, {"outcome": "failed", "reason": stop.reason}), False, False
+            except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or a token; the location is enough
+                line, stays, queued = cast(Json, {"outcome": "failed", "reason": failure_location(exc)}), False, False
+            if stays:
+                pending[config] = Waiting(line, queued=queued)
             else:
                 del pending[config]
                 line = follower.check_behind(line)
@@ -714,17 +748,17 @@ def run(follower: Follower, run_id: str) -> int:
     for config in follower.settings.follow:
         line: Json
         try:
-            line, waitable, just_refused = follower.follow_product(config)
+            line, waitable, just_refused, queued = follower.follow_product(config)
         except Failed as stop:
             line = cast(Json, {"outcome": "failed", "reason": stop.reason})
-            waitable, just_refused = False, False
+            waitable, just_refused, queued = False, False, False
         except Exception as exc:  # noqa: BLE001 -- its text can hold a URL or a token; the location is enough
             line = cast(Json, {"outcome": "failed", "reason": failure_location(exc)})
-            waitable, just_refused = False, False
+            waitable, just_refused, queued = False, False, False
         failed |= line["outcome"] == "failed"
         report(run_id, config, line)
         if follower.waiting and waitable:
-            pending[config] = Waiting(line, just_refused)
+            pending[config] = Waiting(line, just_refused, queued)
     if pending:
         failed |= wait(follower, run_id, pending)
     return 1 if failed else 0

@@ -329,19 +329,29 @@ def test_the_last_look_is_at_the_deadline(tmp_path: Path, capsys, monkeypatch) -
     assert lines(capsys)[-1]["outcome"] == "merged"
 
 
-def test_a_late_sleep_still_runs_the_final_look(tmp_path: Path, capsys) -> None:
+def test_a_late_sleep_runs_the_final_look_without_merging_after_the_deadline(
+        tmp_path: Path, capsys) -> None:
     github = proposal("blocked", THIS)
     event = follower(tmp_path, github, [], merge=CONFIG)
     clock = Clock(event, 1)
+    get = github.get
+    looks: list[float] = []
+
+    def read(path: str) -> object:
+        if "/pulls?state=open" in path:
+            looks.append(clock.seconds)
+        return get(path)
 
     def sleep(seconds: float) -> None:
         clock.sleep(seconds + 1)  # real sleep may return after its target
         github.pull["mergeable_state"] = "clean"
 
+    github.get = read  # type: ignore[method-assign]
     event.sleep = sleep
-    assert run(event, "test") == 0
-    assert clock.sleeps == [61]
-    assert lines(capsys)[-1]["outcome"] == "merged"
+    assert run(event, "test") == 1
+    assert looks == [0, 61] and clock.sleeps == [61]
+    assert not github.written
+    assert lines(capsys)[-1]["reason"] == "not_merged_in_time"
 
 
 def test_a_slow_look_does_not_merge_after_the_deadline(tmp_path: Path, capsys, monkeypatch) -> None:
@@ -409,6 +419,61 @@ def test_a_pull_closed_after_listing_is_not_merged(tmp_path: Path, capsys) -> No
     assert run(event, "test") == 0
     assert [line["outcome"] for line in lines(capsys)] == ["pull_open", "closed"]
     assert clock.sleeps == [60] and not asked and not github.written
+
+
+@pytest.mark.parametrize("during_work", [True, False])
+def test_a_queued_merge_is_still_open_and_fails_at_the_deadline(
+        tmp_path: Path, capsys, during_work: bool) -> None:
+    github = proposal("clean" if during_work else "blocked", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 2)
+    attempts: list[float] = []
+
+    def merged(number: int, head: str) -> str:
+        attempts.append(clock.seconds)
+        return "enqueued"
+
+    if not during_work:
+        def sleep(seconds: float) -> None:
+            clock.sleep(seconds)
+            github.pull["mergeable_state"] = "clean"
+
+        event.sleep = sleep
+    event.merge_pull = merged
+    assert run(event, "test") == 1
+    assert attempts == ([0] if during_work else [60])
+    output = lines(capsys)
+    assert output[-1]["reason"] == "not_merged_in_time"
+    assert not any(line["outcome"] == "merged" for line in output)
+
+
+def test_missing_author_or_login_fails_closed(tmp_path: Path, capsys, monkeypatch) -> None:
+    github = proposal("clean", THIS)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    clock = Clock(event, 2)
+    get = github.get
+
+    def read(path: str) -> object:
+        answer = get(path)
+        if path.startswith("/repos/example/config/commits/"):
+            return {"committer": {"login": "web-flow"}, "commit": {"verification": {"verified": True}}}
+        return answer
+
+    monkeypatch.setattr(github, "get", read)
+    assert run(event, "test") == 1
+    line = lines(capsys)[-1]
+    assert (line["outcome"], line["reason"]) == ("failed", "answer_malformed")
+    assert not clock.sleeps and not github.written
+
+
+def test_a_dry_run_does_not_poll_for_mergeability(tmp_path: Path, capsys) -> None:
+    github = proposal("unknown", THIS, mergeable=None, computing=99)
+    event = follower(tmp_path, github, [], merge=CONFIG)
+    event.dry_run = True
+    event.sleep = lambda seconds: pytest.fail("dry run waited")
+    assert run(event, "test") == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "pull_open"
+    assert not github.written
 
 
 def test_a_pull_without_a_commit_count_fails_closed(tmp_path: Path, capsys) -> None:
