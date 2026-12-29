@@ -230,11 +230,10 @@ def test_the_snapshot_keeps_the_fields_its_readers_use(world):
     alpha = latest["projects"][A]
     assert alpha["name"] == "alpha"
     assert alpha["consumption_period_start"] == PERIOD
-    assert alpha["axes"]["compute"] == {"used": 10.0, "unit": "CU-h", "quota": 100.0, "level": "OK"}
-    assert alpha["axes"]["storage"] == {"used": 1.0, "unit": "GB", "quota": 5.0, "level": "OK"}
+    assert alpha["axes"]["compute"] == {"used": 10.0, "unit": "CU-h", "quota": 100.0, "level": "OK", "source": "consumption_history_v2"}
+    assert alpha["axes"]["storage"] == {"used": 1.0, "unit": "GB", "quota": 5.0, "level": "OK", "source": "project_counters"}
     assert alpha["raw"]["active_time_seconds"] == 17280
     assert alpha["endpoints"]["ep-alpha-1"]["autoscaling_limit_max_cu"] == 1
-    assert alpha["usage_source"] == "consumption_history_v2"
     assert alpha["awake_share"] == pytest.approx(0.1)
 
 
@@ -294,7 +293,7 @@ def test_without_a_v2_row_the_project_counters_are_graded_and_named(world):
     assert measured[f"{A}:compute"].detail.endswith(
         "10.00 of 100 CU-h, 10%, project counter: consumption history has no figure"
     )
-    assert s3.snapshot("latest")["projects"][A]["usage_source"] == "project_counters"
+    assert s3.snapshot("latest")["projects"][A]["axes"]["compute"]["source"] == "project_counters"
 
 
 def test_an_unreadable_consumption_history_falls_back_to_the_counters_for_compute_only(world):
@@ -369,6 +368,18 @@ def test_a_metric_that_v2_omits_comes_from_the_project_counter_never_zero(world)
     assert "90.00 of 100 CU-h" in measured[f"{A}:compute"].detail
     assert measured[f"{A}:transfer"].state == "ok"
     assert "at most 1.00 of 10 GB" in measured[f"{A}:transfer"].detail
+    assert s3.snapshot("latest")["projects"][A]["axes"]["compute"]["source"] == "project_counters"
+
+
+def test_an_omitted_metric_of_a_partly_read_period_stays_unknown(world):
+    fake, s3 = world
+    healthy_history(s3)
+    earlier = (NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=10)).isoformat()
+    fake.v2_periods[A] = [_period(earlier, None, None)]
+    measured = run(world)
+    for axis in ("compute", "transfer"):
+        assert measured[f"{A}:{axis}"].state == "unknown"
+        assert "only partly read" in measured[f"{A}:{axis}"].detail
 
 
 @pytest.mark.parametrize(

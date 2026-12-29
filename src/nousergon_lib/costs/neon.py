@@ -479,7 +479,7 @@ class Reading(BaseModel):
         if self.usage is None:
             return None
         found = self.usage.storage_bytes_month() if axis == "storage" else getattr(self.usage, V2_METRICS[axis])
-        if found is not None and not self.usage.whole:
+        if not self.usage.whole and (found is not None or axis != "storage"):
             raise NeonError(
                 f"the billing period began {self.usage.period_start}, before this month, so its billed "
                 "figure was only partly read"
@@ -739,6 +739,7 @@ def _snapshot_entry(
     for axis in AXES:
         try:
             used = reading.used(axis)
+            billed = reading.billed(axis) is not None
         except NeonError:
             continue  # no reading: left out, because readers format "used" as a number
         axes[axis] = {
@@ -746,6 +747,7 @@ def _snapshot_entry(
             "unit": reading.unit(axis),
             "quota": lines.get(axis),
             "level": level(used, lines.get(axis), config.alert_at_percent),
+            "source": "consumption_history_v2" if billed else "project_counters",
         }
     usage = reading.usage
     return {
@@ -757,7 +759,6 @@ def _snapshot_entry(
         "raw": project.model_dump(
             include={"data_transfer_bytes", "synthetic_storage_size", "compute_time_seconds", "active_time_seconds"}
         ),
-        "usage_source": "consumption_history_v2" if usage else "project_counters",
         "usage_period_start": usage.period_start if usage else None,
         "usage_v2": usage.model_dump(exclude={"period_start", "whole"}) if usage else None,
         "quota_compute_time_seconds": (
