@@ -1,13 +1,16 @@
 """Copy every table and view of one Postgres schema into one SQLite file on S3, for a reader who may ask it anything.
 
     python -m nousergon_lib.table_copy --schema SCHEMA --bucket BUCKET --check-id ID --cadence-minutes N
-        --grace-minutes N [--rows-sql FILE] [--publish]
+        --grace-minutes N [--log-group NAME --log-units-sql FILE] [--rows-sql FILE] [--publish]
 
 An agent that writes its own SQL gets this file and a sandbox with ``sqlite3``, never a login: a query that is slow or
 meant to do harm then uses up its sandbox, not the shared database. The file is of one moment, because one
 transaction reads it all, and the table ``copy_info`` says which (``copied_at``, UTC). It is stored as
 ``ops/checks/<check id>/<schema>.sqlite`` only when it is complete, so a reader never sees half a copy, and after a failed
 run the old one, which says its age.
+
+With ``--log-group``, the query in ``--log-units-sql`` names failed units in its ``unit`` column, without .service.
+Before listing rows, add their last day of CloudWatch logs as ``failure_log``. A log failure leaves the copy available.
 
 ``--rows-sql`` names a YAML file whose ``sql`` is one query for the finished copy. What it returns is stored beside the copy as
 ``rows.json`` (:func:`nousergon_lib.run_check.store_rows`), for a reader that wants one list and no SQL, such as a job
@@ -25,14 +28,16 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import re
 import sqlite3
 import tempfile
+from collections import deque
 from collections.abc import Sequence
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Protocol, cast
+from typing import NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from krepis.rehearsal import namespaced_key, rehearsal_token
@@ -46,6 +51,7 @@ from nousergon_lib.yaml_strict import safe_load_unique
 
 #: The module's fixed name in ``pg_stat_activity``.
 COMPONENT = "table-copy"
+FAILURE_LOG = "failure-log"
 MAX_AGE = timedelta(hours=2)
 #: Rows in memory at once.
 PAGE = 2000
@@ -112,25 +118,98 @@ def listed(file: Path, query: str) -> list[dict[str, object]]:
         return [dict(cast("sqlite3.Row", row)) for row in made.execute(query)]
 
 
-def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetime, rows_sql: Path | None = None) -> list[Measurement]:
+def _query(path: Path) -> str:
+    return cast("dict[str, str]", safe_load_unique(path.read_text(encoding="utf-8")))["sql"]
+
+
+class _Event(TypedDict):
+    timestamp: int
+    message: str
+
+
+class _LogPage(TypedDict):
+    events: list[_Event]
+    nextToken: NotRequired[str]
+
+
+class _Logs(Protocol):
+    def filter_log_events(self, **kwargs: object) -> _LogPage: ...
+
+
+def _tail(logs: _Logs, group: str, unit: str, now: datetime) -> deque[tuple[str, str, str]]:
+    # FilterLogEvents returns events in time order, even across empty pages.
+    pattern = f'{{ $._SYSTEMD_UNIT = "{unit}.service" || $.UNIT = "{unit}.service" }}'
+    request: dict[str, object] = {
+        "logGroupName": group, "filterPattern": pattern,
+        "startTime": int((now - timedelta(days=1)).timestamp() * 1000), "endTime": int(now.timestamp() * 1000),
+    }
+    lines: deque[tuple[str, str, str]] = deque(maxlen=40)
+    for _ in range(20):
+        page = logs.filter_log_events(**request)
+        for event in page["events"]:
+            entry = cast(object, json.loads(event["message"]))
+            message = cast("dict[str, object]", entry).get("MESSAGE") if isinstance(entry, dict) else None
+            if isinstance(message, str):
+                at = datetime.fromtimestamp(event["timestamp"] / 1000, timezone.utc)
+                lines.append((unit, at.isoformat(), message[:1000]))
+        if "nextToken" not in page:
+            return lines
+        request["nextToken"] = page["nextToken"]
+    raise OverflowError("log pages exhausted before the newest events")
+
+
+def _failure_log(file: Path, group: str, query: Path, now: datetime) -> str:
+    with closing(sqlite3.connect(f"{file.as_uri()}?mode=ro", uri=True)) as made:
+        cursor = made.execute(_query(query))
+        column = [item[0] for item in cursor.description].index("unit")
+        names = [row[column] for row in cast("list[tuple[object, ...]]", cursor.fetchmany(40))]
+    valid = [name for name in names if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9@_.-]{1,120}", name)]
+    units = dict.fromkeys(valid)
+    lines: list[tuple[str, str, str]] = []
+    if units:
+        logs = cast("_Logs", importlib.import_module("boto3").client("logs"))
+        for unit in units:
+            lines.extend(_tail(logs, group, unit, now))
+    lines.sort(key=lambda row: datetime.fromisoformat(row[1]))
+    with closing(sqlite3.connect(file)) as made, made:
+        _ = made.execute("BEGIN")  # roll back the table too if an insert fails
+        _ = made.execute("CREATE TABLE failure_log (unit, at, line)")
+        _ = made.executemany("INSERT INTO failure_log VALUES (?, ?, ?)", lines)
+    return f"{len(units)} units, {len(lines)} lines, {len(names) - len(valid)} skipped"
+
+
+def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetime, rows_sql: Path | None = None,
+            log_group: str | None = None, log_units_sql: Path | None = None) -> list[Measurement]:
+    findings: list[Measurement] = []
     run_id, database_url = uuid4().hex, required_env("DATABASE_URL")
     key = namespaced_key(f"{CHECKS_PREFIX}{check_id}/{schema}.sqlite", rehearsal_token())
     try:
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder, "copy.sqlite")
             rows = copy(database_url, schema, file)
+            if log_group is not None and log_units_sql is not None:
+                try:
+                    log_detail = _failure_log(file, log_group, log_units_sql, now)
+                    log_state = "ok"
+                except Exception as exc:  # noqa: BLE001 - logs must never hold up the copy
+                    log_state, log_detail = "unknown", failure_location(exc)
+                step_log(check_id, FAILURE_LOG, run_id, state=log_state, detail=log_detail)
+                findings.append(Measurement(key=FAILURE_LOG, state=log_state, detail=log_detail,
+                                            observed_at=now, max_age=MAX_AGE, final_at=now))
             detail = f"{len(rows)} tables, {sum(rows.values())} rows, {file.stat().st_size / 2**20:.1f} MiB"
             if publish:
                 cast("_S3", importlib.import_module("boto3").client("s3")).upload_file(str(file), bucket, key)
             if rows_sql is not None:
-                found = listed(file, cast("dict[str, str]", safe_load_unique(rows_sql.read_text(encoding="utf-8")))["sql"])
-                store_rows(check_id, found, bucket=bucket, now=now, publish=publish)
+                found = listed(file, _query(rows_sql))
+                # store_rows prints the entire result on a dry run, which could include log lines.
+                if publish or log_group is None:
+                    store_rows(check_id, found, bucket=bucket, now=now, publish=publish)
                 detail += f", {len(found)} rows listed"
         state = "ok"
     except Exception as exc:  # noqa: BLE001 - what was not replaced stays, and says its age
         state, detail = "unknown", f"not finished: {failure_location(exc)}"
     step_log(check_id, "copy", run_id, state=state, detail=detail)
-    return [Measurement(key="copy", state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]
+    return [Measurement(key="copy", state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now), *findings]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -142,13 +221,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
     _ = parser.add_argument("--rows-sql", type=Path, help="YAML file with an sql query for the copy, stored as rows.json")
+    _ = parser.add_argument("--log-group", help="CloudWatch Logs group for failed units")
+    _ = parser.add_argument("--log-units-sql", type=Path, help="YAML file with an sql query for failed units")
     _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
     args = parser.parse_args(argv)
+    group, units = cast("str | None", args.log_group), cast("Path | None", args.log_units_sql)
+    if (group is None) != (units is None):
+        parser.error("--log-group and --log-units-sql must be given together")
     bucket, check_id, publish = cast(str, args.bucket), cast(str, args.check_id), cast(bool, args.publish)
     now = datetime.now(timezone.utc)
     return run_check(
-        check_id, lambda: measure(cast(str, args.schema), bucket, check_id, publish, now, cast("Path | None", args.rows_sql)),
-        label="Copy of the tables", expected=("copy",), bucket=bucket,
+        check_id, lambda: measure(cast(str, args.schema), bucket, check_id, publish, now, cast("Path | None", args.rows_sql), group, units),
+        label="Copy of the tables", expected=("copy", FAILURE_LOG) if group is not None else ("copy",), bucket=bucket,
         cadence_minutes=cast(int, args.cadence_minutes), grace_minutes=cast(int, args.grace_minutes), publish=publish,
     )
 
