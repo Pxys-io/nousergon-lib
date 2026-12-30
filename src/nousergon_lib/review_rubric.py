@@ -77,7 +77,8 @@ LINES = (
     Line(
         "2d",
         "True to the real tool",
-        "Test fakes fail in the ways the real service fails. Each test is named for the production failure it prevents.",
+        "Test fakes fail in the ways the real service fails. Each test covers a line or branch that nothing else covers, "
+        "or keeps a real failure out of production, and is named for the failure it prevents.",
     ),
     Line("3a", "Replaced code goes", "The change deletes what it replaces, or names where and when that happens."),
     Line(
