@@ -1343,6 +1343,33 @@ def test_two_sprint_issues_silently_replace_each_other(world: World) -> None:
     assert not world.sprints and not world.plans
 
 
+def test_json_returned_as_text_breaks_sprint_counts_and_frozen_tracks(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from psycopg2.extras import register_default_json, register_default_jsonb
+
+    connect = psycopg2.connect
+
+    def text_connection(*args: Any, **kwargs: Any) -> Any:
+        conn = connect(*args, **kwargs)
+        register_default_json(conn, loads=str)
+        register_default_jsonb(conn, loads=str)
+        return conn
+
+    monkeypatch.setattr(psycopg2, "connect", text_connection)
+    put(world, world.add("a", 1), milestone(world))
+    track = world.add("plans", 1, body=GOAL)
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    ledger.run(settings=SPRINTS)
+    world.label(track, "focus", on=False)
+    ledger.run(settings=SPRINTS)
+    first, second = world.sprints
+    assert first == second
+    assert second[0]["counts"]["open"] == 1
+    assert second[0]["tracks"][0]["track"] == "plans#1"
+
+
 def test_a_closed_sprint_is_rewritten_by_later_work_or_deleted(world: World, ledger: Ledger) -> None:
     week = milestone(world)
     item = world.add("a", 1)

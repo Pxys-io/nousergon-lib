@@ -1518,7 +1518,9 @@ def prepare(cursor: Cursor, console_schema: str) -> None:
 
 def _sprint_rows(cursor: Cursor, console_schema: str) -> list[dict[str, object]]:
     from psycopg2 import sql
+    from psycopg2.extras import register_default_json
 
+    register_default_json(cursor)
     cursor.execute(sql.SQL("SELECT row_to_json(s) FROM {}.sprint s ORDER BY starts DESC NULLS LAST, due DESC, week DESC")
                    .format(sql.Identifier(console_schema)))
     return [row for (row,) in cast("list[tuple[dict[str, object]]]", cursor.fetchall())]
@@ -1669,6 +1671,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     since, opened, claims, last_run = None, now, [], None
     if publish:
         import psycopg2
+        from psycopg2.extras import register_default_jsonb
 
         url = required_env("DATABASE_URL")
         connect = lambda: psycopg2.connect(url, connect_timeout=30, application_name=check_id)  # noqa: E731
@@ -1680,6 +1683,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
             since, opened, last_run = (last - OVERLAP if last else None), first or now, last
             claims = read_claims(cursor, settings)
             if weeks.starts:
+                register_default_jsonb(cursor)
                 cursor.execute("SELECT week, tracks, items, closed_at FROM nousergon.sprint WHERE week = ANY(%s)",
                                (list(weeks.starts),))
                 previous = {name: {"tracks": saved, "items": items, "closed_at": closed}
