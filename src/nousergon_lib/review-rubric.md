@@ -44,7 +44,7 @@ Keep the block in the shape shown, with one entry per id. It is a fence labelled
 - **2a Standard named.** The change names the platform feature, standard or package considered, and why it does or does not fit.
 - **2b Reuses the shared path.** Publishing, config loading, HTTP, installing, deploying and scheduling use the existing nousergon-lib or krepis module. A second implementation needs a reason.
 - **2c Whole syntax.** A parser or pattern covers the forms in use and refuses the rest. Prefer a real parser.
-- **2d True to the real tool.** Test fakes fail in the ways the real service fails. Each test is named for the production failure it prevents.
+- **2d True to the real tool.** Test fakes fail in the ways the real service fails. Each test covers a line or branch that nothing else covers, or keeps a real failure out of production, and is named for the failure it prevents.
 
 ## 3. Deletes what it replaces, and leaves nothing unused
 - **3a Replaced code goes.** The change deletes what it replaces, or names where and when that happens.
