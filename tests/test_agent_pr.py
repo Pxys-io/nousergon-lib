@@ -596,10 +596,12 @@ def issue(tmp_path, monkeypatch, capsys):
             return {"id": None}, ""
         if path == "/repos/acme/plans/issues/8":
             return {"id": 800}, ""
+        if path in (f"{ISSUES}/404", f"{ISSUES}/500"):
+            raise urllib.error.HTTPError(path, int(path[-3:]), "private", {}, io.BytesIO())
         result = github(method, path, token, body)
         if path == MILESTONES:
             return {"number": 3}, ""
-        if path == f"{ISSUES}/8/sub_issues":
+        if path in (f"{ISSUES}/8/sub_issues", f"{ISSUES}/8/dependencies/blocked_by"):
             raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
         if path == f"{ISSUES}/7" and method == "GET":
             return {**result[0], "parent_issue_url": f"https://api.github.com{ISSUES}/8"}, ""
@@ -730,6 +732,17 @@ def test_issue_create_reports_the_new_number_when_parent_link_fails(issue):
     assert len(writes) == 2
     assert (result["number"], result["failed_step"], result["reason"]) == (7, "parent", "github_http_422")
     assert "private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("options", "outcome", "reason"), [
+    (["--number=8", "--by=7"], "refused", "github_http_422"),
+    (["--number=404", "--by=7"], "refused", "github_http_404"),
+    (["--number=500", "--by=7"], "failed", "github_http_500"),
+])
+def test_a_write_that_github_turned_down_is_not_one_without_an_answer(issue, options, outcome, reason):
+    """A lead's run stopped at one wait that GitHub refused, as if nobody knew whether it was written."""
+    result, _ = issue("issue-blocked-by", *options)
+    assert (result["outcome"], result["reason"]) == (outcome, reason)
 
 
 def test_issue_blocker_id_comes_from_the_named_repository(issue):

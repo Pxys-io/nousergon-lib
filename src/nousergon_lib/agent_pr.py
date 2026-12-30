@@ -497,6 +497,17 @@ class Log:
 
 
 def _write_issue(args: argparse.Namespace, log: Log) -> None:
+    """Write the change. A 404, 410 or 422 is GitHub's answer that it wrote nothing: a refusal, so a caller with more to
+    write goes on. Past the first write it stays a failure, which names the step that is missing."""
+    try:
+        _change_issue(args, log)
+    except Stopped as stopped:
+        if stopped.reason in ("github_http_404", "github_http_410", "github_http_422") and "failed_step" not in log.run:
+            raise Stopped("refused", stopped.reason) from None
+        raise
+
+
+def _change_issue(args: argparse.Namespace, log: Log) -> None:
     file: Path | None = getattr(args, "body_file", None)
     body = file.read_text(encoding="utf-8") if file else None
     labels: list[str] = getattr(args, "labels", [])
