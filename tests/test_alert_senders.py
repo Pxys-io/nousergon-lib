@@ -13,8 +13,9 @@ from nousergon_lib.costs.capability import StaticIam, build_inventory
 NOW = datetime(2030, 5, 2, 6, 0, tzinfo=timezone.utc)
 TOPIC = "arn:aws:sns:us-east-1:000000000000:pages"
 PUBLISH = {"Effect": "Allow", "Action": "sns:Publish", "Resource": TOPIC}
-LOG = {"Effect": "Allow", "Action": "events:Put*", "Resource": "*"}
-MAIL = {"Effect": "Allow", "Action": ["ses:SendEmail"], "Resource": "*"}
+BUS = "arn:aws:events:us-east-1:000000000000:event-bus/alerts"
+LOG = {"Effect": "Allow", "Action": "events:Put*", "Resource": BUS}
+MAIL = {"Effect": "Allow", "Action": ["ses:SendBulkEmail"], "Resource": "*"}
 
 
 def account(**roles: list[object]) -> dict[str, object]:
@@ -27,7 +28,7 @@ def account(**roles: list[object]) -> dict[str, object]:
 def senders(details: dict[str, object], known: dict[str, object] | None = None) -> tuple[str, str, float | None]:
     config = AlertSendersConfig.model_validate({
         "check_id": "alert-senders", "cadence_minutes": 1440, "grace_minutes": 60, "checks_bucket": "example-bucket",
-        "topics": ["pages"], "known": known or {},
+        "topics": [TOPIC], "log": BUS, "known": known or {},
     })
     found = {item.key: item for item in measure(config, build_inventory(details), NOW)}
     return found["senders"].state, found["senders"].detail, found["both"].value
@@ -40,12 +41,19 @@ def test_a_role_that_can_alert_but_not_write_the_log_is_named(sends: dict[str, o
 
 
 def test_a_role_that_writes_the_log_or_sends_to_no_person_is_no_finding() -> None:
-    other = {**PUBLISH, "Resource": "arn:aws:sns:us-east-1:000000000000:machines"}
-    assert senders(account(good=[PUBLISH, LOG], quiet=[other], idle=[LOG]))[::2] == ("ok", 1)
+    other = {**PUBLISH, "Resource": "arn:aws:sns:us-east-1:000000000000:Pages"}
+    all_but = {"Effect": "Allow", "Action": "sns:Publish", "NotResource": TOPIC}
+    kept_off = [{**PUBLISH, "Resource": "*"}, {**PUBLISH, "Effect": "Deny"}]
+    assert senders(account(good=[PUBLISH, LOG], quiet=[other], most=[all_but], off=kept_off, idle=[LOG]))[::2] == ("ok", 1)
 
 
-def test_a_right_that_a_deny_takes_away_does_not_count_as_writing_the_log() -> None:
-    assert senders(account(job=[PUBLISH, LOG, {**LOG, "Effect": "Deny"}]))[0] == "attention"
+@pytest.mark.parametrize("log", [
+    [{**LOG, "Resource": "arn:aws:events:us-east-1:000000000000:event-bus/other"}],
+    [LOG, {**LOG, "Effect": "Deny"}],
+    [{**LOG, "Condition": {"StringEquals": {"events:source": "x"}}}],
+])
+def test_a_right_that_may_not_reach_the_log_does_not_count(log: list[object]) -> None:
+    assert senders(account(job=[PUBLISH, *log]))[0] == "attention"
 
 
 def test_a_known_sender_stays_quiet_only_until_its_last_day_and_only_while_it_exists() -> None:
@@ -66,7 +74,7 @@ def test_a_policy_that_cannot_be_read_is_never_healthy() -> None:
 def test_an_account_that_cannot_be_read_ends_in_an_error(tmp_path, capsys) -> None:  # noqa: ANN001
     path = tmp_path / "config.yaml"
     path.write_text("check_id: alert-senders\nchecks_bucket: example-bucket\ncadence_minutes: 1440\ngrace_minutes: 60\n"
-                    "topics: [pages]\nknown: {}\n", encoding="utf-8")
+                    f"topics: ['{TOPIC}']\nlog: '{BUS}'\nknown: {{}}\n", encoding="utf-8")
 
     def refused() -> StaticIam:
         raise PermissionError("refused")
