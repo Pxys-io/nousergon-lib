@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ from tests.test_issue_ledger import SETTINGS as LEDGER
 from tests.test_issue_ledger import T0, World, iso
 
 SETTINGS = issue_expiry.Settings(
-    days=14, new_days=1, new_since=date(2026, 12, 10), kept_labels=frozenset({"decision"}), kept_repositories=frozenset({"b"}),
+    days=14, kept_labels=frozenset({"decision"}), kept_repositories=frozenset({"b"}),
     queues={"a": frozenset({"ready"})}, label="not-now", most=2)
 
 
@@ -28,6 +28,7 @@ def repositories(*extra: str, archived: tuple[str, ...] = ()) -> list[dict[str, 
 class Run:
     def __init__(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
         self.world = world
+        self.settings = SETTINGS
         self.written: list[tuple[str, str]] = []
         self.rows: list[dict[str, Any]] = []
         monkeypatch.setenv("GITHUB_TOKEN", "read")
@@ -51,7 +52,7 @@ class Run:
     def __call__(self, days: float, *, publish: bool = True) -> dict[str, Measurement]:
         self.world.now = T0 + timedelta(days=days)
         return {one.key: one for one in issue_expiry.measure(
-            SETTINGS, LEDGER, "issue-expiry", "bucket", publish, self.world.now, self.write)}
+            self.settings, LEDGER, "issue-expiry", "bucket", publish, self.world.now, self.write)}
 
 
 @pytest.fixture
@@ -60,7 +61,6 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_expiry.issue_ledger, "safe_urlopen", world.urlopen)
     world.label(world.add("plans", 99, body="## Goal\nIt works."), "track:other")
-    under(world.add("a", 99), "plans", 99)
     return world
 
 
@@ -78,71 +78,174 @@ def under(item: dict[str, Any], repo: str, number: int) -> None:
 
 
 def test_an_issue_that_somebody_will_finish_is_closed(world: World, run: Run) -> None:
-    track = world.add("plans", 1, body="## Goal\nIt works.")
-    world.label(track, "track:console")
     items = {name: world.add("a", number) for number, name in enumerate(
-        ("orphan", "item", "deeper", "assigned", "decision", "queued", "pulled", "waits", "due", "parent", "child", "outside"), 1)}
-    track["sub_issues_summary"]["total"] = 1
-    under(items["item"], "plans", 1)
-    under(items["deeper"], "a", 2)
+        ("orphan", "assigned", "decision", "queued", "pulled", "waits", "due", "parent", "child", "outside"), 1)}
     items["assigned"]["assignees"] = [{"login": "ann"}]
     items["decision"]["labels"] = [{"name": "decision"}]
     items["queued"]["labels"] = [{"name": "ready"}]
-    _ = world.add("a", 20, body="Closes #7", pull=True)
+    _ = world.add("a", 20, body="Closes #5", pull=True)
     world.say(items["waits"], "Waiting for: the vendor until 2026-12-15")
     items["due"]["milestone"] = {"title": "Next", "due_on": "2026-12-17T08:00:00Z"}
-    under(items["child"], "a", 10)
+    under(items["child"], "a", 8)
     items["child"]["assignees"] = [{"login": "ann"}]
     items["outside"].update(author_association="NONE", performed_via_github_app={"slug": "agent"})
     _ = world.add("b", 1)
     assert run(13)["expired"].value == 0
-    assert {row["number"]: row["closes_on"] for row in run.rows} == {1: "2026-12-15", 12: None}
+    assert {row["number"]: row["closes_on"] for row in run.rows} == {1: "2026-12-15", 10: None}
     assert run(14, publish=False)["expired"].value == 0
     assert run.written == []
     found = run(14)
-    assert (found["expired"].value, found["open"].value, found["closed"].value, found["without_home"].value) == (1, 15, 1, 1)
-    assert is_open(world) == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20]
+    assert (found["expired"].value, found["open"].value, found["closed"].value, found["without_home"].value) == (1, 11, 1, 1)
+    assert is_open(world) == [2, 3, 4, 5, 6, 7, 8, 9, 10, 20]
     # The dates have passed: the promise of a date holds only until then.
     _ = run(16)
-    assert is_open(world) == [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 20]
+    assert is_open(world) == [2, 3, 4, 5, 7, 8, 9, 10, 20]
     _ = run(17)
-    assert (is_open(world), is_open(world, "b")) == ([2, 3, 4, 5, 6, 7, 10, 11, 12, 20], [1])
+    assert (is_open(world), is_open(world, "b")) == ([2, 3, 4, 5, 8, 9, 10, 20], [1])
 
 
-def test_every_planned_issue_closes_after_a_track_lost_its_label(world: World, run: Run) -> None:
-    track, item, below = world.add("plans", 1), world.add("a", 1), world.add("a", 2)
-    track["sub_issues_summary"]["total"] = 1
-    under(item, "plans", 1)
-    under(below, "a", 1)
-    _ = run(20)
-    assert (is_open(world), is_open(world, "plans")) == ([1, 2], [1])
+def test_a_track_or_a_parent_in_its_repository_keeps_unplanned_work_forever(world: World, run: Run) -> None:
+    run.settings = SETTINGS.model_copy(update={"days": 1})
+    under(world.add("a", 2), "plans", 99)
+    sibling = world.add("a", 3)
+    under(sibling, "plans", 99)
+    world.label(sibling, "ready")
+    parent = world.add("plans", 1)
+    parent["sub_issues_summary"]["total"] = 1
+    under(world.add("a", 4), "plans", 1)
+    _ = run(3)
+    _ = run(4)
+    assert is_open(world) == [3]
+    assert parent["state"] == "closed"
+    assert world.items["plans", 99]["state"] == "open"
 
 
-def test_every_planned_issue_closes_when_github_no_longer_shows_the_parents(world: World, run: Run) -> None:
-    for number in (1, 99):
-        world.items.pop(("a", number), None)
-        _ = world.add("a", number)
-    with pytest.raises(ValueError, match="no open issue belongs to a track"):
+def test_issues_close_when_no_open_track_is_visible(world: World, run: Run) -> None:
+    world.close(world.items["plans", 99])
+    under(world.add("a", 1), "plans", 99)
+    with pytest.raises(ValueError, match="no open issue is a track"):
         _ = run(20)
-    assert is_open(world) == [1]
+    assert run.written == []
 
 
-def test_an_agents_new_issue_waits_two_weeks_without_a_home(world: World, run: Run) -> None:
+def test_a_malformed_milestone_leaves_issues_without_a_home(world: World, run: Run) -> None:
+    _ = world.add("a", 1)
+    world.add("a", 2)["milestone"] = {"title": "Week 1", "due_on": "bad date"}
+    with pytest.raises(ValueError, match="invalid dated milestone"):
+        _ = run(20)
+    assert run.written == []
+
+
+def test_a_queue_or_family_hides_an_unfinished_week(world: World, run: Run) -> None:
+    world.now = T0 + timedelta(days=34)
+    item = world.add("a", 3)
+    item["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.label(item, "ready")
+    parent = world.add("a", 1)
+    parent["assignees"] = [{"login": "ann"}]
+    under(item, "a", 1)
+    world.say(item, "Dropped: before reopening")
+    world.event(item, "reopened")
+    world.say(item, "Dropped: from outside", trust="NONE")
+    assert run(34)["expired"].value == 0
+    assert run(35, publish=False)["unexplained"].value == 0
+    assert run.written == []
+    found = run(35)["unexplained"]
+    assert (found.state, found.value, is_open(world)) == ("attention", 1, [1])
+    assert "#3" in found.detail
+    assert sum(path.endswith("/comments") for _, path in run.written) == 1
+    assert world.events[item["node_id"]][-3]["body"].startswith("Dropped: not finished in Week 1.")
+    assert run(36)["unexplained"].value == 0
+
+
+@pytest.mark.parametrize("home", ["assignment", "wait"])
+def test_an_ended_week_splits_siblings_that_share_a_home(world: World, run: Run, home: str) -> None:
+    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    child = world.add("a", 2)
+    under(child, "a", 1)
+    under(world.add("a", 3), "a", 1)
+    if home == "assignment":
+        child["assignees"] = [{"login": "ann"}]
+    else:
+        world.say(child, "Waiting for: the vendor until 2027-01-10")
+    _ = run(35)
+    assert is_open(world) == [2, 3]
+
+
+def test_a_recent_child_delays_the_close_of_an_unfinished_week(world: World, run: Run) -> None:
+    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.now = T0 + timedelta(days=34)
+    under(world.add("a", 2), "a", 1)
+    _ = run(35)
+    assert is_open(world) == [2]
+
+
+def test_retry_after_a_comment_loses_the_unexplained_close(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.add("a", 3)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    write = run.write
+
+    def fail_after_comment(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
+        result = write(repo, method, path, body)
+        if path.endswith("/comments"):
+            raise TimeoutError
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run, "write", fail_after_comment)
+        with pytest.raises(TimeoutError):
+            _ = run(35)
+    assert run(36)["unexplained"].value == 1
+    assert sum(path.endswith("/comments") for _, path in run.written) == 1
+    assert run(37)["unexplained"].value == 0
+
+
+def test_a_leads_reason_is_replaced_or_a_current_commitment_is_closed(world: World, run: Run) -> None:
+    world.now = T0 + timedelta(days=34)
+    for number in range(4, 9):
+        world.add("a", number)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.say(world.items["a", 4], "Decision\nDropped: the vendor has no such data")
+    _ = world.add("a", 20, body="Refs #5", pull=True)
+    world.say(world.items["a", 6], "Waiting for: the vendor until 2027-01-10")
+    world.items["a", 7]["milestone"] = {"title": "Week 2", "due_on": "2027-01-11T08:00:00Z"}
+    world.items["a", 8]["milestone"]["due_on"] = None
+    found = run(35)["unexplained"]
+    assert (found.state, found.value, is_open(world)) == ("ok", 0, [5, 6, 7, 8, 20])
+    assert not any(path.endswith("/comments") for _, path in run.written)
+    world.say(world.items["a", 6], "Waiting for: the vendor until 2027-01-02")
+    assert run(36)["unexplained"].value == 1
+    assert is_open(world) == [5, 7, 8, 20]
+    _ = run(48)
+    assert is_open(world) == [5, 20]
+
+
+def test_old_ad_hoc_work_is_closed_or_lost_in_a_queue(world: World, run: Run) -> None:
+    run.settings = SETTINGS.model_copy(update={"unlimited_labels": frozenset({"permanent"})})
+    for number in range(9, 14):
+        item = world.add("a", number)
+        world.label(item, "ad-hoc")
+        if number != 11:
+            world.label(item, "ready")
+    world.label(world.items["a", 10], "permanent")
+    world.say(world.items["a", 12], "Waiting for: the vendor until 2027-01-10")
+    world.label(world.add("b", 1), "ad-hoc")
+    world.label(world.items["plans", 99], "ad-hoc")
     world.now = T0 + timedelta(days=10)
-    typed, filed, robot = (world.add("a", number) for number in (1, 2, 3))
-    filed["performed_via_github_app"] = {"slug": "agent"}
+    world.event(world.items["a", 13], "reopened")
+    assert run(14)["too_old"].value == 0
+    found = run(15)
+    old = found["too_old"]
+    assert (old.state, old.value, found["without_home"].value) == ("attention", 2, 1)
+    assert "#9" in old.detail and "15 days" in old.detail and "Dropped: <why>" in old.detail
+    assert sorted((row["number"], row["closes_on"]) for row in run.rows) == [(9, None), (11, None)]
+    assert run.written == []
+
+
+def test_a_bot_issue_is_closed_before_it_gets_the_full_time(world: World, run: Run) -> None:
+    robot = world.add("a", 11)
     robot["user"] = {"login": "robot[bot]", "type": "Bot"}
     robot["author_association"] = "NONE"
-    _ = run(11)
-    assert is_open(world) == [1]
-    # Brought back without a home, it has one more day, and then goes with a new comment.
-    filed.update(state="open", closed_at=None)
-    world.event(filed, "reopened")
-    _ = run(11.4)
-    assert is_open(world) == [1, 2]
-    _ = run(12)
-    assert (is_open(world), typed["state"]) == ([1], "open")
-    assert sum(path.endswith("/2/comments") for _, path in run.written) == 2
+    assert run(3)["expired"].value == 0
+    assert run(14)["expired"].value == 1
 
 
 def test_an_old_issue_that_was_brought_back_has_one_day(world: World, run: Run) -> None:
@@ -186,9 +289,9 @@ def test_an_issue_that_someone_just_took_is_closed(world: World, run: Run, monke
 def test_an_issue_closes_hours_after_it_was_opened_because_midnight_passed(world: World, run: Run) -> None:
     world.now = T0 + timedelta(days=10, hours=11, minutes=30)
     world.add("a", 1)["performed_via_github_app"] = {"slug": "agent"}
-    _ = run(11)
+    _ = run(24)
     assert is_open(world) == [1]
-    _ = run(11.5)
+    _ = run(24.5)
     assert is_open(world) == []
 
 
