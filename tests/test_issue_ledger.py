@@ -43,7 +43,7 @@ def with_share(**share: object) -> issue_ledger.Settings:
     return issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "share": {
         "author": "app/some-bot", "left_out_repos": ["old"], "left_out_titles": ["skip me"], **share}})
 
-
+GOAL = "## Goal\n\nIt works."
 REVIEW_LABEL, REVIEWER = "review: please / now", "judge[bot]"
 
 
@@ -504,12 +504,16 @@ def test_a_pull_request_ends_issues_that_it_did_not_finish(world: World, ledger:
 def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(world: World, ledger: Ledger) -> None:
     ledger.run()
     assert world.plans == [[]]
-    track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
+    track, old, held, idle = world.add("plans", 1), world.add("plans", 2, body=GOAL), world.add("b", 1), world.add("a", 1)
     track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
     track["user"] = {"login": "helper"}
     track["body"] = ("## Goal\r\n\r\nIt runs alone.\r\nMore words.\r\n\r\n## Priorities\r\n- [ ] The first\r\n- [x] The second\r\n"
                      "- [X] The third (dropped: not needed)\r\n- a note\r\n\r\n## Done when\r\n- [ ] Not a priority\r\n")
     world.label(track, "focus")
+    # An ordinary issue that only names its track is no track.
+    named = world.add("plans", 3, body="## Files\n\n- one")
+    for name in ("focus", "track:console"):
+        world.label(named, name)
     for item in (track, old):
         world.label(item, "track:console")
     world.close(old)
@@ -552,7 +556,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "waits_for": "proof: it was closed without the ledger", "blocked_by": [], "owner": None, "until": None,
          "moved_at": "2026-12-01T14:00:00+00:00"},
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
-         "due": None, "milestone": None, "rank": 1, "goal": None, "focus": False, "priorities": None, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
+         "due": None, "milestone": None, "rank": 1, "goal": "It works.", "focus": False, "priorities": None, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
          "no_finish_line": 0}]
     # Each plan item's whole path, for the console's one-click view of it.
     assert [(row["seq"], row["from"], row["to"], row["waits_for"]) for row in world.paths[-1] if row["item"] == "b#1"] == [
@@ -562,7 +566,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
 
 
 def test_ranks_the_token_cannot_read_show_as_unknown_not_as_unlisted(world: World, ledger: Ledger) -> None:
-    world.label(world.add("plans", 1), "track:console")
+    world.label(world.add("plans", 1, body=GOAL), "track:console")
     world.priorities = None
     books = ledger.run()["books"]
     assert books.detail is not None and "the tracks' ranks can't be read" in books.detail
@@ -644,7 +648,7 @@ def test_invalid_review_settings_do_not_silently_disable_the_alarm(invalid: dict
 
 
 def test_reviews_are_lost_on_later_pages_or_shown_on_only_one_of_the_items_they_name(world: World) -> None:
-    track = world.add("plans", 1)
+    track = world.add("plans", 1, body=GOAL)
     world.label(track, "track:work")
     first, second, unrelated = (world.add("a", number) for number in range(1, 4))
     track["sub_issues_summary"]["total"] = 3
@@ -812,7 +816,7 @@ def test_a_finished_item_of_the_plan_waits_for_proof_that_it_has(world: World, l
     unmerged = world.add("a", 2, body="Tracker: none", pull=True)
     for pull in (older, merged):
         world.close(pull, merged=True)
-    track = world.add("plans", 9)
+    track = world.add("plans", 9, body=GOAL)
     world.label(track, "track:console")
     world.add("plans", 10)
     world.now += timedelta(minutes=10)
@@ -1104,7 +1108,7 @@ def test_an_issue_put_on_the_weeks_plan_after_it_starts_is_added_one_not_planned
                  "a#3": [put("Week 2026-12-28", 0), put("Week 2026-12-28", 5)], "a#5": [],
                  "a#6": [put("Week 2026-12-28", 0)], "a#7": [put("Week 2026-12-28", 0)]}
     # plans#8 is a sub-goal under the track plans#9.
-    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}]},
+    ancestors = {9: issue("plans", 9, {}, parent=None) | {"labels": [{"name": "track:x"}], "body": GOAL},
                  8: issue("plans", 8, {}, parent="plans/issues/9"),
                  # A sub-goal in another repository, under the track.
                  70: issue("a", 70, {}, parent="plans/issues/9")}
