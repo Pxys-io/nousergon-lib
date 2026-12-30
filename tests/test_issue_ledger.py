@@ -72,6 +72,9 @@ class World:
         self.broken = ""
         self.asked: list[str] = []
         self.children: dict[int, list[dict[str, Any]]] = {}
+        self.milestones: list[dict[str, Any]] = []
+        self.cycles: list[list[dict[str, Any]]] = []
+        self.sprints: list[list[dict[str, Any]]] = []
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
@@ -122,6 +125,13 @@ class World:
         self.event(item, "closed")
 
     def _search(self, query: str) -> list[dict[str, Any]]:
+        if milestone := re.search(r'milestone:"([^"]+)"', query):
+            return [item for item in self.items.values() if "pull_request" not in item
+                    and (item["milestone"] or {}).get("title") == milestone[1]]
+        if "no:milestone" in query:
+            assert "label:ad-hoc" in query and "is:open" in query
+            return [item for item in self.items.values() if not item["milestone"] and item["state"] == "open"
+                    and "pull_request" not in item and {"name": "ad-hoc"} in item["labels"]]
         span = re.search(r"merged:(\S+)", query)
         assert span
         window = span[1]
@@ -166,10 +176,14 @@ class World:
                 return {"incomplete_results": self.incomplete or self.incomplete_counts,
                         "total_count": len(self._search(query)), "items": []}, ""
             return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
+        if path.startswith("/repos/example/plans/milestones?"):
+            return self.milestones, ""
         repo = path.split("/")[3]
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
                  and ("state=all" in path or f"state={item['state']}" in path) and (not since or item["updated_at"] >= since[1])]
+        if "labels=sprint" in path:
+            found = [item for item in found if {"name": "sprint"} in item["labels"]]
         if children := re.search(r"/repos/example/plans/issues/(\d+)/sub_issues", path):
             found = self.children.get(int(children[1]), [])
         first, page = path.endswith("page=2"), found[1:] if path.endswith("page=2") else found[:1]
@@ -212,7 +226,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+        {"cycle": world.cycles, "sprints": world.sprints, "rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -1173,13 +1187,238 @@ def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_coun
     # A digit that is not ASCII, past the six fraction digits fromisoformat reads.
     "starts: 2026-12-28T17:00:00.123456\uff17Z"])
 def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
-    assert issue_ledger.plan_start(description) is None
+    assert issue_ledger._starts(description) is None  # noqa: SLF001
 
 
 def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
-    assert issue_ledger.plan_start("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
+    assert issue_ledger._starts("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)  # noqa: SLF001
 
 
 def test_a_plan_start_is_read_in_any_line_ending() -> None:
-    assert issue_ledger.plan_start("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(
+    assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
         2026, 12, 28, 17, tzinfo=timezone.utc)
+
+
+SPRINTS = SETTINGS.model_copy(update={"cycle_prefix": "Sprint "})
+
+
+def milestone(world: World, number: int = 1, start: datetime = T0) -> dict[str, Any]:
+    week = {"title": f"Sprint {number}", "created_at": iso(start - timedelta(days=2)),
+            "description": f"starts: {iso(start)}", "due_on": iso(start + timedelta(days=6))}
+    world.milestones.append(week)
+    return week
+
+
+def put(world: World, item: dict[str, Any], week: dict[str, Any] | None) -> None:
+    if item["milestone"]:
+        world.event(item, "demilestoned", milestone=item["milestone"])
+    item["milestone"] = week
+    if week:
+        world.event(item, "milestoned", milestone=week)
+
+
+def sprint_issue(world: World, number: int, body: str) -> dict[str, Any]:
+    text = world.add("plans", number, body=body)
+    text["title"] = "Sprint 1: this week"
+    world.label(text, "sprint")
+    return text
+
+
+def snapshots(world: World, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    github = issue_ledger.GitHub("t")
+    weeks = issue_ledger._read_weeks(github, SPRINTS)
+    with issue_ledger.ThreadPoolExecutor(2) as pool:
+        tracks = issue_ledger.read_tracks(github, SPRINTS, world.now, pool)
+        score = issue_ledger.cycle(github, SPRINTS, pool, weeks)
+    rows = issue_ledger.sprints(github, SPRINTS, weeks, score, (track for track, _ in tracks), previous or {}, world.now, [])
+    return {**(previous or {}), **{str(row["week"]): issue_ledger._with_counts(row) for row in rows}}
+
+
+def test_focus_changes_rewrite_a_started_week_or_freeze_a_draft(world: World) -> None:
+    start = T0 + timedelta(hours=2)
+    week = milestone(world, start=start)
+    first, second = (world.add("plans", i, body=GOAL) for i in (1, 2))
+    for track in first, second:
+        world.label(track, "track:x")
+    world.label(first, "focus")
+    item = world.add("a", 1)
+    put(world, item, week)
+    draft = snapshots(world)
+    row = draft["Sprint 1"]
+    assert row["title"] is row["retro"] is row["tracks"][0]["by_sunday"] is None
+    assert row["tracks"][0]["track"] == "plans#1"
+    sprint_issue(world, 3, "## Tracks\n- plans#2: it runs alone")
+    world.label(first, "focus", on=False)
+    world.label(second, "focus")
+    world.now += timedelta(hours=1)
+    revised = snapshots(world, draft)
+    track, = revised["Sprint 1"]["tracks"]
+    assert (track["track"], track["by_sunday"], track["goal"]) == ("plans#2", "it runs alone", "It works.")
+    put(world, item, None)
+    world.now = start + timedelta(hours=1)
+    world.label(second, "focus", on=False)
+    world.label(first, "focus")
+    fixed = snapshots(world, revised)["Sprint 1"]
+    assert fixed["tracks"] == [track] and fixed["items"] == []
+
+
+def test_moved_issues_lose_their_reason_or_count_twice_on_a_retry(world: World) -> None:
+    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
+    done, moved, dropped, added = (world.add("a", i) for i in range(1, 5))
+    world.label(done, "ad-hoc")
+    world.say(dropped, "Dropped: from a previous week")
+    for item in done, moved, dropped:
+        put(world, item, week)
+    world.label(done, "ad-hoc", on=False)
+    world.close(done)
+    world.say(done, "Dropped: outsider", trust="NONE")
+    world.say(dropped, "Dropped: the vendor has no such data")
+    world.close(dropped, reason="not_planned")
+    original = snapshots(world)
+    world.now += timedelta(hours=1)
+    put(world, added, week)
+    world.say(added, "Not done: old\nNot done: waited two days for the review")
+    world.say(moved, "Moved: waits for Friday's data")
+    put(world, moved, later)
+    changed = snapshots(world, original)
+    assert snapshots(world, changed) == changed
+    assert changed["Sprint 2"]["items"][0]["state"] == "open"
+    assert changed["Sprint 2"]["items"][0]["why"] is None
+    row = changed["Sprint 1"]
+    items = {one["item"]: one for one in row["items"]}
+    assert items["a#1"]["was_ad_hoc"] and items["a#1"]["why"] is None
+    assert items["a#2"]["why"] == "waits for Friday's data"
+    assert items["a#3"]["why"] == "the vendor has no such data"
+    assert items["a#4"]["why"] == "waited two days for the review"
+    assert row["counts"] == {"planned": 3, "added": 1, "finished": 1, "not_planned": 1, "moved": 1, "left": 0,
+                             "open": 1, "ad_hoc": 0, "ad_hoc_finished": 0}
+    put(world, moved, None)
+    left = snapshots(world, changed)
+    assert left["Sprint 1"]["counts"]["left"] == 1
+    put(world, moved, week)
+    assert snapshots(world, left)["Sprint 1"]["counts"]["open"] == 2
+
+
+def test_ad_hoc_work_flatters_the_score_or_a_bad_group_edits_part_of_the_list(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
+    for i, plan in enumerate((week, week, week, later, None), 1):
+        item = world.add("a", i)
+        world.label(item, "ad-hoc")
+        put(world, item, plan)
+    world.close(world.items["a", 1])
+    item["created_at"] = iso(T0 - timedelta(days=9))
+    sprint_issue(world, 1, """## Ad hoc
+- a#1, example/a#2: rightly ad hoc: the vendor changed its answer
+- a#3: belonged to plans#1: its key ran out on a known day
+- a#5: belonged to no track: unassigned
+- a#1, a#4: belonged to plans#2: rejected
+invalid
+## Retro
+Look again.
+## Note
+One more.""")
+    issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
+    assert world.cycles == [[]]
+    future, running = world.sprints[0]
+    assert [one["item"] for one in future["ad_hoc"]] == ["a#4"]
+    first, second, third, waiting = running["ad_hoc"]
+    assert running["items"] == [] and running["counts"]["ad_hoc"] == 3 and running["counts"]["ad_hoc_finished"] == 1
+    assert first["begun"] and first["state"] == "finished"
+    assert first["verdict"] == second["verdict"] == "ad hoc"
+    assert first["why"] == second["why"] == "the vendor changed its answer"
+    assert (third["verdict"], third["track"], third["why"]) == ("planned", "plans#1", "its key ran out on a known day")
+    assert not waiting["begun"] and waiting["opened"] == "2026-11-22"
+    assert waiting["track"] is None and waiting["verdict"] == "planned"
+    assert running["retro"] == "Look again." and running["note"] == "One more."
+    log = json.loads(capsys.readouterr().out)
+    assert len(log["rejected_ad_hoc"]) == 2
+
+
+def test_two_sprint_issues_silently_replace_each_other(world: World) -> None:
+    milestone(world)
+    for number in (1, 2):
+        sprint_issue(world, number, "")
+    with pytest.raises(ValueError, match="two sprint issues"):
+        issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
+    assert not world.sprints and not world.plans
+
+
+def test_json_returned_as_text_breaks_sprint_counts_and_frozen_tracks(
+    world: World, ledger: Ledger, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from psycopg2.extras import register_default_json, register_default_jsonb
+
+    connect = psycopg2.connect
+
+    def text_connection(*args: Any, **kwargs: Any) -> Any:
+        conn = connect(*args, **kwargs)
+        register_default_json(conn, loads=str)
+        register_default_jsonb(conn, loads=str)
+        return conn
+
+    monkeypatch.setattr(psycopg2, "connect", text_connection)
+    put(world, world.add("a", 1), milestone(world))
+    track = world.add("plans", 1, body=GOAL)
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    ledger.run(settings=SPRINTS)
+    world.label(track, "focus", on=False)
+    ledger.run(settings=SPRINTS)
+    first, second = world.sprints
+    assert first == second
+    assert second[0]["counts"]["open"] == 1
+    assert second[0]["tracks"][0]["track"] == "plans#1"
+
+
+def test_a_closed_sprint_is_rewritten_by_later_work_or_deleted(world: World, ledger: Ledger) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    put(world, item, week)
+    text = sprint_issue(world, 1, "")
+    ledger.run(settings=SPRINTS)
+    with pytest.raises(psycopg2.errors.RaiseException):
+        ledger.ask("DELETE FROM nousergon.sprint")
+    text["body"] = "## Retro\nKeep this."
+    world.close(text)
+    ledger.run(settings=SPRINTS)
+    rows = ledger.ask("SELECT retro, closed_at, run_id FROM nousergon.sprint")
+    assert len(rows) == 1 and rows[0][:2] == ("Keep this.", world.now - timedelta(hours=1))
+    world.close(item)
+    ledger.run(settings=SPRINTS)
+    assert ledger.ask("SELECT retro, closed_at, run_id FROM nousergon.sprint") == rows
+    assert ledger.ask("SELECT week, item, state FROM console.sprint_item") == [("Sprint 1", "a#1", "open")]
+    assert world.sprints[-1] == world.sprints[-2] and "run_id" not in world.sprints[-1][0]
+    with pytest.raises(psycopg2.errors.RaiseException):
+        ledger.ask("UPDATE nousergon.sprint SET retro = NULL")
+
+
+def test_a_closed_week_loses_its_retro_and_non_focus_track_when_github_changes(world: World) -> None:
+    week = milestone(world)
+    track = world.add("plans", 1, body=GOAL + "\n## Priorities\n- [ ] task")
+    world.label(track, "track:example")
+    item = world.add("a", 1)
+    item["parent_issue_url"] = "https://api.github.com/repos/example/plans/issues/1"
+    put(world, item, week)
+    text = sprint_issue(world, 2, "## Retro\nFirst week.")
+    world.close(text)
+    closed = snapshots(world)
+    row = closed["Sprint 1"]
+    assert row["closed_at"] == iso(world.now) and row["retro"] == "First week."
+    parent, = row["tracks"]
+    assert not parent["focus"] and parent["priorities"] == [{"text": "task", "state": "open"}]
+    world.close(item)
+    assert snapshots(world, closed) == closed
+
+
+def test_a_partial_sprint_issue_freezes_a_week_without_its_retro(world: World) -> None:
+    milestone(world)
+    text = sprint_issue(world, 1, "## Retro\nKeep this.")
+    world.close(text)
+    del text["body"]
+    with pytest.raises(KeyError):
+        snapshots(world)
+
+
+def test_an_unknown_state_disappears_from_sprint_totals() -> None:
+    with pytest.raises(ValueError, match="sprint item state"):
+        issue_ledger._with_counts({"items": [{"state": "unknown", "added": False}], "ad_hoc": []})
