@@ -30,8 +30,8 @@ not passed this commit. It never approves, and never asks GitHub to bypass a rul
 
 A change on a red line, or one whose own ``Merge:`` line leaves it to a person, also needs the approval of the login in
 ``AGENT_PR_APPROVER``, by the rule of :mod:`~nousergon_lib.redline.approval`: the comment ``approve SHA`` for exactly this
-commit. An approving review doesn't count, because GitHub doesn't say of a review whether an App wrote it with the
-person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
+commit. It opens no change that the classifier couldn't read. An approving review doesn't count, because GitHub doesn't
+say of a review whether an App wrote it with the person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
 red line is refused.
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
@@ -303,8 +303,9 @@ def not_green(runs: Iterable[Json], statuses: Iterable[Json], required: Iterable
     return sorted({name for name, green in results if not green} | (set(required) - {name for name, _ in results}))
 
 
-def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
-    """The red lines of what the merge would change on ``main``, with every one its author declared."""
+def red_lines(repo: Repository, *, head: str, body: str) -> tuple[list[int], bool]:
+    """The red lines of what the merge would change on ``main``, with every one its author declared, and whether
+    the classifier could read all of it."""
     with tempfile.TemporaryDirectory() as directory:
         clone = Clone(Path(directory), repo)
         clone.git("fetch", "--quiet", "--no-tags", clone.url,
@@ -312,7 +313,7 @@ def red_lines(repo: Repository, *, head: str, body: str) -> list[int]:
         merged = clone.merged("base", head)
         found = classify_change(clone.root, repo.name, "base", head, policy_at(clone.root, "base"), tested=merged)
         policy_at(clone.root, merged)  # what the next change will be judged by
-        return sorted({*lines_of(found), *declared(body)})
+        return sorted({*lines_of(found), *declared(body)}), not any(f.unread for f in found)
 
 
 def merge_refusal(pull: Json, *, repo: Repository, head: str) -> str | None:
@@ -633,11 +634,11 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "checks_not_green", checks=waiting)
     log.step("checks")
     try:
-        lines = red_lines(repo, head=head, body=str(pull.get("body") or ""))
+        lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
     approver = os.environ.get("AGENT_PR_APPROVER", "")
-    if lines and not (approver and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)):
+    if lines and not (read and approver and said_yes(comments_of(partial(repo.call, "GET"), repo.full_name, args.pull), head, approver)):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line", red_lines=lines, approver=approver if lines else None)

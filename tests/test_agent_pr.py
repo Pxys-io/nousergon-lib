@@ -278,6 +278,15 @@ def test_an_approved_change_leaves_rules_that_nobody_can_read(case, monkeypatch)
     assert case.github.writes == []
 
 
+def test_an_approval_opens_a_change_that_the_classifier_could_not_read(case, monkeypatch):
+    _red_line_with_its_review(case, monkeypatch)
+    case.change("limits.yaml", "max_position: \0\n")
+    case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+    case.github.comments = [_approval(case)]
+    assert case.run("merge")["reason"] == "red_line_needs_a_person"
+    assert case.github.writes == [ASK]
+
+
 def test_the_owners_approval_replaces_the_independent_review_or_a_green_check(case, monkeypatch):
     _red_line_with_its_review(case, monkeypatch)
     case.github.comments = [_approval(case), _approval(case, body=f"PASS at head {case.head}")]
