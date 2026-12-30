@@ -1609,7 +1609,7 @@ class Deployer:
 
     def tend(self, release: Path) -> str | None:
         """Prove the current release live and still installed as it was when it was proven. One that
-        is not converges again; that, or a worker that restarted since the last run in the same
+        is not converges again; that, or an automatic worker restart since the last run in the same
         boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
         root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
@@ -1632,12 +1632,21 @@ class Deployer:
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
-            workers = self.pin(release).units.workers
-            units = [
-                f"workers[{i}]" for i, w in enumerate(workers) if seen.invocations.get(w) != proven.invocations.get(w)
-            ]
-            self.log("worker", "restarted", release=release.name, units=units)
-            write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(units)}")
+            units = self.pin(release).units
+            failed: list[str] = []
+            deliberate: list[str] = []
+            for worker in units.workers:
+                if seen.invocations.get(worker) == proven.invocations.get(worker):
+                    continue
+                # Restart= increments NRestarts. An explicit restart resets it to zero.
+                try:
+                    count = self.run(["systemctl", "show", worker, "--property=NRestarts", "--value"]).strip()
+                except (CommandFailed, OSError, UnicodeError):
+                    count = ""
+                (deliberate if count == "0" else failed).append(units.place(worker))
+            self.log("worker", "restarted", release=release.name, failed=failed, deliberate=deliberate)
+            if failed:
+                write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(failed)}")
         if seen != proven:
             seen.write(root)
         return None
@@ -1826,10 +1835,10 @@ def main(
                 status, summary = deployer.deploy()
             except (Exception, SystemExit) as failure:  # every failure is published.
                 status, summary = "error", f"deploy failed: {reason(failure)}"
-                deployer.log("deploy", "failed", reason=reason(failure))
             if status == "ok" and deployer.problem.exists():
                 status, summary = "error", deployer.problem.read_text()
             if status != "ok":
+                deployer.log("deploy", "failed", reason=summary)
                 with suppress(OSError):  # a full disk must not keep the failure from being published
                     write_record(deployer.problem, summary)
             (publish or publisher(spec, deployer.findings))(status, summary)
