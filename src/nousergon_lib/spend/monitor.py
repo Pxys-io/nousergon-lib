@@ -205,7 +205,8 @@ def measure(
 ) -> tuple[list[Measurement], Document | None]:
     """Read every line, write the document, then state each line and the document. ``now`` is taken
     before any read, so no figure is given a newer time than it has. Also returns the document to store
-    once the check's record is published, if a line passed a threshold: the same one, marked as reported."""
+    once the check's record is published, if a line passed a threshold or a credit turned low: the same one, marked
+    as reported."""
     now = now.astimezone(timezone.utc)
     stored: Document | None = None
     unread = unwritten = ""
@@ -224,18 +225,27 @@ def measure(
         rows.append(row)
         step_log(config.check_id, "read", run_id, line=row.key, mtd_cost_usd=row.mtd_cost_usd, error=row.error)
     stored_balances = {row.key: row for row in stored.balances} if stored else {}
-    balances: dict[str, BalanceRow] = {}
+    balances: list[BalanceRow] = []
+    paged: list[BalanceRow] = []
+    credits: list[Measurement] = []
     for source in config.balances:
-        if isinstance(source, (DeepInfraBalanceSource, PublishedBalanceSource)):
-            balances[source.line] = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
-            step_log(config.check_id, "read", run_id, balance=source.line, error=balances[source.line].error)
+        if isinstance(source, RecordedBalanceSource):
+            credits.append(state_recorded(source, now))
+            continue
+        balance = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
+        step_log(config.check_id, "read", run_id, balance=source.line, error=balance.error)
+        credit = state_deepinfra(source, balance, now)
+        credits.append(credit)
+        low = credit.state == "attention"
+        balances.append(balance.model_copy(update={"low_paged": low and balance.low_paged}))
+        paged.append(balance.model_copy(update={"low_paged": low}))
     document = Document(
         period=_period(now),
         as_of=now,
         check_id=config.check_id,
         run_id=run_id,
         providers=rows,
-        balances=list(balances.values()),
+        balances=balances,
     )
     if publish and not unread:
         try:
@@ -257,13 +267,8 @@ def measure(
         else row
         for source, row in pairs
     ]
-    reported = document.model_copy(update={"providers": marked}) if marked != rows and not problem else None
-    credits = [
-        state_recorded(source, now)
-        if isinstance(source, RecordedBalanceSource)
-        else state_deepinfra(source, balances.get(source.line), now)
-        for source in config.balances
-    ]
+    changed = (marked, paged) != (rows, balances)
+    reported = document.model_copy(update={"providers": marked, "balances": paged}) if changed and not problem else None
     return [
         *lines,
         *daily,

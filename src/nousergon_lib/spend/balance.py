@@ -7,7 +7,8 @@ check, beside its month-to-date lines, and it alerts through the same record and
 ``attention`` while the account is suspended, while what is left is at or under ``floor_usd``, or while it lasts
 fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_days`` days before it expires, that
 day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
-condition stands.
+condition stands. A balance that is read each run pages once for each time it turns low, but on every run while the
+account is suspended or at its floor, because then callers already fail.
 
 * ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell per day over the stored
   readings of the last ``burn_days``. A rise is a top-up, and the readings before it say nothing about the
@@ -90,6 +91,7 @@ def read_balance(
         error=error,
         readings=kept,
         burn_unknown_since=since,
+        low_paged=before is not None and before.low_paged,
     )
 
 
@@ -165,7 +167,7 @@ def state_deepinfra(
         observed_at=last.at,
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=last.at,
-        pages=True,
+        pages=last.suspended or last.usd <= source.floor_usd or row is None or not row.low_paged,
     )
 
 

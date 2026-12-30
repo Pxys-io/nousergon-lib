@@ -261,6 +261,8 @@ class BalanceRow(_Model):
     readings: list[BalanceReading]
     #: Since when the burn could not be measured from the readings; ``None`` while it can.
     burn_unknown_since: AwareDatetime | None = None
+    #: Whether a published record has paged for the low spell that still stands.
+    low_paged: bool = False
 
 
 class Document(_Model):

@@ -121,6 +121,40 @@ def world(monkeypatch: pytest.MonkeyPatch):
         yield world
 
 
+def pages(world: World, cfg: SpendConfig, now: datetime, *, published: bool = True) -> bool:
+    """One run; ``published``: its record was stored. Whether the credit's finding would page."""
+    store = DocumentStore(cfg, world.s3)
+    measured, reported = monitor.measure(cfg, store, now, "run-1", lambda name: f"value-of-{name}", publish=True)
+    if published and reported is not None:
+        store.save(reported)
+    return any(one.pages and one.state == "attention" for one in measured if one.key.startswith("balance:"))
+
+
+def test_a_low_credit_does_not_page_again_every_run_but_does_after_a_top_up(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    said: list[bool] = []
+    for hours, dollars in ((0, 50), (6, 40), (12, 30), (13, 29), (18, 500), (24, 490), (30, 40), (31, 39)):
+        world.credit(dollars)
+        said.append(pages(world, cfg, NOW + hours * HOUR))
+    assert said == [False, True, False, False, False, False, True, False]
+
+
+def test_a_page_whose_record_was_never_published_is_not_lost(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    world.credit(50)
+    pages(world, cfg, NOW)
+    world.credit(40)
+    assert [pages(world, cfg, NOW + hours * HOUR, published=hours != 6) for hours in (6, 7, 8)] == [True, True, False]
+
+
+def test_a_credit_at_its_floor_or_suspended_pages_on_every_run(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    world.credit(cfg.balances[0].floor_usd)
+    assert [pages(world, cfg, NOW + hours * HOUR) for hours in range(2)] == [True, True]
+    world.credit(500, suspended=True)
+    assert [pages(world, cfg, NOW + hours * HOUR) for hours in range(2, 4)] == [True, True]
+
+
 def test_a_credit_draining_toward_zero_is_attention_before_it_runs_out(world: World) -> None:
     """The incident: a prepaid credit ran out overnight and nothing said so first."""
     cfg = config(credit=CREDIT)
