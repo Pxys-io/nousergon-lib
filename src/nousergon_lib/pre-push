@@ -1,0 +1,25 @@
+#!/bin/bash
+# Refuses a push that holds a key or a password (githooks(5), pre-push). Set `git config core.hooksPath` to this folder's own
+# directory. It needs Kingfisher on the PATH (kingfisher-bin on PyPI). A line that is right ends in `kingfisher:ignore`.
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+stop() { echo "pre-push: $1 Nothing was pushed." >&2; exit 1; }
+command -v kingfisher >/dev/null || stop "Kingfisher isn't installed."
+[[ -s $here/secret-rules.toml ]] || stop "secret-rules.toml isn't beside the hook."
+
+refs=$(cat)
+while read -r _ new _ old; do
+    [[ $new =~ [^0] ]] || continue  # a deleted ref, or no ref at all
+    # Kingfisher finds nothing in a commit that it can't read, so both ends are read first.
+    new=$(git rev-parse --verify --quiet "$new^{commit}") || stop "A pushed commit can't be read."
+    # What the remote has: the ref's own commit, else the nearest one of any of its branches.
+    old=$(git rev-parse --verify --quiet "$old^{commit}") ||
+        old=$(git for-each-ref --format='%(objectname)' "refs/remotes/$1/" | xargs -r git merge-base "$new") || old=
+    kingfisher scan . --rules-path "$here/secret-rules.toml" ${old:+--since-commit "$old"} --branch "$new" \
+        --no-validate --redact --no-update-check --quiet >&2 </dev/null ||
+        stop "The scan found a key or a password, or it failed."
+done <<< "$refs"
+
+# core.hooksPath turns a repository's own hook off, so it runs here.
+own=$(git rev-parse --git-common-dir)/hooks/pre-push
+if [[ -x $own && ! $own -ef $0 ]]; then "$own" "$@" <<< "$refs"; fi
