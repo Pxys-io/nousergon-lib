@@ -1230,6 +1230,50 @@ def test_a_cutover_stopped_after_any_write_is_finished_by_the_deploy_command_sys
     assert stop_at > 8  # every write of the cutover and of its finish was a stop point
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_an_elapsed_deploy_timer_with_a_new_date_is_restarted_even_after_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    host = Host(tmp_path)
+    host.unit_content[TIMER] = f"[Timer]\nOnCalendar=2000-01-01 00:00:00\n{INSTALL}"
+    assert host.deploy()[0] == "ok"
+    elapsed = host.systemd.invocations[TIMER]
+    unchanged = host.systemd.invocations[BEAT_TIMER]
+    host.commit = "b" * 40
+    host.unit_content[TIMER] = host.unit_content[TIMER].replace("2000", "2099")
+    if interrupted:
+        run = host.run
+
+        def stop(argv: Sequence[str]) -> str:
+            result = run(argv)
+            if argv[:2] == ["systemctl", "enable"]:
+                raise SystemExit
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(host, "run", stop)
+            with pytest.raises(SystemExit):
+                _ = host.deploy()
+        assert host.systemd.invocations[TIMER] == elapsed
+
+    assert host.deploy()[0] == "ok"
+    assert f"systemctl restart --no-block {TIMER}" in host.calls
+    assert host.systemd.invocations[TIMER] != elapsed
+    assert f"systemctl start --no-block {BEAT_TIMER}" in host.calls
+    assert host.systemd.invocations[BEAT_TIMER] == unchanged
+
+
+def test_a_rollback_restarts_the_timer_with_its_old_file(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    assert host.deploy()[0] == "ok"
+    origin = host.commit
+    host.commit = "b" * 40
+    host.unit_content[TIMER] += "# changed\n"
+    host.bad = {host.commit}
+    assert host.deploy() == ("error", "2", origin)
+    assert host.calls.count(f"systemctl restart --no-block {TIMER}") == 2
+
+
 def test_a_rollback_stopped_midway_is_finished_by_the_next_run_from_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

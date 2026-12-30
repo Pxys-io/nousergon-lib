@@ -75,7 +75,6 @@ USAGE_COLUMNS = (
     "written_at",
 )
 WEEK_FIELDS = ("model", "hour", "week_resets_at", "meter_pct", "backstop_pct", "read_at", "source", "night")
-ALLOWANCE_COLUMNS = ("day", "source", "unit", "used", "line", "will_expire", "ends", "read_at")
 
 #: The current page rows the console reads, one per line, ``total`` and ``aws-subtotal`` included.
 LINE_COLUMNS = (
@@ -150,12 +149,11 @@ class Connection(Protocol):
 
 @dataclass(frozen=True)
 class Statements:
-    """Every statement the ledger runs, for one set of tables."""
+    """Every statement the ledger runs, for one pair of tables."""
 
     schema: str
     cost: str
     usage: str
-    allowance: str
     #: The console's schema, which its read-only role reads. Views only: no table of the ledger's is there.
     console: str = "console"
     #: ``live`` or ``shadow``. A shadow ledger never replaces a view the live ledger made.
@@ -216,15 +214,6 @@ class Statements:
             "read_at timestamptz NOT NULL, written_at timestamptz NOT NULL, PRIMARY KEY (model, hour))"
         )
 
-    @property
-    def create_allowance(self) -> str:
-        return (
-            f"CREATE TABLE IF NOT EXISTS {self.allowance} ("
-            "day date NOT NULL, source text NOT NULL, unit text NOT NULL, "
-            "used numeric(12,2), line numeric(12,2), will_expire numeric(12,2), ends text, "
-            "read_at timestamptz NOT NULL, PRIMARY KEY (source, day))"
-        )
-
     def _insert(self, table: str, columns: tuple[str, ...], keys: str) -> str:
         # S608: names are this module's constants and config.Ident identifiers; values are bound parameters.
         return (
@@ -256,15 +245,6 @@ class Statements:
     @property
     def insert_usage_backfill(self) -> str:
         return self._insert(self.usage, USAGE_COLUMNS, "model, hour") + "DO NOTHING"
-
-    @property
-    def upsert_allowance(self) -> str:
-        return (
-            self._insert(self.allowance, ALLOWANCE_COLUMNS, "source, day")
-            + "DO UPDATE SET "
-            + ", ".join(f"{c}=EXCLUDED.{c}" for c in ALLOWANCE_COLUMNS if c not in ("source", "day"))
-            + f" WHERE {self.allowance}.read_at <= EXCLUDED.read_at"
-        )
 
     @property
     def month(self) -> str:
@@ -366,12 +346,10 @@ class Statements:
             *self.added_columns,
             self.present_columns,
             self.create_usage,
-            self.create_allowance,
             self.upsert_reading,
             self.insert_backfill,
             self.upsert_usage,
             self.insert_usage_backfill,
-            self.upsert_allowance,
             self.month,
             self.week,
             *self.console_statements,
@@ -417,7 +395,7 @@ class Statements:
         if not re.match(r"^(create table if not exists|insert into|select)\s", sql):
             raise ValueError("unsupported cost ledger operation")
         refs = re.findall(r"\b(?:table if not exists|into|from|join)\s+([^\s(,]+)", sql)
-        if not refs or any(ref not in (self.cost, self.usage, self.allowance, self.lines, self.health) for ref in refs):
+        if not refs or any(ref not in (self.cost, self.usage, self.lines, self.health) for ref in refs):
             raise ValueError("relation outside the cost ledger")
 
 
@@ -489,7 +467,6 @@ class LedgerState:
     weeks: list[Week] = field(default_factory=lambda: [])
     costs: list[Values] = field(default_factory=lambda: [])
     usage: list[Values] = field(default_factory=lambda: [])
-    allowances: list[Values] = field(default_factory=lambda: [])
     window: datetime | None = None
     #: When the outbox last went from empty to holding rows; cleared by a flush.
     pending_since: datetime | None = None
@@ -511,7 +488,7 @@ class LedgerState:
         self.health = [*kept[-(HEALTH_QUEUE_MAX - 1) :], line]
 
     def note_pending(self, now: datetime) -> None:
-        if not (self.costs or self.usage or self.allowances):
+        if not (self.costs or self.usage):
             self.pending_since = None
         elif self.pending_since is None:
             self.pending_since = now
@@ -525,14 +502,9 @@ class LedgerState:
         body = cast(dict[str, object], parsed) if isinstance(parsed, dict) else {}
         if body.get("version") != STATE_VERSION:
             raise StateFormatError(f"{path.name} is not a version {STATE_VERSION} cost ledger state file")
-        widths = {
-            "month": len(MONTH_FIELDS),
-            "costs": len(COLUMNS),
-            "usage": len(USAGE_COLUMNS),
-            "allowances": len(ALLOWANCE_COLUMNS),
-        }
+        widths = {"month": len(MONTH_FIELDS), "costs": len(COLUMNS), "usage": len(USAGE_COLUMNS)}
         for name, width in widths.items():
-            rows = cast(list[list[object]], body.get(name, []) if name == "allowances" else body[name])
+            rows = cast(list[list[object]], body[name])
             if any(len(row) != width for row in rows):
                 raise StateFormatError(f"{path.name}: a {name} row is not {width} wide")
         for _, _, rows in cast(list[tuple[str, str, list[list[object]]]], body["weeks"]):
@@ -547,15 +519,12 @@ class LedgerState:
         health = body.get("health")
         # Absent from a state file written before budget pages: nothing paged yet.
         budget_paged = body.get("budget_paged")
-        raw_allowances = body.get("allowances")
-        allowances = cast(list[list[object]], raw_allowances) if isinstance(raw_allowances, list) else []
         return cls(
             str(body["period"]),
             _decode(body["month"]),
             weeks,
             _decode(body["costs"]),
             _decode(body["usage"]),
-            _decode(allowances),
             datetime.fromisoformat(window) if isinstance(window, str) else None,
             datetime.fromisoformat(since) if isinstance(since, str) else None,
             cast(dict[str, dict[str, dict[str, object]]], closed) if isinstance(closed, dict) else {},
@@ -576,7 +545,6 @@ class LedgerState:
             "weeks": [[m, resets.isoformat(), _encode(rows)] for m, resets, rows in self.weeks],
             "costs": _encode(self.costs),
             "usage": _encode(self.usage),
-            "allowances": _encode(self.allowances),
             "window": self.window.isoformat() if self.window is not None else None,
             "pending_since": self.pending_since.isoformat() if self.pending_since is not None else None,
             "closed": self.closed,
@@ -653,8 +621,8 @@ def buffer(
 
 
 def ensure_tables(cur: Cursor, sql: Statements) -> None:
-    """The schema and tables, and each column added since the cost table's first shape that it lacks."""
-    for query in (sql.create_schema, sql.create_cost, sql.create_usage, sql.create_allowance):
+    """The schema and both tables, and each column added since the cost table's first shape that it lacks."""
+    for query in (sql.create_schema, sql.create_cost, sql.create_usage):
         cur.execute(query)
     cur.execute(sql.present_columns, sql.cost_table_parts)
     present = {str(row[0]) for row in cur.fetchall()}
@@ -683,8 +651,6 @@ def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
                 sql.insert_usage_backfill if usage[USAGE_COLUMNS.index("source")] == "backfill" else sql.upsert_usage,
                 usage,
             )
-        for allowance in state.allowances:
-            cur.execute(sql.upsert_allowance, allowance)
         cur.execute(sql.month, (state.period,))
         month: list[Values] = [tuple(_f(c) for c in row) for row in cur.fetchall()]
         weeks: list[Week] = []
@@ -700,7 +666,6 @@ def flush(conn: Connection, sql: Statements, state: LedgerState) -> None:
     state.month, state.weeks = month, weeks
     state.costs.clear()
     state.usage.clear()
-    state.allowances.clear()
     state.pending_since = None
 
 
@@ -724,20 +689,6 @@ def line_values(row: Mapping[str, object]) -> Values:
         row["verdict"],
         row["note"],
         date.fromisoformat(str(row["as_of"])),
-    )
-
-
-def allowance_values(row: Mapping[str, object], day: date, read_at: datetime) -> Values:
-    """An allowance row (:func:`.page.allowance_rows`) as a row of the allowance table."""
-    return (
-        day,
-        row["source"],
-        row["unit"],
-        numeric(row.get("used")),
-        numeric(row.get("line")),
-        numeric(row.get("will_expire")),
-        row.get("ends"),
-        read_at,
     )
 
 

@@ -20,12 +20,12 @@ from __future__ import annotations
 
 from calendar import monthrange
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from math import fsum
 from typing import cast
 
-from nousergon_lib.costs import HOLD_DAYS, Credit, LineSpend, aws_subtotal, fleet_paid_total, line_verdict, split_credit
-from nousergon_lib.costs.ledger.config import LineSpec, UsageSpec
+from nousergon_lib.costs import HOLD_DAYS, LineSpend, aws_subtotal, fleet_paid_total, line_verdict
+from nousergon_lib.costs.ledger.config import LineSpec
 from nousergon_lib.costs.ledger.lines import fell_from, num, paid_series, trend_daily
 from nousergon_lib.costs.ledger.store import (
     BUDGET,
@@ -42,11 +42,8 @@ from nousergon_lib.costs.ledger.store import (
     SOURCE,
     THROUGH,
     Values,
-    Week,
 )
-from nousergon_lib.costs.ledger.usage import WEEK
 
-UTC = timezone.utc
 Row = dict[str, object]
 STALE_AFTER_DAYS = 2
 TOTAL_ID = "total"
@@ -519,118 +516,7 @@ def console_spend(rows: Sequence[Row], doc: Mapping[str, object], now: datetime)
     return {"services": services, "providers": providers, "daily_charts": daily, "fleet_totals": fleet}
 
 
-def _complete_daily(
-    recs: Sequence[Values], today: date, aws: Mapping[date, float] | None
-) -> Mapping[date, float | None]:
-    """Use the export's complete days directly. A provider reading can revise an earlier day's total."""
-    if aws is not None:
-        return {d: value for d, value in aws.items() if d < today}
-    trend: dict[date, float | None] = {}
-    for r in sorted(recs, key=lambda r: cast(date, r[DAY])):
-        through = cast(date, r[THROUGH] or r[DAY])
-        if today.replace(day=1) <= through < today:
-            trend[through] = num(r[MTD])
-    if trend:
-        for n in range(1, max(trend).day):
-            trend.setdefault(today.replace(day=n), None)
-    return trend_daily(trend)
-
-
-def allowance_rows(
-    month: Sequence[Values],
-    weeks: Sequence[Week],
-    now: datetime,
-    credits: Mapping[str, LineSpec] | None = None,
-    usage: UsageSpec | None = None,
-    aws: Mapping[str, Mapping[date, float]] | None = None,
-) -> list[Row]:
-    """One allowance row per active source for the run's UTC day.
-
-    A plan row reads the newest meter value of the week whose window holds ``now``; a credit row reads
-    the credit consumed through its line's last complete day. Unknown inputs keep the row with the
-    figures unknown, never zero. A plan with no reading this week and a credit outside its window add
-    no row.
-    """
-    today = now.astimezone(UTC).date()
-    out: list[Row] = []
-    if usage is not None:
-        for model, resets, stored in weeks:
-            start = resets - WEEK
-            if model not in usage.labels or not start <= now < resets:
-                continue
-            newest = max(
-                (r for r in stored if start <= cast(datetime, r[5]) <= now),
-                key=lambda r: cast(datetime, r[5]),
-                default=None,
-            )
-            if newest is None:
-                continue
-            used = num(newest[3])
-            line: float | None = None
-            will_expire: float | None = None
-            if used is not None and 0 <= used <= 100:
-                elapsed = max(timedelta(hours=1), now - start)
-                line = round(100 * (elapsed / WEEK), 2)
-                will_expire = round(max(0.0, 100 - used * (WEEK / elapsed)), 2)
-            else:
-                used = None
-            out.append(
-                {
-                    "source": model,
-                    "unit": "pct",
-                    "used": used,
-                    "line": line,
-                    "will_expire": will_expire,
-                    "ends": resets.isoformat(),
-                }
-            )
-    by_line: dict[str, list[Values]] = {}
-    for rec in month:
-        by_line.setdefault(str(rec[LINE]), []).append(rec)
-    sources: set[str] = set(usage.labels) if usage is not None else set()
-    for line_id, spec in (credits or {}).items():
-        daily = (aws or {}).get(line_id, {}) if line_id.startswith("aws:") else None
-        series = _complete_daily(by_line.get(line_id, []), today, daily)
-        through = max(series, default=None)
-        for credit in spec.credits:
-            source = f"{line_id}:credit:{credit.start.isoformat()}"
-            if source in sources:
-                raise ValueError("duplicate allowance source")
-            sources.add(source)
-            split = split_credit(series, Credit(credit.amount_usd, credit.start, credit.end, credit.remaining_usd))
-            series = split.paid_daily
-            if not (credit.start <= today and (credit.end is None or today <= credit.end)):
-                continue
-            used = split.credit_usd if through is not None and through >= credit.start else None
-            if used is not None and credit.start < today.replace(day=1) and credit.remaining_usd is not None:
-                used += credit.amount_usd - credit.remaining_usd
-            line = will_expire = None
-            if used is not None and through is not None and credit.end is not None:
-                window_days = (credit.end - credit.start).days + 1
-                elapsed_days = (through - credit.start).days + 1
-                line = round(credit.amount_usd * elapsed_days / window_days, 2)
-                will_expire = round(max(0.0, credit.amount_usd - used * window_days / elapsed_days), 2)
-            out.append(
-                {
-                    "source": source,
-                    "unit": "usd",
-                    "used": None if used is None else round(used, 2),
-                    "line": line,
-                    "will_expire": will_expire,
-                    "ends": None if credit.end is None else credit.end.isoformat(),
-                }
-            )
-    return out
-
-
-def artifact(
-    rows: Sequence[Row],
-    usage: Sequence[Row],
-    doc: Mapping[str, object],
-    now: datetime,
-    source: str,
-    allowances: Sequence[Row] = (),
-) -> Row:
+def artifact(rows: Sequence[Row], usage: Sequence[Row], doc: Mapping[str, object], now: datetime, source: str) -> Row:
     """``table.json``: the same top-level fields the page reads from the ops ledger."""
     return {
         "schema_version": 1,
@@ -638,7 +524,6 @@ def artifact(
         "source": source,
         "rows": list(rows),
         "usage": list(usage),
-        "allowances": list(allowances),
         "billing_period": doc.get("billing_period"),
         "aws": doc.get("totals"),
         **console_spend(rows, doc, now),

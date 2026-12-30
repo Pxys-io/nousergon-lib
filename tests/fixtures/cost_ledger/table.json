@@ -17,10 +17,6 @@
      "backstop_now_pct": 9.0, "pace_now_pct": 0.0, "room_pct": 8.0, "state": "under_backstop",
      "status_text": "8 points below its backstop", "last_read": "Fri 03-20 00:00 UTC", "as_of": "2026-03-20T00:00:00+00:00"}
   ],
-  "allowances": [
-    {"source": "alpha", "unit": "pct", "used": 40.0, "line": 85.73, "will_expire": 53.34,
-     "ends": "2026-03-21T00:00:00+00:00"}
-  ],
   "billing_period": "2026-03",
   "aws": {"mtd_usd": 30.0, "budget_usd": 60.0, "projected_usd": 45.0, "status": "on track", "complete_days": 19,
           "through": "2026-03-19"},

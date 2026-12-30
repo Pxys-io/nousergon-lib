@@ -56,6 +56,12 @@ reader can show an item's whole path from its rows: the states it went through, 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
+**Open reviews.** With ``reviews`` in the settings, ``reviews.json`` lists the covered pull requests still waiting
+for the configured reviewer, oldest request first. Every run reads the full list for the configured label. The plan
+shows the oldest open request naming each item, without changing its state, and the check reports requests older than
+``hours``. Like ``merged.json``, this is a snapshot, not another ledger table: GitHub keeps the history. GitHub's
+scheduled reminders post to chat and don't know which change asks for a review.
+
 **Each day's share.** With ``share`` in the settings, ``share.json``, next to it, has one row for each of the last 14
 days in the configured time zone, newest first, with the day, how many pull requests of the organization were merged
 that day, and how many of those the configured author merged. Repositories and title phrases in the settings are left
@@ -97,6 +103,7 @@ from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
+from nousergon_lib.review_request import pages, review_request
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
@@ -110,6 +117,7 @@ NEW_OWNER, PROOF, SUB_ISSUES, MISSING = "a new owner", "proof", "its open sub-is
 #: An item that waits for one of these is closed on GitHub, or not there.
 NOT_OPEN = frozenset({PROOF, SUB_ISSUES, MISSING})
 EXPECTED = ("books", "started", "in_progress", "waiting", "done", "dropped", "oldest_open_days", "proven_percent")
+REVIEW_KEYS = ("open_reviews", "oldest_review_hours")
 MAX_AGE = timedelta(hours=1)
 #: Read again on the next run: GitHub's lists can lag its events.
 OVERLAP = timedelta(minutes=10)
@@ -240,6 +248,16 @@ class Share(BaseModel):
         return value
 
 
+class Reviews(BaseModel):
+    """The label that asks for a review, whose answer counts, and how long to wait."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    label: str = Field(min_length=1)
+    reviewer: str = Field(min_length=1)
+    hours: float = Field(gt=0, allow_inf_nan=False, strict=True)
+
+
 class Settings(BaseModel):
     """The private file named by ``--config``."""
 
@@ -271,6 +289,7 @@ class Settings(BaseModel):
     claim_records: tuple[ClaimRecord, ...] = ()
     #: The author whose share of each day's merged pull requests is written, and what is left out of it.
     share: Share | None = None
+    reviews: Reviews | None = None
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -662,12 +681,15 @@ class GitHub:
         self._token: str = token
         self.reads: int = 0
 
+    def get(self, path: str) -> tuple[object, str]:
+        self.reads += 1
+        return self._read(path)
+
     def pages(self, path: str) -> Iterator[Json]:
         total: object = None
         given = 0
         while path:
-            page, link = self._read(path)
-            self.reads += 1
+            page, link = self.get(path)
             if isinstance(page, dict):  # a search, and all of it
                 found = cast("Json", page)
                 # The largest count any page gave: matches that vanish mid-read must not hide a cut.
@@ -687,8 +709,7 @@ class GitHub:
 
     def count(self, query: str) -> int:
         """How many items a search finds, in one request that asks for no items."""
-        self.reads += 1
-        found, _ = self._read(f"/search/issues?q={urllib.parse.quote(query)}&per_page=1")
+        found, _ = self.get(f"/search/issues?q={urllib.parse.quote(query)}&per_page=1")
         page = _json(found)
         total = page.get("total_count")
         if (page.get("incomplete_results") is not False or not isinstance(total, int)
@@ -710,9 +731,8 @@ class GitHub:
 
     def text(self, path: str) -> str | None:
         """A file's text, or ``None`` when the token may not read it or it is not there."""
-        self.reads += 1
         try:
-            found, _ = self._read(path)
+            found, _ = self.get(path)
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 404):
                 return None
@@ -1052,6 +1072,68 @@ def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
     return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
 
 
+class OpenReview(NamedTuple):
+    pull: Thing
+    commit: str
+    asked: datetime
+
+    @property
+    def name(self) -> str:
+        key = self.pull.key
+        return f"{key.repo}#{key.number}"
+
+    def hours(self, now: datetime) -> float:
+        return max(0.0, (now - self.asked).total_seconds() / 3600)
+
+    def row(self, now: datetime) -> dict[str, object]:
+        return {"table": "review", "pull": self.name, "title": self.pull.title, "url": self.pull.url,
+                "commit": self.commit, "asked": self.asked.isoformat(), "hours": round(self.hours(now), 1),
+                "items": [str(item) for item in sorted(self.pull.names)]}
+
+
+def read_reviews(github: GitHub, repos: Sequence[str], spec: Reviews) -> list[OpenReview]:
+    """Read open requests independently of the ledger's incremental reads."""
+    label = urllib.parse.quote(spec.label, safe="")
+
+    def read(repo: str) -> list[OpenReview]:
+        seen: set[int] = set()
+        found: list[OpenReview] = []
+        for item in pages(github.get, f"/repos/{repo}/issues?state=open&labels={label}"):
+            number, url = item.get("number"), item.get("html_url")
+            if type(number) is not int or number <= 0 or not isinstance(url, str):
+                raise TypeError("GitHub listed an item without its number or URL")
+            if "pull_request" not in item and url.endswith(f"/issues/{number}"):
+                continue
+            if (not _json(item.get("pull_request")) or not url.endswith(f"/pull/{number}")
+                    or not isinstance(item["body"], (str, type(None))) or not isinstance(item["title"], str)):
+                raise TypeError("GitHub listed a pull request without its details")
+            pull = thing(item)
+            if pull.key.repo != repo.lower():
+                raise ValueError("GitHub listed a pull request in the wrong repository")
+            if number not in seen:
+                seen.add(number)
+                request = review_request(github.get, repo, number, spec.label, spec.reviewer)
+                if request is not None and request.verdict is None:
+                    found.append(OpenReview(pull, request.commit, request.asked.astimezone(timezone.utc)))
+        return found
+
+    with ThreadPoolExecutor(READERS) as pool:
+        return sorted((one for group in pool.map(read, repos) for one in group), key=lambda one: (one.asked, one.pull.key))
+
+
+def review_figures(reviews: Sequence[OpenReview], spec: Reviews, now: datetime, observed_at: datetime) -> list[Measurement]:
+    oldest = round(reviews[0].hours(now), 1) if reviews else 0.0
+    late = [one.name for one in reviews if one.hours(now) > spec.hours]
+    detail = (f"waited more than {spec.hours:g} hours for a review: {', '.join(late[:NAMED])}"
+              + (f" and {len(late) - NAMED} more" if len(late) > NAMED else ""))
+    count_key, oldest_key = REVIEW_KEYS
+    return [Measurement(key=count_key, state="ok", detail=str(len(reviews)), value=len(reviews),
+                        observed_at=observed_at, max_age=MAX_AGE, final_at=now),
+            Measurement(key=oldest_key, state="attention" if late else "ok",
+                        detail=detail if late else f"longest wait {oldest:g} hours", value=oldest,
+                        observed_at=observed_at, max_age=MAX_AGE, final_at=now)]
+
+
 def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
     """The merged count and the configured author's count for each of the last 14 days, newest first."""
     spec = settings.share
@@ -1105,9 +1187,14 @@ def blockers(github: GitHub, tracks: Iterable[tuple[Thing, Sequence[Thing]]],
 
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
          now: datetime, ranks: Mapping[int, int] | None = None,
-         blocked: Mapping[Key, list[dict[str, object]]] | None = None) -> list[dict[str, object]]:
+         blocked: Mapping[Key, list[dict[str, object]]] | None = None,
+         reviews: Sequence[OpenReview] | None = None) -> list[dict[str, object]]:
     """The rows of the console's plan page, which reads them by name. ``rank`` is null when unlisted or unknown."""
     places = {row.key: row for row in rows.values()}
+    oldest: dict[Key, OpenReview] = {}
+    for review in reviews or ():
+        for key in review.pull.names:
+            _ = oldest.setdefault(key, review)
     made: list[dict[str, object]] = []
     for track, items in tracks:
         made.append({"table": "track", "track": str(track.key), "title": track.title, "url": track.url,
@@ -1119,11 +1206,15 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
             # Closed and never on the ledger: nothing proves the work, and it must not be offered as the next item.
             state, waits_for = ((row.state, row.waits_for) if row else ("not started", None) if item.is_open
                                 else (DROPPED, None) if item.not_planned else (WAITING, "proof: it was closed without the ledger"))
+            review = oldest.get(item.key)
+            review_fields = {} if reviews is None else {"review_since": review.asked.isoformat() if review else None,
+                                                        "review_url": review.pull.url if review else None}
             made.append({
                 "table": "item", "track": str(track.key), "item": str(item.key), "title": item.title, "url": item.url,
                 "order": order, "state": state, "waits_for": waits_for, "blocked_by": (blocked or {}).get(item.key, []),
                 "owner": row.owner if row else None, "until": row.until.isoformat() if row and row.until else None,
-                "moved_at": (row.at if row else item.closed or item.created).astimezone(timezone.utc).isoformat()})
+                "moved_at": (row.at if row else item.closed or item.created).astimezone(timezone.utc).isoformat(),
+                **review_fields})
     return made
 
 
@@ -1288,6 +1379,11 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     covered = [cast("str", repo["full_name"]) for repo in repos
                if not repo.get("archived") and cast("str", repo["name"]) not in settings.left_out]
     archived = [cast("str", repo["full_name"]) for repo in repos if repo.get("archived")]
+    github = GitHub(token)
+    spec = settings.reviews
+    # Fail an incomplete review read before even preparing the database.
+    reviews = read_reviews(github, covered, spec) if spec is not None else None
+    reviewed_at = datetime.now(timezone.utc) if spec is not None else now
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
     since, opened, claims, last_run = None, now, [], None
@@ -1309,7 +1405,6 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     for owner in record_failed:
         frozen.update(row.key for row in rows.values() if row.owner == owner and row.state == IN_PROGRESS)
     claims = [*claims, *record_claims]
-    github = GitHub(token)
     # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
@@ -1342,8 +1437,10 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "tracks": len(tracks), "track_items": sum(len(items) for _, items in tracks),
                       "merged": len(landed),
                       "wrong": wrong}), flush=True)
-    store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked), bucket=bucket, now=now, publish=publish)
+    store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked, reviews), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
+    if reviews is not None:
+        store_rows(check_id, [one.row(now) for one in reviews], bucket=bucket, now=now, publish=publish, name="reviews")
     if settings.cycle_prefix:
         store_rows(check_id, week, bucket=bucket, now=now, publish=publish, name="cycle")
     if connect:
@@ -1358,7 +1455,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                            f"{github.reads} requests",
                     observed_at=ended, max_age=MAX_AGE, final_at=now),
         *(Measurement(key=key, state="ok", detail=f"{value:g}", value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
-          for key, value in counts.items())]
+          for key, value in counts.items()),
+        *(review_figures(reviews, spec, now, reviewed_at) if reviews is not None and spec is not None else [])]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1378,7 +1476,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     now, bucket = datetime.now(timezone.utc), cast("str", args.bucket)
     return run_check(
         check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), bucket, publish, now),
-        label="Ledger of started issues", expected=EXPECTED, bucket=bucket,
+        label="Ledger of started issues", expected=EXPECTED + (REVIEW_KEYS if settings.reviews is not None else ()), bucket=bucket,
         cadence_minutes=cast("int", args.cadence_minutes), grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 
