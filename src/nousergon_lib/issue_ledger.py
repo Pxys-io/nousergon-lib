@@ -7,10 +7,10 @@ reports to it, so a worker that stops can't lose an issue.
 ``Tracker:`` line, or a claim in a work queue (``claims``) or in a tool's record in the bucket (``claim_records``). A
 record starts an issue at ``taken`` without a label or person. Claims that ended since the last run count too, unless
 the ledger already marked the issue done or dropped. An open pull request that names no open issue enters by itself.
-A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>``) that nothing started
-enters with its close, so that its proof is looked for too; one closed as not planned stays out. The authors in
-``ignored_authors`` are left out. The first run takes every open issue whose history holds such a start; an issue that
-closed before that run stays out.
+A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>`` and a ``## Goal`` in its
+text; an issue with the label alone only names its track) that nothing started enters with its close, so that its proof
+is looked for too; one closed as not planned stays out. The authors in ``ignored_authors`` are left out. The first run
+takes every open issue whose history holds such a start; an issue that closed before that run stays out.
 
 **Where an item stands** is worked out from its whole GitHub history, so a missed event repairs itself. A run reads the
 history of each item that is in progress or that something touched since the last run. The first run of each UTC day
@@ -574,7 +574,8 @@ def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Se
 
 
 def is_track(item: Thing, settings: Settings) -> bool:
-    return (item.repo_name == settings.track_repository and not item.is_pull
+    """Whether an issue is itself a track: it has a track label and says its goal. The label alone may only name a track."""
+    return (item.repo_name == settings.track_repository and not item.is_pull and item.goal is not None
             and any(label.startswith(TRACK_LABEL) for label in item.labels))
 
 
@@ -1054,7 +1055,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     def track_of(one: Thing) -> Key | None:
         # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk. The walk follows parents
         # through any repository, but a track is what is_track says, the ledger's one definition: an issue of the track
-        # repository with a track label, so a labelled issue elsewhere is a sub-goal, not a track.
+        # repository with a track label and a goal, so a labelled issue elsewhere is a sub-goal, not a track.
         for _ in range(GITHUB_NESTING):
             key = one.parent
             if key is None:
