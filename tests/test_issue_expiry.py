@@ -59,7 +59,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
     monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_expiry.issue_ledger, "safe_urlopen", world.urlopen)
-    world.label(world.add("plans", 99), "track:other")
+    world.label(world.add("plans", 99, body="## Goal\nIt works."), "track:other")
     under(world.add("a", 99), "plans", 99)
     return world
 
@@ -78,7 +78,7 @@ def under(item: dict[str, Any], repo: str, number: int) -> None:
 
 
 def test_an_issue_that_somebody_will_finish_is_closed(world: World, run: Run) -> None:
-    track = world.add("plans", 1)
+    track = world.add("plans", 1, body="## Goal\nIt works.")
     world.label(track, "track:console")
     items = {name: world.add("a", number) for number, name in enumerate(
         ("orphan", "item", "deeper", "assigned", "decision", "queued", "pulled", "waits", "due", "parent", "child", "outside"), 1)}
