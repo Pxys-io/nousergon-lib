@@ -8,17 +8,25 @@ command -v kingfisher >/dev/null || stop "Kingfisher isn't installed."
 [[ -s $here/secret-rules.toml ]] || stop "secret-rules.toml isn't beside the hook."
 
 refs=$(cat)
-while read -r _ new _ old; do
-    [[ $new =~ [^0] ]] || continue  # a deleted ref, or no ref at all
-    # Kingfisher finds nothing in a commit that it can't read, so both ends are read first.
-    new=$(git rev-parse --verify --quiet "$new^{commit}") || stop "A pushed commit can't be read."
-    # What the remote has: the ref's own commit, else the nearest one of any of its branches.
-    old=$(git rev-parse --verify --quiet "$old^{commit}") ||
-        old=$(git for-each-ref --format='%(objectname)' "refs/remotes/$1/" | xargs -r git merge-base "$new") || old=
-    kingfisher scan . --rules-path "$here/secret-rules.toml" ${old:+--since-commit "$old"} --branch "$new" \
-        --no-validate --redact --no-update-check --quiet >&2 </dev/null ||
+# What the remote itself says that it has: this clone's own record can be old, or of another address.
+has=$(git ls-remote "$2" | cut -f1) || stop "The remote can't be asked what it has."
+wanted=$(awk '$2 !~ /^0+$/ {print $2}' <<< "$refs")  # Zeros stand for a ref that goes.
+if [[ $wanted ]]; then
+    # Each version of a file that the remote lacks, from any of the commits, in a folder of its own.
+    files=$(mktemp -d)
+    trap 'rm -rf "$files"' EXIT
+    { echo "$wanted"; awk 'NF {print "^" $1}' <<< "$has"; } | git rev-list --objects --ignore-missing --stdin |
+        git cat-file --batch-check=$'%(objecttype) %(objectname)\t%(objectname)/%(rest)' |
+        sed -n 's/^blob /100644 /p' > "$files/list" || stop "What is pushed can't be read."
+    export GIT_INDEX_FILE=$files/index
+    mkdir "$files/all"
+    git update-index --add --index-info < "$files/list" || stop "What is pushed can't be listed for the scan."
+    git --work-tree="$files/all" checkout-index --all || stop "What is pushed can't be written for the scan."
+    unset GIT_INDEX_FILE
+    (cd "$files/all" && kingfisher scan . --rules-path "$here/secret-rules.toml" --git-history none \
+        --no-validate --redact --no-update-check --quiet) >&2 </dev/null ||
         stop "The scan found a key or a password, or it failed."
-done <<< "$refs"
+fi
 
 # core.hooksPath turns a repository's own hook off, so it runs here.
 own=$(git rev-parse --git-common-dir)/hooks/pre-push

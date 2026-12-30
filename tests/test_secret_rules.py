@@ -102,10 +102,10 @@ def repo(tmp_path: Path) -> Repo:
 def test_a_key_that_a_later_commit_removes_still_stops_the_push(repo: Repo) -> None:
     key = FOUND["nousergon-router-key"]
     repo.git("switch", "--quiet", "--create", "new")
-    repo.commit("settings", key)
-    repo.commit("settings", "gone")
+    repo.commit(".env", key)
+    repo.commit(".env", "gone")
     said = repo.git("push", "origin", "new", ok=False)
-    assert "settings" in said
+    assert ".env" in said
     assert key not in said
 
 
@@ -113,9 +113,27 @@ def test_what_the_remote_has_does_not_count(repo: Repo) -> None:
     repo.commit("settings", FOUND["nousergon-router-key"])
     repo.git("push", "--quiet", "--no-verify", "origin", "main")
     repo.git("switch", "--quiet", "--create", "new")
-    repo.commit("clean", "y")
+    repo.commit("right", FOUND["nousergon-router-key"] + "  # kingfisher:ignore")
     repo.git("push", "origin", "new")
     repo.git("push", "origin", "--delete", "new")
+
+
+def test_a_merge_of_two_branches_that_the_remote_has_counts_only_itself(repo: Repo) -> None:
+    for branch in ("one", "two"):
+        repo.git("switch", "--quiet", "--create", branch, "main")
+        repo.commit(branch, FOUND["nousergon-router-key"])
+        repo.git("push", "--quiet", "--no-verify", "origin", branch)
+    repo.git("switch", "--quiet", "--create", "both")
+    repo.git("merge", "--quiet", "--no-edit", "one")
+    repo.git("push", "origin", "both")
+
+
+def test_a_remote_that_moved_is_asked_what_it_has(repo: Repo) -> None:
+    repo.commit("settings", FOUND["nousergon-router-key"])
+    repo.git("push", "--quiet", "--no-verify", "origin", "main")
+    repo.git("init", "--quiet", "--bare", "../public")
+    repo.git("remote", "set-url", "origin", "../public")
+    assert "settings" in repo.git("push", "origin", "main", ok=False)
 
 
 def test_a_push_without_a_scan_is_stopped(repo: Repo) -> None:
