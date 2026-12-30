@@ -11,7 +11,8 @@ The commands run where the App's credentials are, inside the operator's own work
 
 ``--config`` is the ``github_app`` file :class:`~nousergon_lib.github_app.CredentialConfig` reads. Its ``push``,
 ``open``, ``merge`` and ``review`` modes say which repositories each command may act on and with which permissions; the token is
-minted for that one repository. Each issue command likewise uses the mode of its own name, with issues write access.
+minted for that one repository. Issue commands use their own mode with issues write access, including the parent or
+blocking repository in the token when it differs.
 What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
 a review is :func:`~nousergon_lib.merge_policy.review_required`; the verdict is GitHub's own review by one of the Apps
@@ -56,6 +57,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast, get_args
 
+from nousergon_lib import github_app
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_required, reviewed_at, reviewers
@@ -238,11 +240,11 @@ def _next(link: str) -> str:
     return following[1] if following else ""
 
 
-def _pages(repo: Repository, path: str, field: str) -> Iterable[Json]:
+def _pages(repo: Repository, path: str, field: str | None = None) -> Iterable[Json]:
     path = f"/repos/{repo.full_name}/{path}"
     while path:
         page, link = repo.call("GET", path)
-        yield from _rows(_obj(page).get(field))
+        yield from _rows(_obj(page).get(field) if field else page)
         path = _next(link)
 
 
@@ -435,9 +437,45 @@ def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[s
         if len(labels) > 10:
             raise Stopped("refused", "input")
         changes["labels"] = labels
-    if not changes:
-        raise Stopped("refused", "input")
     return changes
+
+
+def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repository, int | None]:
+    config = CredentialConfig.load(args.config)
+    related = getattr(args, "by_repo", args.repo)
+    parent = None
+    if hasattr(args, "parent"):
+        match = re.fullmatch(r"([^/]+)/([A-Za-z0-9._-]+)#([1-9][0-9]{0,18})", args.parent)
+        if not match or match[1].lower() != config.owner.lower():
+            raise Stopped("refused", "input")
+        related, parent = match[2], int(match[3])
+        if related.lower() == args.repo.lower() and parent == getattr(args, "number", None):
+            raise Stopped("refused", "input")
+    if not related or "/" in related:
+        raise Stopped("refused", "input")
+    if related == args.repo:
+        token = mode_token(config, args.command, args.repo)
+    else:
+        # mode_token accepts only one repository. Check both before asking for a shared token.
+        grant = config.modes.get(args.command)
+        if grant is None:
+            raise Stopped("refused", "unknown_mode")
+        if args.repo not in grant.repositories or related not in grant.repositories:
+            raise Stopped("refused", "repo_not_allowed")
+        permissions = {str(name): str(level) for name, level in grant.permissions.items()}
+        token = github_app.installation_token(ssm_prefix=config.ssm_prefix, region=config.region, owner=config.owner,
+                                              permissions=permissions, repositories=[args.repo, related])
+    return Repository(config.owner, args.repo, token), Repository(config.owner, related, token), parent
+
+
+def _milestone(repo: Repository, title: str) -> int:
+    for row in _pages(repo, "milestones?state=open&per_page=100"):
+        if not isinstance(row.get("title"), str):
+            raise Stopped("failed", "github_answer_malformed")
+        if row["title"] == title and row.get("state", "open") == "open":
+            return _issue_id(row, "number")
+    created, _ = repo.call("POST", f"/repos/{repo.full_name}/milestones", {"title": title})
+    return _issue_id(_obj(created), "number")
 
 
 # ── in the workflow ──────────────────────────────────────────────────────────
@@ -464,24 +502,51 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "input")
     if getattr(args, "number", 1) <= 0 or getattr(args, "by", 1) <= 0:
         raise Stopped("refused", "input")
-    config = CredentialConfig.load(args.config)
-    repo = Repository(config.owner, args.repo, mode_token(config, args.command, args.repo))
+    repo, related, parent = _issue_repositories(args)
     _check_labels(repo, labels + add + remove)
     path = f"/repos/{repo.full_name}/issues"
-    if args.command == "issue-create":
-        result = repo.call("POST", path, {"title": args.title, "body": body, "labels": labels})[0]
-        number = _issue_id(_obj(result), "number")
-    else:
-        number = args.number
+    issue: Json = {}
+    number = getattr(args, "number", None)
+    if number is not None:
         issue = _issue(repo, number)
         path = f"{path}/{number}"
-        if args.command == "issue-edit":
-            repo.call("PATCH", path, _issue_changes(issue, body, add, remove))
-        elif args.command == "issue-comment":
-            repo.call("POST", f"{path}/comments", {"body": body})
+    if args.command == "issue-comment":
+        repo.call("POST", f"{path}/comments", {"body": body})
+    elif args.command == "issue-blocked-by":
+        blocking_id = _issue_id(_issue(related, args.by), "id")
+        repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+    else:
+        creating = args.command == "issue-create"
+        if creating:
+            changes: Json = {"title": args.title, "body": body, "labels": labels}
         else:
-            blocking_id = _issue_id(_issue(repo, args.by), "id")
-            repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+            changes = _issue_changes(issue, body, add, remove)
+            if parent is not None or hasattr(args, "milestone"):
+                _issue_id(issue, "id")
+            elif not changes:
+                raise Stopped("refused", "input")
+        parent_path = None
+        if parent is not None:
+            _issue_id(_issue(related, parent), "id")
+            path_to_parent = f"/repos/{related.full_name}/issues/{parent}"
+            current = issue.get("parent_issue_url")
+            if current is not None and not isinstance(current, str):
+                raise Stopped("failed", "github_answer_malformed")
+            if (current or "").lower() != (github_app.GITHUB_API + path_to_parent).lower():
+                parent_path = path_to_parent
+        if hasattr(args, "milestone"):
+            if not args.milestone.strip() and (creating or args.milestone):
+                raise Stopped("refused", "input")
+            changes["milestone"] = _milestone(repo, args.milestone) if args.milestone else None
+        if creating:
+            issue = _obj(repo.call("POST", path, changes)[0])
+            number = _issue_id(issue, "number")
+        elif changes:
+            repo.call("PATCH", path, changes)
+        if parent_path:
+            log.run.update(number=number, failed_step="parent")
+            related.call("POST", f"{parent_path}/sub_issues", {"sub_issue_id": _issue_id(issue, "id"), "replace_parent": True})
+            del log.run["failed_step"]
     log.step(args.command, number=number)
 
 
@@ -582,12 +647,16 @@ def issue_arguments(commands: _Commands) -> list[argparse.ArgumentParser]:
     creating = commands.add_parser("issue-create", help="create an issue")
     creating.add_argument("--title", required=True)
     creating.add_argument("--label", dest="labels", action="append", default=[])
-    editing = commands.add_parser("issue-edit", help="change an issue's body or labels")
+    editing = commands.add_parser("issue-edit", help="change an issue")
     editing.add_argument("--label-add", dest="labels_add", action="append", default=[])
     editing.add_argument("--label-remove", dest="labels_remove", action="append", default=[])
     commenting = commands.add_parser("issue-comment", help="comment on an issue")
-    blocking = commands.add_parser("issue-blocked-by", help="add a blocking issue in the same repository")
+    blocking = commands.add_parser("issue-blocked-by", help="add a blocking issue")
     blocking.add_argument("--by", required=True, type=int, help="blocking issue number")
+    blocking.add_argument("--by-repo", metavar="NAME", default=argparse.SUPPRESS)
+    for command in (creating, editing):
+        command.add_argument("--milestone", metavar="TITLE", default=argparse.SUPPRESS, help="empty on edit clears the milestone")
+        command.add_argument("--parent", metavar="OWNER/NAME#N", default=argparse.SUPPRESS)
     for command in (editing, commenting, blocking):
         command.add_argument("--number", required=True, type=int)
     for command in (creating, editing, commenting):

@@ -174,6 +174,11 @@ def test_a_caller_hears_how_it_ended(monkeypatch, capsys, tmp_path, answer, code
     ("issue-create", ["--title=Fix", "--label=bug", "--label=task"], {"title": "Fix", "labels": ["bug", "task"], "body": "Why."}),
     ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"],
      {"number": 7, "labels_add": ["bug"], "labels_remove": ["task"]}),
+    ("issue-create", ["--title=Fix", "--milestone=Week", "--parent=acme/plans#8"],
+     {"title": "Fix", "body": "Why.", "labels": [], "milestone": "Week", "parent": "acme/plans#8"}),
+    ("issue-edit", ["--number=7", "--milestone=", "--parent=acme/plans#8"],
+     {"number": 7, "labels_add": [], "labels_remove": [], "milestone": "", "parent": "acme/plans#8"}),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=plans"], {"number": 7, "by": 8, "by_repo": "plans"}),
     ("issue-comment", ["--number=7"], {"number": 7, "body": "Why."}),
     ("issue-blocked-by", ["--number=7", "--by=8"], {"number": 7, "by": 8}),
 ])

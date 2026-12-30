@@ -103,21 +103,23 @@ class Review(BaseModel):
     body: str
 
 
-class IssueCreate(BaseModel):
+class _IssueFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["issue-create"]
     repo: str
+    milestone: str | None = None
+    parent: str | None = None
+
+
+class IssueCreate(_IssueFields):
+    action: Literal["issue-create"]
     title: str
     body: str
     labels: list[str] = Field(default_factory=list)
 
 
-class IssueEdit(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class IssueEdit(_IssueFields):
     action: Literal["issue-edit"]
-    repo: str
     number: int
     body: str | None = None
     labels_add: list[str] = Field(default_factory=list)
@@ -140,6 +142,7 @@ class IssueBlockedBy(BaseModel):
     repo: str
     number: int
     by: int
+    by_repo: str | None = None
 
 
 Issue = IssueCreate | IssueEdit | IssueComment | IssueBlockedBy
@@ -203,6 +206,11 @@ def handler(event: Json, context: _Context) -> Json:
         if isinstance(asked, Issue):
             if not isinstance(asked, IssueCreate):
                 argv += [f"--number={asked.number}"]
+            if isinstance(asked, IssueCreate | IssueEdit):
+                if asked.milestone is not None:
+                    argv += [f"--milestone={asked.milestone}"]
+                if asked.parent is not None:
+                    argv += [f"--parent={asked.parent}"]
             if isinstance(asked, IssueCreate):
                 argv += [f"--title={asked.title}", *(f"--label={label}" for label in asked.labels)]
             elif isinstance(asked, IssueEdit):
@@ -210,6 +218,8 @@ def handler(event: Json, context: _Context) -> Json:
                 argv.extend(f"--label-remove={label}" for label in asked.labels_remove)
             elif isinstance(asked, IssueBlockedBy):
                 argv += [f"--by={asked.by}"]
+                if asked.by_repo is not None:
+                    argv += [f"--by-repo={asked.by_repo}"]
         elif isinstance(asked, Push):
             bundle = Path(folder, "commits.bundle")
             _ = bundle.write_bytes(asked.bundle)

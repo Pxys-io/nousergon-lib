@@ -27,7 +27,7 @@ github_app:
     open: {permissions: {pull_requests: write}, repositories: [app]}
     merge: {permissions: {contents: write}, repositories: [app]}
     review: {permissions: {pull_requests: write}, repositories: [app]}
-    issue-create: &issues {permissions: {issues: write}, repositories: [app]}
+    issue-create: &issues {permissions: {issues: write}, repositories: [app, plans, spare]}
     issue-edit: *issues
     issue-comment: *issues
     issue-blocked-by: *issues
@@ -585,18 +585,41 @@ def issue(tmp_path, monkeypatch, capsys):
     config = tmp_path / "app.yaml"
     config.write_text(APP)
     github = GitHub("")
-    github.posted = {"number": 7}
-    monkeypatch.setattr(agent_pr, "api_json", github)
+    github.posted = {"number": 7, "id": 70}
+
+    def api(method, path, token, body=None):
+        if path == f"{MILESTONES}?state=open&per_page=100":
+            return [{"title": "week", "number": 1}], f'<{MILESTONES}?page=2>; rel="next"'
+        if path == f"{MILESTONES}?page=2":
+            return [{"title": "Week", "number": 2}], ""
+        if path == f"{ISSUES}/6":
+            return {"id": None}, ""
+        if path == "/repos/acme/plans/issues/8":
+            return {"id": 800}, ""
+        result = github(method, path, token, body)
+        if path == MILESTONES:
+            return {"number": 3}, ""
+        if path == f"{ISSUES}/8/sub_issues":
+            raise urllib.error.HTTPError(path, 422, "private", {}, io.BytesIO())
+        if path == f"{ISSUES}/7" and method == "GET":
+            return {**result[0], "parent_issue_url": f"https://api.github.com{ISSUES}/8"}, ""
+        return result
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
 
     def mint(**kwargs):
-        assert kwargs["repositories"] == ["app"]
+        assert kwargs["repositories"] == expected
         assert kwargs["permissions"] == {"issues": "write"}
         return "secret-token"
 
     monkeypatch.setattr(github_app, "installation_token", mint)
     monkeypatch.setenv("GITHUB_ACTOR", "lead")
 
-    def run(command, *options, body=None, repo="app"):
+    expected = ["app"]
+
+    def run(command, *options, body=None, repo="app", cross=False):
+        if cross:
+            expected.append("plans")
         args = [command, f"--config={config}", f"--repo={repo}", *options]
         if body is not None:
             (tmp_path / "body.md").write_text(body)
@@ -611,6 +634,7 @@ def issue(tmp_path, monkeypatch, capsys):
 
 
 ISSUES = "/repos/acme/app/issues"
+MILESTONES = "/repos/acme/app/milestones"
 
 
 @pytest.mark.parametrize(("command", "options", "body", "write"), [
@@ -619,6 +643,8 @@ ISSUES = "/repos/acme/app/issues"
     ("issue-edit", ["--number=7", "--label-add=bug", "--label-remove=task"], BODY,
      ("PATCH", f"{ISSUES}/7", {"body": BODY, "labels": ["keep", "bug"]})),
     ("issue-edit", ["--number=7", "--label-remove=task"], None, ("PATCH", f"{ISSUES}/7", {"labels": ["keep"]})),
+    ("issue-edit", ["--number=7", "--milestone="], None, ("PATCH", f"{ISSUES}/7", {"milestone": None})),
+    ("issue-edit", ["--number=7", "--milestone=Week"], None, ("PATCH", f"{ISSUES}/7", {"milestone": 2})),
     ("issue-edit", ["--number=7"], "", ("PATCH", f"{ISSUES}/7", {"body": ""})),
     ("issue-comment", ["--number=7"], BODY, ("POST", f"{ISSUES}/7/comments", {"body": BODY})),
     ("issue-blocked-by", ["--number=7", "--by=8"], None, ("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 80})),
@@ -630,6 +656,13 @@ def test_one_issue_change_is_one_write_and_one_record(issue, command, options, b
 
 
 @pytest.mark.parametrize(("command", "options", "body", "reason"), [
+    ("issue-create", ["--title=Fix", "--milestone=New", "--parent=acme/other#8"], BODY, "repo_not_allowed"),
+    ("issue-create", ["--title=Fix", "--milestone=New", "--parent=acme/app#9"], BODY, "not_an_issue"),
+    ("issue-create", ["--title=Fix", "--parent=elsewhere/app#8"], BODY, "input"),
+    ("issue-create", ["--title=Fix", "--parent=acme/app#0"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--parent=acme/app#7"], None, "input"),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=other"], None, "repo_not_allowed"),
+    ("issue-blocked-by", ["--number=7", "--by=8", "--by-repo=elsewhere/app"], None, "input"),
     ("issue-create", ["--title=Fix", "--label=missing"], BODY, "unknown_label"),
     ("issue-edit", ["--number=7", "--label-add=missing"], BODY, "unknown_label"),
     ("issue-edit", ["--number=7", "--label-remove=missing"], BODY, "unknown_label"),
@@ -648,4 +681,48 @@ def test_issue_refusal_precedes_every_write(issue, command, options, body, reaso
 def test_an_issue_outside_the_modes_repositories_is_refused(issue):
     result, writes = issue("issue-comment", "--number=7", body=BODY, repo="other")
     assert (result["outcome"], result["reason"]) == ("refused", "repo_not_allowed")
+    assert not writes
+
+
+@pytest.mark.parametrize(("title", "number"), [("Week", 2), ("Next", 3)])
+def test_issue_create_reuses_only_the_exact_milestone_across_pages(issue, title, number):
+    result, writes = issue("issue-create", "--title=Fix", f"--milestone={title}", body=BODY)
+    assert result["outcome"] == "ok"
+    expected = [] if title == "Week" else [("POST", MILESTONES, {"title": title})]
+    assert writes == [*expected, ("POST", ISSUES, {"title": "Fix", "body": BODY, "labels": [], "milestone": number})]
+
+
+@pytest.mark.parametrize("creating", [True, False])
+def test_issue_parent_uses_only_the_two_repositories_and_the_child_id(issue, creating):
+    if creating:
+        result, writes = issue("issue-create", "--title=Fix", "--parent=acme/plans#8", body=BODY, cross=True)
+    else:
+        result, writes = issue("issue-edit", "--number=7", "--parent=acme/plans#8", cross=True)
+    assert result["outcome"] == "ok"
+    assert len(writes) == (2 if creating else 1)
+    assert writes[-1] == ("POST", "/repos/acme/plans/issues/8/sub_issues", {"sub_issue_id": 70, "replace_parent": True})
+
+
+def test_issue_edit_leaves_the_same_parent_alone(issue):
+    result, writes = issue("issue-edit", "--number=7", "--parent=acme/app#8")
+    assert result["outcome"] == "ok"
+    assert not writes
+
+
+def test_issue_create_reports_the_new_number_when_parent_link_fails(issue):
+    result, writes = issue("issue-create", "--title=Fix", "--parent=acme/app#8", body=BODY)
+    assert len(writes) == 2
+    assert (result["number"], result["failed_step"], result["reason"]) == (7, "parent", "github_http_422")
+    assert "private" not in json.dumps(result)
+
+
+def test_issue_blocker_id_comes_from_the_named_repository(issue):
+    result, writes = issue("issue-blocked-by", "--number=7", "--by=8", "--by-repo=plans", cross=True)
+    assert result["outcome"] == "ok"
+    assert writes == [("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 800})]
+
+
+def test_issue_edit_does_not_create_a_milestone_for_a_malformed_issue(issue):
+    result, writes = issue("issue-edit", "--number=6", "--milestone=New")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
     assert not writes
