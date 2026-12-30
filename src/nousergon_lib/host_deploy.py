@@ -687,8 +687,13 @@ def reported_release(stdout: str) -> str | None:
 def refuse_two_sources(folder: Path, block: Deploy) -> None:
     static = (folder / "units").is_dir()
     rendered = block.render is not None
-    if static and rendered or not (static or rendered or block.deploy_unit):
-        raise Refused("a deploy section takes exactly one unit source: units/ or render")
+    if static and rendered:
+        raise Refused(
+            "units/ and render cannot be combined. Please remove one. "
+            "deploy_unit is optional and can accompany either."
+        )
+    if not (static or rendered or block.deploy_unit):
+        raise Refused("a deploy section must provide units/, render, or deploy_unit")
 
 
 def static_units(folder: Path, block: Deploy, directory: Path) -> None:
