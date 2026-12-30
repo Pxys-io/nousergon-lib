@@ -1795,33 +1795,3 @@ def test_an_installer_waiting_for_a_release_cannot_use_another_products_build(
     _product_lists(repository, {"products.yaml": "a/b"})
     assert repository.check() == 1
     assert capsys.readouterr().err.strip() == "products.yaml: installer a/b: no release was built for it"
-
-
-def test_the_record_dates_the_running_pin_even_after_rollback(
-    on_host: Host, tmp_path: Path, aws: Aws  # noqa: F811
-) -> None:
-    host = on_host
-    host.block["package"] = "sample"
-    argv = ["--config", str(host.write(tmp_path / "bootstrap")), "deploy"]
-    assert host_deploy.main(argv) == 0
-    first = json.loads(aws.bodies[-1])
-    assert first["release"] == {"package": "sample", "version": "1.0"}
-    assert host_deploy.main(argv) == 0
-    assert json.loads(aws.bodies[-1])["live_since"] == first["live_since"]
-
-    host.tree = "b" * 40
-    host.block["release"]["version"] = "2.0"
-    assert host_deploy.main(argv) == 0
-    assert json.loads(aws.bodies[-1])["release"]["version"] == "2.0"
-    host.tree = "c" * 40
-    host.block["release"]["version"] = "3.0"
-    host.failing = f"{host.tree}/config/probe"
-    assert host_deploy.main(argv) == 1
-    restored = json.loads(aws.bodies[-1])
-    assert restored["release"] == {"package": "sample", "version": "2.0"}
-    assert restored["live_since"] > json.loads(aws.bodies[-2])["live_since"]
-
-    host.not_ready = True
-    assert host_deploy.main(argv) == 1
-    failed = json.loads(aws.bodies[-1])
-    assert "release" not in failed and "live_since" not in failed

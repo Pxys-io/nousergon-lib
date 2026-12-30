@@ -99,7 +99,6 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, suppress
 from dataclasses import replace
-from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
 from threading import Lock
@@ -119,7 +118,7 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nousergon_lib import component_registry, fleet_check_result, host_files, host_release
+from nousergon_lib import component_registry, host_files, host_release
 from nousergon_lib.artifact_freshness import registry_problems
 from nousergon_lib.github_app import CredentialConfig, GitHubAppTokenError, build_app_jwt
 from nousergon_lib.host_release import (
@@ -747,21 +746,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
     if name == "deploy":
         release, started = spec(block, candidate=candidate), time.time()
         deployer = host_release.Deployer(release)
-
-        def emit(fields: host_release.DeployResult) -> str | None:
-            envelope = fleet_check_result.build(**fields)
-            # Activation and rollback both replace the link. An unchanged run leaves its mtime alone.
-            link = block.root / "current"
-            with suppress(Exception):  # an unreadable release must still publish the deploy failure
-                current = host_release.linked(link)
-                if current and not host_release.Activation.read(block.root):
-                    pin = deployer.pin(current)
-                    if pin.package and pin.version and not pin.staged and (fields["status"] == "ok" or deployer.live(current)):
-                        since = datetime.fromtimestamp(link.lstat().st_mtime, timezone.utc)
-                        envelope.update(release={"package": pin.package, "version": pin.version}, live_since=since.isoformat())
-            return fleet_check_result.emit(envelope)
-
-        store = _print_result if candidate else host_release.publisher(release, deployer.findings, emit=emit)
+        store = _print_result if candidate else host_release.publisher(release, deployer.findings)
 
         def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
             deploy_idle.forget(block.root)

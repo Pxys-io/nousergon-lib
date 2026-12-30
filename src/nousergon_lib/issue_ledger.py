@@ -60,15 +60,10 @@ reader can show an item's whole path from its rows: the states it went through, 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
-**When a merge runs.** ``live.json`` lists 45 days of merges for the packages named by ``deploys``. Each row
-lists the products running that package and keeps GitHub's compare answers by version. A missing or stale deploy
-makes the books ask for attention and marks the product unknown, keeping any time already seen.
-
-**Open reviews.** With ``reviews`` in the settings, ``reviews.json`` lists the covered pull requests still waiting
-for the configured reviewer, oldest request first. Every run reads the full list for the configured label. The plan
-shows the oldest open request naming each item, without changing its state, and the check reports requests older than
-``hours``. Like ``merged.json``, this is a snapshot, not another ledger table: GitHub keeps the history. GitHub's
-scheduled reminders post to chat and don't know which change asks for a review.
+**Open reviews.** ``reviews.key`` names the reviewer's record in the check's bucket. Each issue in ``reviewing``
+without an end counts from ``taken``. The check reports waits longer than ``reviews.hours``. The snapshot in
+``reviews.json`` lists all waits oldest first. Pull requests already read for the ledger supply titles and links
+to the items they name in the plan.
 
 **Each day's share.** With ``share`` in the settings, ``share.json``, next to it, has one row for each of the last 14
 days in the configured time zone, newest first, with the day, how many pull requests of the organization were merged
@@ -80,9 +75,9 @@ one ended, an item disagrees with GitHub, or a claim record cannot be read or is
 record does not change the state of an issue that only it holds. The other measurements carry the day's figures. A run
 that can't read everything fails and writes nothing.
 
-It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata, plus contents for deploy
-comparisons) and, with ``--publish``, ``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would
-and only prints the counts and the tables. It calls no model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
+It reads ``GITHUB_TOKEN`` (read access to issues, pull requests and metadata) and, with ``--publish``,
+``DATABASE_URL``. Without ``--publish`` it reads GitHub as a first run would and only prints the counts and the tables. It calls
+no model and writes nothing on GitHub. Needs the ``[postgres]`` extra.
 """
 
 from __future__ import annotations
@@ -105,18 +100,14 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
-from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]
-from krepis.rehearsal import namespaced_key, rehearsal_token
-from pydantic import AliasChoices, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
-from nousergon_lib.fleet_check_result import CHECKS_PREFIX, key_for
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
-from nousergon_lib.host_release import GITHUB_RELEASE_TAG_TEMPLATE
 from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
-from nousergon_lib.review_request import pages, review_request
-from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.review_request import Sha
+from nousergon_lib.run_check import CLOCK_SKEW, Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
 if TYPE_CHECKING:
@@ -261,12 +252,11 @@ class Share(BaseModel):
 
 
 class Reviews(BaseModel):
-    """The label that asks for a review, whose answer counts, and how long to wait."""
+    """The reviewer's record in the check's bucket and how long to wait."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    label: str = Field(min_length=1)
-    reviewer: str = Field(min_length=1)
+    key: str = Field(min_length=1)
     hours: float = Field(gt=0, allow_inf_nan=False, strict=True)
 
 
@@ -301,18 +291,9 @@ class Settings(BaseModel):
     claims: tuple[str, ...] = ()
     #: Records in the check's bucket of issues that a program has taken, each with the owner to show and its key.
     claim_records: tuple[ClaimRecord, ...] = ()
-    #: Host deploy check ids, each <product>_deploy.
-    deploys: tuple[str, ...] = ()
     #: The author whose share of each day's merged pull requests is written, and what is left out of it.
     share: Share | None = None
     reviews: Reviews | None = None
-
-    @field_validator("deploys")
-    @classmethod
-    def _deploys(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if len(set(value)) != len(value) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*_deploy", key) for key in value):
-            raise ValueError("expected distinct host deploy check ids")
-        return value
 
     @field_validator("claim_records", mode="before")
     @classmethod
@@ -722,10 +703,6 @@ def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | No
     return made
 
 
-class _SearchLimit(ValueError):
-    """A search exceeds GitHub's 1,000-result window."""
-
-
 class GitHub:
     """The reads of one run. Any failure but a missing issue raises, which ends the run before it writes."""
 
@@ -758,8 +735,7 @@ class GitHub:
             path = following[1] if following else ""
         # A search gives at most 1,000 results, and says so only by its count.
         if isinstance(total, int) and given < total:
-            error = _SearchLimit if total > 1000 else ValueError
-            raise error(f"GitHub's search gave {given} of its {total} results")
+            raise ValueError(f"GitHub's search gave {given} of its {total} results")
 
     def count(self, query: str) -> int:
         """How many items a search finds, in one request that asks for no items."""
@@ -1126,66 +1102,38 @@ def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
     return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
 
 
-class OpenReview(NamedTuple):
-    pull: Thing
-    commit: str
+@dataclass(frozen=True)
+class ReviewWait:
+    key: Key
     asked: datetime
+    commit: str | None
+    pull: Thing | None = None
 
     @property
     def name(self) -> str:
-        key = self.pull.key
-        return f"{key.repo}#{key.number}"
+        return f"{self.key.repo}#{self.key.number}"
 
     def hours(self, now: datetime) -> float:
         return max(0.0, (now - self.asked).total_seconds() / 3600)
 
     def row(self, now: datetime) -> dict[str, object]:
-        return {"table": "review", "pull": self.name, "title": self.pull.title, "url": self.pull.url,
+        return {"table": "review", "pull": self.name, "title": self.pull.title if self.pull else None,
+                "url": self.pull.url if self.pull else f"https://github.com/{self.key.repo}/pull/{self.key.number}",
                 "commit": self.commit, "asked": self.asked.isoformat(), "hours": round(self.hours(now), 1),
-                "items": [str(item) for item in sorted(self.pull.names)]}
+                "items": [str(item) for item in sorted(self.pull.names)] if self.pull else []}
 
 
-def read_reviews(github: GitHub, repos: Sequence[str], spec: Reviews) -> list[OpenReview]:
-    """Read open requests independently of the ledger's incremental reads."""
-    label = urllib.parse.quote(spec.label, safe="")
-
-    def read(repo: str) -> list[OpenReview]:
-        seen: set[int] = set()
-        found: list[OpenReview] = []
-        for item in pages(github.get, f"/repos/{repo}/issues?state=open&labels={label}"):
-            number, url = item.get("number"), item.get("html_url")
-            if type(number) is not int or number <= 0 or not isinstance(url, str):
-                raise TypeError("GitHub listed an item without its number or URL")
-            if "pull_request" not in item and url.endswith(f"/issues/{number}"):
-                continue
-            if (not _json(item.get("pull_request")) or not url.endswith(f"/pull/{number}")
-                    or not isinstance(item["body"], (str, type(None))) or not isinstance(item["title"], str)):
-                raise TypeError("GitHub listed a pull request without its details")
-            pull = thing(item)
-            if pull.key.repo != repo.lower():
-                raise ValueError("GitHub listed a pull request in the wrong repository")
-            if number not in seen:
-                seen.add(number)
-                request = review_request(github.get, repo, number, spec.label, spec.reviewer)
-                if request is not None and request.verdict is None:
-                    found.append(OpenReview(pull, request.commit, request.asked.astimezone(timezone.utc)))
-        return found
-
-    with ThreadPoolExecutor(READERS) as pool:
-        return sorted((one for group in pool.map(read, repos) for one in group), key=lambda one: (one.asked, one.pull.key))
-
-
-def review_figures(reviews: Sequence[OpenReview], spec: Reviews, now: datetime, observed_at: datetime) -> list[Measurement]:
+def review_figures(reviews: Sequence[ReviewWait], spec: Reviews, now: datetime, observed_at: datetime) -> list[Measurement]:
     oldest = round(reviews[0].hours(now), 1) if reviews else 0.0
     late = [one.name for one in reviews if one.hours(now) > spec.hours]
     detail = (f"waited more than {spec.hours:g} hours for a review: {', '.join(late[:NAMED])}"
               + (f" and {len(late) - NAMED} more" if len(late) > NAMED else ""))
     count_key, oldest_key = REVIEW_KEYS
     return [Measurement(key=count_key, state="ok", detail=str(len(reviews)), value=len(reviews),
-                        observed_at=observed_at, max_age=MAX_AGE, final_at=now),
+                        observed_at=observed_at, max_age=MAX_AGE, final_at=min(now, observed_at)),
             Measurement(key=oldest_key, state="attention" if late else "ok",
                         detail=detail if late else f"longest wait {oldest:g} hours", value=oldest,
-                        observed_at=observed_at, max_age=MAX_AGE, final_at=now)]
+                        observed_at=observed_at, max_age=MAX_AGE, final_at=min(now, observed_at))]
 
 
 def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
@@ -1242,11 +1190,13 @@ def blockers(github: GitHub, tracks: Iterable[tuple[Thing, Sequence[Thing]]],
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
          now: datetime, ranks: Mapping[int, int] | None = None,
          blocked: Mapping[Key, list[dict[str, object]]] | None = None,
-         reviews: Sequence[OpenReview] | None = None) -> list[dict[str, object]]:
+         reviews: Sequence[ReviewWait] | None = None) -> list[dict[str, object]]:
     """The rows of the console's plan page, which reads them by name. ``rank`` is null when unlisted or unknown."""
     places = {row.key: row for row in rows.values()}
-    oldest: dict[Key, OpenReview] = {}
+    oldest: dict[Key, ReviewWait] = {}
     for review in reviews or ():
+        if review.pull is None:
+            continue
         for key in review.pull.names:
             _ = oldest.setdefault(key, review)
     made: list[dict[str, object]] = []
@@ -1265,7 +1215,7 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
                                 else (DROPPED, None) if item.not_planned else (WAITING, "proof: it was closed without the ledger"))
             review = oldest.get(item.key)
             review_fields = {} if reviews is None else {"review_since": review.asked.isoformat() if review else None,
-                                                        "review_url": review.pull.url if review else None}
+                                                        "review_url": review.pull.url if review and review.pull else None}
             made.append({
                 "table": "item", "track": str(track.key), "item": str(item.key), "title": item.title, "url": item.url,
                 "order": order, "state": state, "waits_for": waits_for, "blocked_by": (blocked or {}).get(item.key, []),
@@ -1362,29 +1312,60 @@ def _record_key(item: object) -> Key | None:
     return Key(repo.lower(), int(number))
 
 
-def _record_claims(payload: Json, record: ClaimRecord, now: datetime) -> tuple[list[Claim], bool]:
-    """The claims in one record, and whether its ``ran_at`` is stale."""
+def _record_rows(s3: _RecordS3, bucket: str, path: str) -> tuple[datetime, list[Json]]:
+    body = s3.get_object(Bucket=bucket, Key=path)["Body"].read()
+    payload = _json(json.loads(body))
     ran_at = _time(payload.get("ran_at"))
     if ran_at is None or ran_at.tzinfo is None:
         raise ValueError("record has no readable ran_at")
     rows = payload.get("rows")
     if not isinstance(rows, list):
         raise ValueError("record has no rows list")
-    found: list[Claim] = []
-    for value in cast("list[object]", rows):
-        row = _json(value)
-        if row.get("table") != "issue":
+    return ran_at, [_json(value) for value in cast("list[object]", rows)]
+
+
+def _record_item(row: Json) -> tuple[Key, datetime, datetime | None]:
+    key = _record_key(row.get("item"))
+    taken = _time(row.get("taken"))
+    if key is None or taken is None or taken.tzinfo is None:
+        raise ValueError("issue row has no readable item or taken")
+    ended_value = row.get("ended")
+    ended = _time(ended_value) if ended_value is not None else None
+    if ended_value is not None and (ended is None or ended.tzinfo is None):
+        raise ValueError("issue row has an unreadable ended")
+    return key, taken, ended
+
+
+_REVIEW_COMMIT = TypeAdapter(Sha | None)
+
+
+def review_waits(bucket: str, spec: Reviews, now: datetime) -> tuple[datetime, list[ReviewWait]]:
+    s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
+    ran_at, rows = _record_rows(s3, bucket, spec.key)
+    if not -CLOCK_SKEW <= now - ran_at <= MAX_AGE:
+        raise ValueError("review record is not current")
+    waits: list[ReviewWait] = []
+    for row in rows:
+        table = row.get("table")
+        if not isinstance(table, str) or not table or table != table.strip():
+            raise ValueError("review record has no readable table")
+        if table != "issue":
             continue
-        key = _record_key(row.get("item"))
-        taken = _time(row.get("taken"))
-        if key is None or taken is None or taken.tzinfo is None:
-            raise ValueError("issue row has no readable item or taken")
-        ended_value = row.get("ended")
-        ended = _time(ended_value) if ended_value is not None else None
-        if ended_value is not None and (ended is None or ended.tzinfo is None):
-            raise ValueError("issue row has an unreadable ended")
-        found.append(Claim(key, record.owner, taken, ended))
-    return found, now - ran_at > MAX_AGE
+        stage = row.get("stage")
+        if not isinstance(stage, str) or not stage or stage != stage.strip():
+            raise ValueError("review record has no stage")
+        if stage != "reviewing":
+            continue
+        key, taken, ended = _record_item(row)
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", key.repo) or key.number < 1 or taken > ran_at + CLOCK_SKEW:
+            raise ValueError("invalid review item or start")
+        if ended is not None:
+            if not taken <= ended <= ran_at + CLOCK_SKEW:
+                raise ValueError("invalid review end")
+            continue
+        commit = _REVIEW_COMMIT.validate_python(row.get("commit"))
+        waits.append(ReviewWait(key, taken.astimezone(timezone.utc), commit))
+    return ran_at, sorted(waits, key=lambda one: (one.asked, one.key))
 
 
 def read_claim_records(bucket: str, settings: Settings, now: datetime,
@@ -1402,13 +1383,14 @@ def read_claim_records(bucket: str, settings: Settings, now: datetime,
         try:
             if s3 is None:
                 s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
-            body = s3.get_object(Bucket=bucket, Key=record.key)["Body"].read()
-            found, stale = _record_claims(_json(json.loads(body)), record, now)
+            ran_at, rows = _record_rows(s3, bucket, record.key)
+            issues = (row for row in rows if row.get("table") == "issue")
+            found = [Claim(key, record.owner, taken, ended) for key, taken, ended in map(_record_item, issues)]
         except Exception:  # noqa: BLE001 - one bad record must not stop the run
             failures.append(f"claim record {record.owner} ({record.key}) cannot be read")
             failed.setdefault(record.owner, set())
             continue
-        if stale:
+        if now - ran_at > MAX_AGE:
             failures.append(f"claim record {record.owner} ({record.key}) is more than an hour old")
             failed.setdefault(record.owner, set()).update(one.key for one in found if one.ended is None)
         else:
@@ -1417,144 +1399,6 @@ def read_claim_records(bucket: str, settings: Settings, now: datetime,
                 if one.ended is None or (
                     (last_run is None or one.ended > last_run) and one.key not in ended_closed))
     return claims, failures, failed
-
-
-class _Release(BaseModel):
-    package: str = Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
-    version: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$")
-
-
-class _DeployRecord(BaseModel):
-    check_id: str
-    ran_at: AwareDatetime
-    cadence_minutes: int = Field(gt=0)
-    release: _Release
-    live_since: AwareDatetime
-
-
-class _Product(BaseModel):
-    product: str
-    version: str
-    live_since: AwareDatetime | None
-    unknown: bool = False
-
-
-class _Live(BaseModel):
-    repo: str
-    pull: int
-    merge_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    merged_at: AwareDatetime
-    issues: list[str]
-    products: list[_Product]
-    compared: dict[str, bool]
-
-
-class _Snapshot(BaseModel):
-    generated_utc: AwareDatetime
-    rows: list[_Live]
-
-
-def _deploys(read: Callable[[str], bytes], settings: Settings, now: datetime,
-             previous: Sequence[_Live]) -> tuple[dict[str, list[_Product]], list[str]]:
-    repos: dict[str, list[_Product]] = {}
-    problems: list[str] = []
-    known = {one.product: (row.repo, one.version) for row in previous for one in row.products}
-    for check in settings.deploys:
-        product = check.removesuffix("_deploy")
-        since: datetime | None = None
-        try:
-            record = _DeployRecord.model_validate_json(read(key_for(check)), strict=True)
-            if record.check_id != check or not record.live_since <= record.ran_at <= now:
-                raise ValueError("inconsistent deploy record")
-            repo = f"{settings.org}/{record.release.package}".lower()
-            version = record.release.version
-            if now - record.ran_at > timedelta(minutes=record.cadence_minutes):
-                problems.append(f"deploy record {check} is stale")
-            else:
-                since = record.live_since
-        except Exception:  # noqa: BLE001 - retain the last known mapping when a record is lost
-            problems.append(f"deploy record {check} cannot be read")
-            if product not in known:
-                continue
-            repo, version = known[product]
-        repos.setdefault(repo, []).append(_Product(product=product, version=version, live_since=since, unknown=since is None))
-    return repos, problems
-
-
-def _merges(github: GitHub, repo: str, start: datetime, end: datetime) -> list[Json]:
-    """Split busy repositories by merge time before making any comparisons."""
-    query = urllib.parse.quote(f"repo:{repo} is:pr merged:{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}")
-    try:
-        return list(github.pages(f"/search/issues?q={query}&sort=created&per_page=100"))
-    except _SearchLimit:
-        if start >= end:
-            raise
-        middle = (start + (end - start) / 2).replace(microsecond=0)
-        return _merges(github, repo, start, middle) + _merges(github, repo, middle + timedelta(seconds=1), end)
-
-
-def _contains(github: GitHub, repo: str, sha: str, version: str) -> bool:
-    tag = urllib.parse.quote(GITHUB_RELEASE_TAG_TEMPLATE.format(version=version), safe="")
-    answer, _ = github.get(f"/repos/{repo}/compare/{sha}...{tag}")
-    status = _json(answer).get("status")
-    if status not in ("ahead", "identical", "behind", "diverged"):
-        raise ValueError("GitHub did not answer the comparison")
-    return status in ("ahead", "identical")
-
-
-def live(github: GitHub, settings: Settings, check_id: str, bucket: str, now: datetime,
-         publish: bool) -> list[str]:
-    """Keep the first activation in each uninterrupted run of tags containing the merge."""
-    s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
-
-    def read(key: str) -> bytes:
-        return s3.get_object(Bucket=bucket, Key=namespaced_key(key, rehearsal_token()))["Body"].read()
-
-    try:
-        snapshot = _Snapshot.model_validate_json(read(f"{CHECKS_PREFIX}{check_id}/live.json"), strict=True)
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] != "NoSuchKey":
-            raise
-        snapshot = _Snapshot(generated_utc=now, rows=[])
-    if snapshot.generated_utc > now:
-        raise ValueError("a newer live snapshot already exists")
-    previous = {Key(row.repo, row.pull): row for row in snapshot.rows}
-    repos, problems = _deploys(read, settings, now, snapshot.rows)
-    answers = {(row.repo, row.merge_sha): row.compared for row in snapshot.rows}
-    rows: dict[Key, _Live] = {}
-    since = now - timedelta(days=45)
-    for repo, products in repos.items():
-        for item in _merges(github, repo, since.replace(microsecond=0), now.replace(microsecond=0)):
-            one = thing(item)
-            at = _time(_json(item["pull_request"])["merged_at"])
-            if one.key.repo != repo or at is None:
-                raise ValueError("GitHub returned an unexpected merge")
-            if at < since or one.key in rows:
-                continue
-            prior = previous.get(one.key)
-            if prior and prior.merged_at == at:
-                sha = prior.merge_sha
-            else:
-                detail, _ = github.get(f"/repos/{repo}/pulls/{one.key.number}")
-                sha = cast("str", _json(detail)["merge_commit_sha"])
-                prior = None
-            row = _Live(repo=repo, pull=one.key.number, merge_sha=sha, merged_at=at,
-                        issues=sorted(map(str, one.closes)), products=[], compared={})
-            row.compared = answers.setdefault((repo, sha), {})
-            times = {p.product: p.live_since for p in prior.products} if prior else {}
-            for product in products:
-                version, started = product.version, times.get(product.product)
-                if not product.unknown:
-                    if version not in row.compared:
-                        row.compared[version] = _contains(github, repo, sha, version)
-                    started = (started or product.live_since) if row.compared[version] else None
-                row.products.append(product.model_copy(update={"live_since": started}))
-            rows[one.key] = row
-    if any(row.repo in repos and row.merged_at >= since and key not in rows for key, row in previous.items()):
-        raise ValueError("GitHub's search lost a previously merged pull request")
-    ordered = sorted(rows.values(), key=lambda row: row.merged_at, reverse=True)
-    store_rows(check_id, [row.model_dump(mode="json") for row in ordered], bucket=bucket, now=now, publish=publish, name="live")
-    return problems
 
 
 def figures(rows: Mapping[str, Row], now: datetime) -> dict[str, float]:
@@ -1577,8 +1421,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     github = GitHub(token)
     spec = settings.reviews
     # Fail an incomplete review read before even preparing the database.
-    reviews = read_reviews(github, covered, spec) if spec is not None else None
-    reviewed_at = datetime.now(timezone.utc) if spec is not None else now
+    reviewed_at, reviews = review_waits(bucket, spec, now) if spec is not None else (now, None)
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
     since, opened, claims, last_run = None, now, [], None
@@ -1600,23 +1443,21 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     for owner in record_failed:
         frozen.update(row.key for row in rows.values() if row.owner == owner and row.state == IN_PROGRESS)
     claims = [*claims, *record_claims]
-    # Read issue histories outside the transaction, which takes minutes on the first run.
+    # The database is not connected while GitHub is read, which takes minutes on the first run.
     with ThreadPoolExecutor(READERS) as pool:
         reading, made = work_out(github, covered, rows, since, opened, claims, settings, now, pool, frozen=frozen,
                                  archived=archived)
         tracks = read_tracks(github, settings, now, pool)
         week = cycle(github, settings, pool)
         blocked = blockers(github, tracks, pool)
+    if reviews is not None:
+        reviews = [replace(one, pull=reading.things.get(one.key)) for one in reviews]
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
     shares = share(github, settings, now) if settings.share is not None else None
     broken: list[str] = []
     if connect:
         with closing(connect()) as conn, conn, conn.cursor() as cursor:
-            if settings.deploys:
-                # Serialize the snapshot read through publication, including the first pass.
-                cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{check_id}/live",))
-                record_problems.extend(live(github, settings, check_id, bucket, now, publish))
             write(cursor, made, run_id, now)
             rows = current(cursor)
             cursor.execute(BROKEN)
@@ -1628,8 +1469,6 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     else:
         rows = {move.row.item: move.row for move in made}
         steps = []
-        if settings.deploys:
-            record_problems.extend(live(github, settings, check_id, bucket, now, publish))
     wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
@@ -1640,8 +1479,6 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                       "wrong": wrong}), flush=True)
     store_rows(check_id, plan(tracks, rows, settings, now, ranks, blocked, reviews), bucket=bucket, now=now, publish=publish)
     store_rows(check_id, landed, bucket=bucket, now=now, publish=publish, name="merged")
-    if not settings.deploys:
-        store_rows(check_id, [], bucket=bucket, now=now, publish=publish, name="live")
     if reviews is not None:
         store_rows(check_id, [one.row(now) for one in reviews], bucket=bucket, now=now, publish=publish, name="reviews")
     if settings.cycle_prefix:

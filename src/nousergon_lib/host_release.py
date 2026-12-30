@@ -513,24 +513,13 @@ class Finding(TypedDict, total=False):
     since: str
 
 
-class DeployResult(TypedDict):
-    check_id: str
-    label: str
-    status: str
-    summary: str
-    cadence_minutes: int
-    findings: list[dict[str, object]]
-
-
-def publisher(
-    spec: ReleaseSpec, findings: Sequence[Finding] = (), *, emit: Callable[[DeployResult], str | None] | None = None
-) -> Publish:
+def publisher(spec: ReleaseSpec, findings: Sequence[Finding] = ()) -> Publish:
     """Publish the envelope, with the run's typed findings as they stand when it is sent, and a
     binary deploy-ok metric for each deploy result. Both are tried; it raises unless both were stored."""
     declared = contract(spec.product, spec.metric_namespace)
 
     def publish(status: str, summary: str) -> None:
-        result = DeployResult(
+        stored = emit_result(
             check_id=declared["component_id"],
             label=f"{spec.product.title()} deploy",
             status=status,
@@ -538,7 +527,6 @@ def publisher(
             cadence_minutes=declared["interval_minutes"],
             findings=[dict(finding) for finding in findings],
         )
-        stored = emit(result) if emit else emit_result(**result)
         boto3 = cast(_Boto3, importlib.import_module("boto3"))
         _ = boto3.client("cloudwatch", region_name=spec.metric_region).put_metric_data(
             Namespace=declared["metric"]["namespace"],
