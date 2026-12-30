@@ -14,6 +14,10 @@ once the release is proven; an open record always runs the whole path again. Wha
 read from the links on the host, never from another release's configuration, and what
 `[Install]` means is left to `systemctl enable`.
 
+As with deb-systemd-invoke and Ansible handlers, a changed timer is restarted without
+interpreting its schedule. Its job must tolerate an extra run because a restart can fire
+it immediately for a missed run with `Persistent=true` or an elapsed `OnBootSec=` (systemd.timer(5)).
+
 Every open record is bounded, as a Kubernetes rollout is by `progressDeadlineSeconds` and a
 systemd unit by `StartLimitBurst`: a rollback or reinstall relinks on every run, but restarts a
 worker only when it is down, and only for `ROLLBACK_LIMIT` counted attempts. The record then
@@ -626,6 +630,22 @@ class Activation:
     origin_live_before: bool | None = None
     superseded: Path | None = None
 
+    def timer_changed(self, release: Path, unit: str) -> bool:
+        """Compare with either release that could still be loaded, including on rollback."""
+        other = self.origin if release == self.target else self.target
+        name = template(unit)
+        current = (release / "systemd" / name).read_bytes()
+        for prior in (other, self.superseded):
+            if prior is None:
+                continue
+            try:
+                previous = (prior / "systemd" / name).read_bytes()
+            except FileNotFoundError:
+                continue  # a new timer
+            if previous != current:
+                return True
+        return False
+
     @staticmethod
     def path(root: Path) -> Path:
         return root / "activation.json"
@@ -966,9 +986,15 @@ class Deployer:
         if enabled:
             _ = self.run(["systemctl", "enable", *enabled])
         starts = units.enable if units else ()
+        timers = [unit for unit in starts if unit.endswith(".timer")]
+        changed: list[str] = []
+        if timers and release and (record := Activation.read(self.spec.root)):
+            changed = [unit for unit in timers if record.timer_changed(release, unit)]
         # Not waited for: a unit may be, or start, the one this deploy runs in.
-        if timers := [unit for unit in starts if unit.endswith(".timer")]:
-            _ = self.run(["systemctl", "start", "--no-block", *timers])
+        if changed:
+            _ = self.run(["systemctl", "restart", "--no-block", *changed])
+        if unchanged := [unit for unit in timers if unit not in changed]:
+            _ = self.run(["systemctl", "start", "--no-block", *unchanged])
 
         retired, owned = stale(), self.owned()
         for unit in sorted({Path(link).name for link in retired} - set(enabled)):
@@ -989,6 +1015,7 @@ class Deployer:
             retired=len(retired),
             restart=restart,
             restarted=restarted,
+            timers_restarted=changed,
         )
 
     def reloadable(self, origin: Path | None, release: Path) -> bool:
@@ -1582,7 +1609,7 @@ class Deployer:
 
     def tend(self, release: Path) -> str | None:
         """Prove the current release live and still installed as it was when it was proven. One that
-        is not converges again; that, or a worker that restarted since the last run in the same
+        is not converges again; that, or an automatic worker restart since the last run in the same
         boot, is a `problem` to publish even though the host is now well. Why a repair failed, if one did."""
         root, proven, live = self.spec.root, Proof.read(self.spec.root), False
         try:
@@ -1605,12 +1632,21 @@ class Deployer:
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
-            workers = self.pin(release).units.workers
-            units = [
-                f"workers[{i}]" for i, w in enumerate(workers) if seen.invocations.get(w) != proven.invocations.get(w)
-            ]
-            self.log("worker", "restarted", release=release.name, units=units)
-            write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(units)}")
+            units = self.pin(release).units
+            failed: list[str] = []
+            deliberate: list[str] = []
+            for worker in units.workers:
+                if seen.invocations.get(worker) == proven.invocations.get(worker):
+                    continue
+                # Restart= increments NRestarts. An explicit restart resets it to zero.
+                try:
+                    count = self.run(["systemctl", "show", worker, "--property=NRestarts", "--value"]).strip()
+                except (CommandFailed, OSError, UnicodeError):
+                    count = ""
+                (deliberate if count == "0" else failed).append(units.place(worker))
+            self.log("worker", "restarted", release=release.name, failed=failed, deliberate=deliberate)
+            if failed:
+                write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(failed)}")
         if seen != proven:
             seen.write(root)
         return None
@@ -1799,10 +1835,10 @@ def main(
                 status, summary = deployer.deploy()
             except (Exception, SystemExit) as failure:  # every failure is published.
                 status, summary = "error", f"deploy failed: {reason(failure)}"
-                deployer.log("deploy", "failed", reason=reason(failure))
             if status == "ok" and deployer.problem.exists():
                 status, summary = "error", deployer.problem.read_text()
             if status != "ok":
+                deployer.log("deploy", "failed", reason=summary)
                 with suppress(OSError):  # a full disk must not keep the failure from being published
                     write_record(deployer.problem, summary)
             (publish or publisher(spec, deployer.findings))(status, summary)

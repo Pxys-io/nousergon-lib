@@ -190,11 +190,22 @@ def test_a_release_whose_credential_helper_cannot_sign_is_refused_by_check(
     assert "nousergon-lib[github-app]" in refused(config, capsys)
 
 
-def test_a_product_with_both_or_neither_unit_source_is_refused(
+def test_missing_unit_sources_refusal_names_deploy_unit_as_an_option(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = host.write(tmp_path / "product")
+    shutil.rmtree(config.parent / "units")
+    assert "provide units/, render, or deploy_unit" in refused(config, capsys)
+
+
+def test_conflicting_unit_sources_refusal_says_to_remove_units_or_render(
     host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     host.block["render"] = ["{release}/venv/bin/example", "--render", "{units}"]
-    assert "exactly one unit source" in refused(host.write(tmp_path / "product"), capsys)
+    reason = refused(host.write(tmp_path / "product"), capsys)
+    assert "units/ and render cannot be combined" in reason
+    assert "remove one" in reason
+    assert "deploy_unit is optional and can accompany either" in reason
 
 
 def test_deploy_unit_writes_units_that_keep_deploying_the_product(
