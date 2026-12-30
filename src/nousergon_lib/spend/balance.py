@@ -7,8 +7,9 @@ check, beside its month-to-date lines, and it alerts through the same record and
 ``attention`` while the account is suspended, while what is left is at or under ``floor_usd``, or while it lasts
 fewer than ``warn_days`` at the burn; for a recorded credit also from ``warn_days`` days before it expires, that
 day included. Unlike a budget threshold, this stays ``attention`` until someone tops the credit up, because the
-condition stands. A balance that is read each run pages once for each time it turns low, but on every run while the
-account is suspended or at its floor, because then callers already fail.
+condition stands. A balance that is read each run pages once when it lasts fewer than ``warn_days``, and again only
+after a top-up or a burn that it outlasts. While the account is suspended or at its floor it pages on every run,
+because then callers already fail. Runs that overlap may both page.
 
 * ``deepinfra_balance`` reads the account each run. The burn is how far the balance fell per day over the stored
   readings of the last ``burn_days``. A rise is a top-up, and the readings before it say nothing about the
@@ -84,6 +85,9 @@ def read_balance(
     since = None
     if burn_per_day(kept, source.min_burn_hours) is None:
         since = (before.burn_unknown_since if before else None) or now
+    paged = before.paged_usd if before else None
+    if paged is not None and kept:
+        paged = kept[-1].usd if kept[-1].usd <= paged else None
     return BalanceRow(
         key=source.line,
         label=source.label,
@@ -91,7 +95,7 @@ def read_balance(
         error=error,
         readings=kept,
         burn_unknown_since=since,
-        low_paged=before is not None and before.low_paged,
+        paged_usd=paged,
     )
 
 
@@ -131,6 +135,17 @@ def judge(usd: float, burn: float | None, source: BalanceSource, *, measured: bo
     return "ok", detail
 
 
+def paged_after(source: DeepInfraBalanceSource | PublishedBalanceSource, row: BalanceRow, *, reported: bool) -> BalanceRow:
+    """The row once this run's record is published (``reported``) or before that. Only a burn that is known says
+    whether the credit is low, whatever a suspension adds; until then the mark stays as it is."""
+    burn = burn_per_day(row.readings, source.min_burn_hours)
+    if burn is None:
+        return row
+    left = row.readings[-1].usd
+    low = judge(left, burn, source)[0] == "attention"
+    return row.model_copy(update={"paged_usd": left if low and (reported or row.paged_usd is not None) else None})
+
+
 def state_deepinfra(
     source: DeepInfraBalanceSource | PublishedBalanceSource, row: BalanceRow | None, now: datetime
 ) -> Measurement:
@@ -167,7 +182,7 @@ def state_deepinfra(
         observed_at=last.at,
         max_age=timedelta(hours=source.max_unread_hours),
         final_at=last.at,
-        pages=last.suspended or last.usd <= source.floor_usd or row is None or not row.low_paged,
+        pages=last.suspended or last.usd <= source.floor_usd or row is None or row.paged_usd is None,
     )
 
 

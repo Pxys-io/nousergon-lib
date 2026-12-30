@@ -50,7 +50,7 @@ from krepis.aws_region import resolve_region
 from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.run_check import Measurement, run_check
-from nousergon_lib.spend.balance import read_balance, state_deepinfra, state_recorded
+from nousergon_lib.spend.balance import paged_after, read_balance, state_deepinfra, state_recorded
 from nousergon_lib.spend.meters import Secret, deepinfra
 from nousergon_lib.spend.models import (
     BalanceRow,
@@ -234,11 +234,9 @@ def measure(
             continue
         balance = read_balance(source, stored_balances.get(source.line), now, secret, store.fetch)
         step_log(config.check_id, "read", run_id, balance=source.line, error=balance.error)
-        credit = state_deepinfra(source, balance, now)
-        credits.append(credit)
-        low = credit.state == "attention"
-        balances.append(balance.model_copy(update={"low_paged": low and balance.low_paged}))
-        paged.append(balance.model_copy(update={"low_paged": low}))
+        credits.append(state_deepinfra(source, balance, now))
+        balances.append(paged_after(source, balance, reported=False))
+        paged.append(paged_after(source, balance, reported=True))
     document = Document(
         period=_period(now),
         as_of=now,

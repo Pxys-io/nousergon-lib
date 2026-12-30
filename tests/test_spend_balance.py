@@ -155,6 +155,33 @@ def test_a_credit_at_its_floor_or_suspended_pages_on_every_run(world: World) -> 
     assert [pages(world, cfg, NOW + hours * HOUR) for hours in range(2, 4)] == [True, True]
 
 
+def test_a_low_warning_is_not_swallowed_by_a_suspension_before_it(world: World) -> None:
+    cfg = config(credit=CREDIT)
+    world.credit(500)
+    pages(world, cfg, NOW)
+    world.credit(499, suspended=True)
+    assert pages(world, cfg, NOW + 6 * HOUR)
+    world.credit(200)
+    assert [pages(world, cfg, NOW + hours * HOUR) for hours in (12, 13)] == [True, False]
+
+
+@pytest.mark.parametrize(("after", "again"), [(38, False), (45, True)])
+def test_an_outage_that_outlasts_the_readings_neither_repeats_nor_swallows_a_page(
+    world: World, after: float, again: bool
+) -> None:
+    cfg = config(credit=CREDIT)
+    for hours, dollars in ((0, 50), (6, 40)):
+        world.credit(dollars)
+        pages(world, cfg, NOW + hours * HOUR)
+    back = NOW + timedelta(days=cfg.balances[0].burn_days + 1) + 6 * HOUR
+    world.credit(None)
+    pages(world, cfg, back - HOUR)
+    world.credit(after)
+    pages(world, cfg, back)
+    world.credit(after - 10)
+    assert pages(world, cfg, back + 6 * HOUR) is again
+
+
 def test_a_credit_draining_toward_zero_is_attention_before_it_runs_out(world: World) -> None:
     """The incident: a prepaid credit ran out overnight and nothing said so first."""
     cfg = config(credit=CREDIT)
