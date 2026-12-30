@@ -87,7 +87,7 @@ def test_half_a_log_configuration_is_refused_before_copying(option: str) -> None
 
 @mock_aws
 @pytest.mark.parametrize(("publish", "denied"), [(True, False), (True, True), (False, False)],
-                         ids=["both-units-listed", "second-unit-denied", "dry-run-withholds-lines"])
+                         ids=["interleaved-units-in-time-order", "second-unit-denied", "dry-run-withholds-lines"])
 def test_failed_units_have_their_messages_or_the_copy_is_published_without_partial_logs(
         publish: bool, denied: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def copy(database_url: str, schema: str, target: Path) -> dict[str, int]:
@@ -108,9 +108,9 @@ def test_failed_units_have_their_messages_or_the_copy_is_published_without_parti
     rows.write_text("sql: SELECT count(*) AS total FROM failure_log" if publish else "sql: SELECT line FROM failure_log")
     now = datetime(2026, 1, 2, tzinfo=timezone.utc)
     end = int(now.timestamp() * 1000)
-    expected = []
+    expected = {}
     with Stubber(logs) as stub:
-        for unit in ("router", "worker@1"):
+        for offset, unit in enumerate(("router", "worker@1")):
             request = {
                 "logGroupName": "journal", "startTime": end - 86400000, "endTime": end,
                 "filterPattern": f'{{ $._SYSTEMD_UNIT = "{unit}.service" || $.UNIT = "{unit}.service" }}',
@@ -120,10 +120,11 @@ def test_failed_units_have_their_messages_or_the_copy_is_published_without_parti
                 break
             events = []
             for number in range(3):
-                at = now.replace(day=1, hour=23, second=len(expected))
+                at = now.replace(day=1, hour=23, microsecond=(2 * number + offset) * 1000)
+                timestamp = int(at.timestamp() * 1000)
                 line = f"private message {number}"
-                events.append({"timestamp": int(at.timestamp() * 1000), "message": json.dumps({"MESSAGE": line})})
-                expected.append((unit, at.isoformat(), line))
+                events.append({"timestamp": timestamp, "message": json.dumps({"MESSAGE": line})})
+                expected[timestamp] = (unit, at.isoformat(), line)
             stub.add_response("filter_log_events", {"events": events}, request)
         verdict, finding = table_copy.measure("work", BUCKET, "table-copy", publish, now, None if denied else rows, "journal", units)
         stub.assert_no_pending_responses()
@@ -142,7 +143,9 @@ def test_failed_units_have_their_messages_or_the_copy_is_published_without_parti
             assert not made.execute("SELECT name FROM sqlite_master WHERE name = 'failure_log'").fetchall()
         else:
             assert finding.state == "ok" and "2 units, 6 lines, 1 skipped" in output
-            assert made.execute("SELECT unit, at, line FROM failure_log ORDER BY rowid").fetchall() == expected
+            assert made.execute("SELECT unit, at, line FROM failure_log ORDER BY rowid").fetchall() == [
+                expected[timestamp] for timestamp in sorted(expected)
+            ]
             listed = s3.get_object(Bucket=BUCKET, Key="ops/checks/table-copy/rows.json")
             assert json.loads(listed["Body"].read())["rows"] == [{"total": 6}]
 

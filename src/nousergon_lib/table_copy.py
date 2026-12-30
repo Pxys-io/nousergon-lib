@@ -170,6 +170,7 @@ def _failure_log(file: Path, group: str, query: Path, now: datetime) -> str:
         logs = cast("_Logs", importlib.import_module("boto3").client("logs"))
         for unit in units:
             lines.extend(_tail(logs, group, unit, now))
+    lines.sort(key=lambda row: datetime.fromisoformat(row[1]))
     with closing(sqlite3.connect(file)) as made, made:
         _ = made.execute("BEGIN")  # roll back the table too if an insert fails
         _ = made.execute("CREATE TABLE failure_log (unit, at, line)")
