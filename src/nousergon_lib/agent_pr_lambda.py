@@ -124,6 +124,8 @@ class IssueEdit(_IssueFields):
     body: str | None = None
     labels_add: list[str] = Field(default_factory=list)
     labels_remove: list[str] = Field(default_factory=list)
+    state: str | None = None
+    reason: str | None = None
 
 
 class IssueComment(BaseModel):
@@ -150,6 +152,8 @@ Command = Push | Open | Merge | Review | Issue
 
 
 class _Request(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     request: Annotated[Command, Field(discriminator="action")]
 
 
@@ -216,6 +220,10 @@ def handler(event: Json, context: _Context) -> Json:
             elif isinstance(asked, IssueEdit):
                 argv.extend(f"--label-add={label}" for label in asked.labels_add)
                 argv.extend(f"--label-remove={label}" for label in asked.labels_remove)
+                if asked.state is not None:
+                    argv += [f"--state={asked.state}"]
+                if asked.reason is not None:
+                    argv += [f"--reason={asked.reason}"]
             elif isinstance(asked, IssueBlockedBy):
                 argv += [f"--by={asked.by}"]
                 if asked.by_repo is not None:

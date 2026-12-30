@@ -655,7 +655,23 @@ def test_one_issue_change_is_one_write_and_one_record(issue, command, options, b
     assert writes == [write]
 
 
+@pytest.mark.parametrize(("options", "body", "changes"), [
+    (["--state=closed", "--reason=not_planned"], BODY, {"state": "closed", "state_reason": "not_planned", "body": BODY}),
+    (["--state=closed"], None, {"state": "closed", "state_reason": "completed"}),
+    (["--state=open"], None, {"state": "open"}),
+])
+def test_issue_edit_applies_state_and_text_in_one_patch(issue, options, body, changes):
+    result, writes = issue("issue-edit", "--number=7", *options, body=body)
+    assert result["outcome"] == "ok"
+    assert writes == [("PATCH", f"{ISSUES}/7", changes)]
+
+
 @pytest.mark.parametrize(("command", "options", "body", "reason"), [
+    ("issue-edit", ["--number=9", "--state=closed", "--milestone=New"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--reason=not_planned", "--milestone=New"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--state=open", "--reason=completed"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--state=private"], BODY, "input"),
+    ("issue-edit", ["--number=7", "--state=closed", "--reason=private"], BODY, "input"),
     ("issue-create", ["--title=Fix", "--milestone=New", "--parent=acme/other#8"], BODY, "repo_not_allowed"),
     ("issue-create", ["--title=Fix", "--milestone=New", "--parent=acme/app#9"], BODY, "not_an_issue"),
     ("issue-create", ["--title=Fix", "--parent=elsewhere/app#8"], BODY, "input"),
@@ -722,7 +738,8 @@ def test_issue_blocker_id_comes_from_the_named_repository(issue):
     assert writes == [("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 800})]
 
 
-def test_issue_edit_does_not_create_a_milestone_for_a_malformed_issue(issue):
-    result, writes = issue("issue-edit", "--number=6", "--milestone=New")
+@pytest.mark.parametrize("option", ["--milestone=New", "--state=closed"])
+def test_issue_edit_does_not_write_for_a_malformed_issue(issue, option):
+    result, writes = issue("issue-edit", "--number=6", option)
     assert (result["outcome"], result["reason"]) == ("failed", "github_answer_malformed")
     assert not writes

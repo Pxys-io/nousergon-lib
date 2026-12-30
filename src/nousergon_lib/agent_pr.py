@@ -399,6 +399,10 @@ def run_check_again(repo: Repository, head: str, *, passed: bool) -> str:
 
 # ── issues ──────────────────────────────────────────────────────────────────
 
+ISSUE_STATES = ("open", "closed")
+DEFAULT_ISSUE_CLOSE_REASON = "completed"
+ISSUE_CLOSE_REASONS = (DEFAULT_ISSUE_CLOSE_REASON, "not_planned")
+
 
 def _check_labels(repo: Repository, labels: Sequence[str]) -> None:
     missing = set(labels)
@@ -411,11 +415,11 @@ def _check_labels(repo: Repository, labels: Sequence[str]) -> None:
         raise Stopped("refused", "unknown_label")
 
 
-def _issue(repo: Repository, number: int) -> Json:
+def _issue(repo: Repository, number: int, *, changing_state: bool = False) -> Json:
     # GitHub also accepts a pull request number on the issues endpoints.
     issue = _obj(repo.repo(f"issues/{number}"))
     if "pull_request" in issue:
-        raise Stopped("refused", "not_an_issue")
+        raise Stopped("refused", "input" if changing_state else "not_an_issue")
     return issue
 
 
@@ -502,13 +506,19 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "input")
     if getattr(args, "number", 1) <= 0 or getattr(args, "by", 1) <= 0:
         raise Stopped("refused", "input")
+    state: str | None = getattr(args, "state", None)
+    reason: str | None = getattr(args, "reason", None)
+    if state is not None and state not in ISSUE_STATES:
+        raise Stopped("refused", "input")
+    if reason is not None and (state != "closed" or reason not in ISSUE_CLOSE_REASONS):
+        raise Stopped("refused", "input")
     repo, related, parent = _issue_repositories(args)
     _check_labels(repo, labels + add + remove)
     path = f"/repos/{repo.full_name}/issues"
     issue: Json = {}
     number = getattr(args, "number", None)
     if number is not None:
-        issue = _issue(repo, number)
+        issue = _issue(repo, number, changing_state=state is not None)
         path = f"{path}/{number}"
     if args.command == "issue-comment":
         repo.call("POST", f"{path}/comments", {"body": body})
@@ -521,7 +531,11 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
             changes: Json = {"title": args.title, "body": body, "labels": labels}
         else:
             changes = _issue_changes(issue, body, add, remove)
-            if parent is not None or hasattr(args, "milestone"):
+            if state is not None:
+                changes["state"] = state
+                if state == "closed":
+                    changes["state_reason"] = reason or DEFAULT_ISSUE_CLOSE_REASON
+            if state is not None or parent is not None or hasattr(args, "milestone"):
                 _issue_id(issue, "id")
             elif not changes:
                 raise Stopped("refused", "input")
@@ -650,6 +664,9 @@ def issue_arguments(commands: _Commands) -> list[argparse.ArgumentParser]:
     editing = commands.add_parser("issue-edit", help="change an issue")
     editing.add_argument("--label-add", dest="labels_add", action="append", default=[])
     editing.add_argument("--label-remove", dest="labels_remove", action="append", default=[])
+    editing.add_argument("--state", metavar="|".join(ISSUE_STATES), default=argparse.SUPPRESS)
+    editing.add_argument("--reason", metavar="|".join(ISSUE_CLOSE_REASONS), default=argparse.SUPPRESS,
+                         help=f"only with --state closed; defaults to {DEFAULT_ISSUE_CLOSE_REASON}")
     commenting = commands.add_parser("issue-comment", help="comment on an issue")
     blocking = commands.add_parser("issue-blocked-by", help="add a blocking issue")
     blocking.add_argument("--by", required=True, type=int, help="blocking issue number")
