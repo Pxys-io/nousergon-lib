@@ -372,7 +372,7 @@ WAITS = re.compile(r"^[ \t]*Waiting for:[ \t]*(?P<what>.*?\S)(?:[ \t]+until[ \t]
                     re.IGNORECASE | re.MULTILINE)
 #: The proof that whoever closed the item gives in words. A public pull request can't name a private issue.
 _PROOF = re.compile(r"^[^\w\n]*(?:Proof|Landed by \w+)[^\w\n]*:[^\w\n]*" + _PULL.pattern, re.IGNORECASE | re.MULTILINE)
-_DROPPED = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
+DROPPED_LINE = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
 _TASK = re.compile(r"^[-*][ \t]+\[(?P<box>[ xX])\][ \t]+(?P<text>\S.*?)[ \t\r]*$", re.MULTILINE)
@@ -639,7 +639,7 @@ def _closed(item: Thing, past: History, pulls: Sequence[Thing], proof: Thing | N
             if record := pattern.search(comment.body):
                 return Stand(DONE, at, event_id, owner=item.closed_by, evidence=record[0])
     if item.not_planned or item.is_pull:
-        given = [comment for comment in words if _DROPPED.search(comment.body)] or [
+        given = [comment for comment in words if DROPPED_LINE.search(comment.body)] or [
             comment for comment in past.comments[past.before_reopened:past.before_closed]
             if comment.who == item.closed_by and comment.at >= at - WITH_CLOSE]
         if given:
@@ -1031,7 +1031,7 @@ def read_tracks(github: GitHub, settings: Settings, now: datetime,
 _RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.IGNORECASE | re.ASCII)
 
 
-def _starts(description: str) -> datetime | None:
+def plan_start(description: str) -> datetime | None:
     """The start that a plan's description gives on its own ``starts: <RFC 3339 time>`` line, or ``None``.
 
     Read line by line, as people write it in any line ending; a value that is not exactly an RFC 3339 time gives none.
@@ -1090,7 +1090,7 @@ def _milestones(github: GitHub, settings: Settings) -> Weeks:
         week = cast("str", one["title"])
         weeks.used[week] = set()
         weeks.due[week] = (cast("str | None", one.get("due_on")) or "")[:10] or None
-        weeks.starts[week] = (_starts(cast("str | None", one.get("description")) or "")
+        weeks.starts[week] = (plan_start(cast("str | None", one.get("description")) or "")
                               or _time(one.get("created_at")))
 
     return weeks

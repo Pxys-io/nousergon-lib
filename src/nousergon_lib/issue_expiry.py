@@ -3,29 +3,27 @@
     python -m nousergon_lib.issue_expiry --config FILE --ledger FILE --bucket BUCKET --cadence-minutes N --grace-minutes N
         [--publish]
 
-An issue has a **home** when one of these holds for it, or for an issue in the same family (its parents and sub-issues):
+An issue has a **home** if it is a track, has an assignee, is in a kept repository, has a kept label,
+is named by an open pull request, or its last line ``Waiting for: <what> until <YYYY-MM-DD>`` has not expired.
+A milestone holds it through the day after its due day. An undated milestone counts as no milestone.
+Queue labels (``queues``) and a home anywhere in the family also count. A track ends a family and gives no
+home to its children.
 
-* the plan holds it: it is a track (see :mod:`nousergon_lib.issue_ledger`), or an issue of the track repository that has
-  sub-issues, or a sub-issue of any issue there. So a track that loses its label keeps its items;
-* someone is assigned;
-* its repository is one of ``kept_repositories``;
-* it has one of ``kept_labels``, or one of the labels that a work queue takes from its repository (``queues``);
-* an open pull request names it;
-* it has a date that has not passed: its milestone's, or that of its last comment line
-  ``Waiting for: <what> until <YYYY-MM-DD>``.
+After that extra day a planned issue (without ``ad-hoc``) loses queue and family protection and is due
+immediately. Otherwise issues without a home are due together once they have had ``days`` since opening
+or reopening. Already labelled ``ad-hoc`` issues are reported instead of closed. Sprint issues and issues by
+people outside the organization are never closed. A close adds ``label`` and, unless the ledger already has
+one, a reason. ``unexplained`` flags week-end closes that needed a reason.
 
-A family without a home closes when the last of its issues is due: as "not planned", with a comment that says how to
-bring it back and the label ``label``. An issue is due once it has been open for ``days``. When ``new_since`` is set, one
-that an app or a bot opened from that day on has only ``new_days`` to get a home. A reopened issue gets the same time
-again. An issue by a person outside the organization is never closed here; a bot is an App that the organization installed.
-
-Each run writes ``rows.json`` next to the check's verdict: one row for each issue without a home, with the day on which
-it is due. The measurement ``expired`` is ``attention`` when a run stopped at ``most`` closes; the next run goes on.
-The other measurements count the open issues, those opened and closed in the last day, and those without a home.
+Publishing also labels unscheduled work ``ad-hoc`` and puts begun or recently completed ad hoc work on the
+running sprint. These corrections share the ``most`` limit with closes. ``rows.json`` lists issues without
+a home and their closing days, plus ad hoc work still open past ``days`` (``too_old``, no closing day).
+Tracks, kept repositories, current waits and ``unlimited_labels`` are exempt from that age report.
 
 It reads with ``GITHUB_TOKEN``. Without ``--publish`` it closes nothing and prints the rows. With it, it writes with the
 GitHub App of :func:`nousergon_lib.github_app.installation_token`, one repository and issues only for each token. It
-calls no model. A run that can't read everything fails before it closes anything.
+calls no model. It reads the lists and timelines before the first write. Publishers sharing the same config
+file use an exclusive flock through publication so they cannot act on the same snapshot.
 
 Standard considered: GitHub's own ``actions/stale``. It runs inside one repository, so every repository would need the
 workflow, and it can't see a track, a parent issue or a work queue.
@@ -34,9 +32,11 @@ workflow, and it can't see a track, a parent issue or a work queue.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
@@ -49,12 +49,12 @@ from nousergon_lib.config_refusal import config_refusal
 from nousergon_lib.github_app import installation_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.github_repos import org_repos
-from nousergon_lib.issue_ledger import GitHub, Key, Reading, Thing
+from nousergon_lib.issue_ledger import AD_HOC, GitHub, History, Json, Key, Reading, Thing
 from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
-EXPECTED = ("expired", "open", "opened", "closed", "without_home")
+EXPECTED = ("expired", "open", "opened", "closed", "without_home", "unexplained", "too_old", "kinds")
 DAY = timedelta(days=1)
 MAX_AGE = timedelta(hours=1)
 
@@ -67,54 +67,65 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     days: int = Field(gt=0)
-    new_days: int = Field(default=1, gt=0)
-    #: Not given: every issue has ``days``.
-    new_since: date | None = None
+    unlimited_labels: frozenset[str] = frozenset()
     kept_labels: frozenset[str]
     kept_repositories: frozenset[str] = frozenset()
     #: By repository name: the labels with which a work queue takes an issue.
     queues: Mapping[str, frozenset[str]]
     label: str
-    #: The most closes in one run. GitHub refuses more than about 500 comments an hour.
+    #: The most closes and correction writes in one run. GitHub refuses more than about 500 comments an hour.
     most: int = Field(gt=0)
 
 
-def root(things: Mapping[Key, Thing], key: Key) -> Key:
-    """The highest issue of the family that GitHub's lists hold."""
+def root(things: Mapping[Key, Thing], key: Key, tracks: set[Key]) -> Key:
+    """The highest issue below a track."""
     seen = {key}
-    while (one := things.get(key)) and one.parent and one.parent not in seen:
+    while (one := things.get(key)) and one.parent and one.parent not in seen and one.parent not in tracks:
         key = one.parent
         seen.add(key)
     return key
 
 
-def planned(one: Thing, ledger: issue_ledger.Settings) -> bool:
-    """Whether it is a sub-issue of an issue in the track repository."""
-    return one.parent is not None and one.parent.repo.partition("/")[2] == ledger.track_repository
+def _current(one: Thing, today: date) -> bool:
+    return bool(one.due and date.fromisoformat(one.due) >= today - DAY)
 
 
-def homes(reading: Reading, ledger: issue_ledger.Settings, settings: Settings, today: date) -> set[Key]:
-    """The open issues that have a home, by what GitHub's lists say."""
-    things = reading.things
-
-    def held(one: Thing) -> bool:
-        due = issue_ledger.as_date(one.due)
-        return bool(
-            planned(one, ledger) or issue_ledger.is_track(one, ledger) or one.assignees
-            or (one.repo_name == ledger.track_repository and one.sub_issues)
-            or one.repo_name in settings.kept_repositories
-            or one.labels & (settings.kept_labels | settings.queues.get(one.repo_name, frozenset()))
-            or (due and due >= today)
-            or any(pull.is_open for pull in reading.naming.get(one.key, {}).values()))
-
-    issues = [one for one in things.values() if one.is_open and not one.is_pull]
-    families = {root(things, one.key) for one in issues if held(one)}
-    return {one.key for one in issues if root(things, one.key) in families}
+def _ended(one: Thing, today: date) -> bool:
+    return bool(one.due and not _current(one, today) and AD_HOC not in one.labels)
 
 
-def closes_at(one: Thing, reopened: datetime | None, settings: Settings) -> datetime:
-    new = one.automatic and settings.new_since is not None and one.created.date() >= settings.new_since
-    return (reopened or one.created) + DAY * (settings.new_days if new else settings.days)
+def _waits(past: History, today: date) -> bool:
+    waits = next((found for comment in reversed(past.comments) for line in reversed(comment.body.splitlines())
+                  if (found := issue_ledger.WAITS.search(line))), None)
+    until = issue_ledger.as_date(waits["until"]) if waits else None
+    return bool(until and until >= today)
+
+
+def _pulled(one: Thing, reading: Reading, past: History) -> bool:
+    return any(pull.is_open for pull in reading.naming.get(one.key, {}).values()) or any(pull.is_open for pull in past.pulls)
+
+
+def homes(reading: Reading, tracks: set[Key], settings: Settings, today: date,
+          past: Mapping[Key, History], move: set[Key]) -> list[list[Thing]]:
+    """Return the families without a home. After its week an issue stands alone."""
+    held: set[Key] = set()
+    families: dict[Key, list[Thing]] = {}
+    alone: list[list[Thing]] = []
+    for one in sorted(reading.things.values(), key=lambda one: (one.created, one.key)):
+        if not one.is_open or one.is_pull or one.key in tracks or "sprint" in one.labels:
+            continue
+        family = root(reading.things, one.key, tracks)
+        if (one.assignees or one.repo_name in settings.kept_repositories or one.labels & settings.kept_labels
+                or one.key in move or _waits(past[one.key], today) or _pulled(one, reading, past[one.key])):
+            held.add(family)
+        elif _ended(one, today):
+            alone.append([one])
+        elif (one.labels & settings.queues.get(one.repo_name, frozenset())
+              or _current(one, today)):
+            held.add(family)
+        elif AD_HOC not in one.labels:
+            families.setdefault(family, []).append(one)
+    return alone + [family for key, family in families.items() if key not in held]
 
 
 def _row(one: Thing, due: datetime | None) -> dict[str, object]:
@@ -122,66 +133,127 @@ def _row(one: Thing, due: datetime | None) -> dict[str, object]:
             "opened": one.created.isoformat(), "closes_on": due.date().isoformat() if due else None}
 
 
-def expire(github: GitHub, reading: Reading, homeless: Sequence[Thing], ledger: issue_ledger.Settings, settings: Settings,
-           write: Write | None, now: datetime, run_id: str, pool: ThreadPoolExecutor) -> tuple[list[dict[str, object]], int, bool]:
-    """Close what is due. Gives the rows of the issues that stay without a home, how many closed, and whether it
-    stopped at the limit. Without ``write`` everything stays."""
-    def read(one: Thing) -> tuple[Key, issue_ledger.History]:
-        return one.key, issue_ledger.history(github.pages(
-            f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100"), ledger)
-
-    # Every history is read before the first close. It has the comments, the reopening and more pull requests.
-    past = dict(pool.map(read, homeless))
-    families: dict[Key, list[Thing]] = {}
-    for one in sorted(homeless, key=lambda one: (one.created, one.key)):
-        families.setdefault(root(reading.things, one.key), []).append(one)
-    rows: list[dict[str, object]] = []
-    closed = 0
-    stopped = False
-    for family in families.values():
-        if any(_held(past[one.key], now.date()) for one in family):
-            continue
-        due = {one.key: closes_at(one, past[one.key].reopened, settings) for one in family if one.ours}
-        if write is None or max(due.values(), default=now) > now:
-            rows += [_row(one, due.get(one.key)) for one in family]
-            continue
-        for one in family:
-            if not one.ours or closed >= settings.most:
-                stopped = stopped or one.ours
-                rows.append(_row(one, due.get(one.key)))
-                continue
-            latest = github.one(one.key)
-            if latest is None or latest.updated > one.updated or not latest.is_open:
-                continue  # someone touched it since the lists were read: the next run looks again
-            _close(one, past[one.key], settings.label, write, now)
-            closed += 1
-            print(json.dumps({"component": "issue-expiry", "step": "close", "run_id": run_id, "issue": str(one.key)}), flush=True)
-    return rows, closed, stopped
-
-
-def _held(past: issue_ledger.History, today: date) -> bool:
-    waits = next((found for comment in reversed(past.comments) if (found := issue_ledger.WAITS.search(comment.body))), None)
-    until = issue_ledger.as_date(waits["until"]) if waits else None
-    return bool(until and until >= today) or any(pull.is_open for pull in past.pulls)
-
-
-def _close(one: Thing, past: issue_ledger.History, label: str, write: Write, now: datetime) -> None:
+def _close(one: Thing, past: History, label: str, write: Write, now: datetime) -> bool:
+    ended = _ended(one, now.date())
     age = (now - (past.reopened or one.created)).days
-    text = (f"Dropped: not now. After {age} day{'' if age == 1 else 's'} nobody has this issue. Missing, and one is enough: "
-            "a track that it is a sub-issue of, an assignee, an open pull request that names it, or a comment line "
-            "`Waiting for: <what> until <YYYY-MM-DD>`. It stays searchable. To bring it back, reopen it and add one the "
-            "same day, and say in its text when it is done.")
+    reason = (f"not finished in {one.milestone}." if ended else
+              f"not now. After {age} day{'' if age == 1 else 's'} nobody has this issue.")
     path = f"/repos/{one.key.repo}/issues/{one.key.number}"
-    if not any(comment.body.startswith("Dropped: not now.") for comment in past.comments[past.before_reopened:]):
+    text = (f"Dropped: {reason} To bring it back, reopen it and put it on the next week, assign it, "
+            "or add a comment line `Waiting for: <what> until <YYYY-MM-DD>`.")
+    reasons = [comment.body for comment in past.comments[past.before_reopened:] if issue_ledger.DROPPED_LINE.search(comment.body)]
+    if not reasons:
         _ = write(one.repo_name, "POST", f"{path}/comments", {"body": text})
-    _ = write(one.repo_name, "POST", f"{path}/labels", {"labels": [label]})
+    if label not in one.labels:
+        _ = write(one.repo_name, "POST", f"{path}/labels", {"labels": [label]})
     _ = write(one.repo_name, "PATCH", path, {"state": "closed", "state_reason": "not_planned"})
+    # A previous attempt may have posted our comment and failed before closing.
+    return ended and not any(body != text for body in reasons)
+
+
+def _number(plan: Json) -> int:
+    value = plan["number"]
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError("invalid milestone number")
+    return value
+
+
+def _sprint(github: GitHub, ledger: issue_ledger.Settings, now: datetime,
+            begun: Sequence[Thing]) -> tuple[Json, set[Key], dict[str, int]]:
+    """Read the running sprint and its repository-local numbers before the first write."""
+    if not ledger.cycle_prefix or not begun:
+        return {}, set(), {}
+
+    def milestones(repo: str) -> list[Json]:
+        return list(github.pages(f"/repos/{repo}/milestones?state=all&per_page=100"))
+
+    repo = f"{ledger.org}/{ledger.track_repository}"
+    plans = milestones(repo)
+    starts = {str(plan["title"]): start for plan in plans
+              if str(plan["title"]).startswith(ledger.cycle_prefix)
+              and (start := issue_ledger.plan_start(str(plan.get("description") or ""))) and start <= now}
+    if not starts:
+        raise ValueError("no sprint has started")
+    title = max(starts, key=starts.__getitem__)
+    current = next(plan for plan in plans if plan["title"] == title)
+    move = {one.key for one in begun if one.milestone != title and (
+        not one.due or (one.is_open and one.milestone in starts and starts[one.milestone] < starts[title]))}
+    numbers: dict[str, int] = {}
+    for target in sorted({key.repo for key in move}):
+        for plan in plans if target == repo else milestones(target):
+            if plan["title"] == title:
+                numbers[target] = _number(plan)
+                break
+    return current, move, numbers
+
+
+def _unchanged(github: GitHub, one: Thing) -> bool:
+    latest = github.one(one.key)
+    if latest is None or latest.key != one.key or latest.id != one.id:
+        raise ValueError("listed issue unavailable or moved")
+    # The single-issue response can include extra fields such as closed_by.
+    return (latest.updated == one.updated and latest.is_open == one.is_open and latest.completed == one.completed
+            and latest.labels == one.labels and latest.assignees == one.assignees
+            and latest.milestone == one.milestone and latest.due == one.due)
+
+
+def _correct(github: GitHub, possible: Sequence[Thing], sprint: Json, move: set[Key], numbers: dict[str, int],
+             write: Write, left: int) -> set[Key]:
+    corrected: set[Key] = set()
+    for one in possible:
+        label = AD_HOC not in one.labels
+        if not left or not (label or one.key in move):
+            continue
+        if not _unchanged(github, one):
+            continue
+        path = f"/repos/{one.key.repo}/issues/{one.key.number}"
+        if label:
+            _ = write(one.repo_name, "POST", f"{path}/labels", {"labels": [AD_HOC]})
+            left -= 1
+            corrected.add(one.key)
+        if one.key not in move or not left:
+            continue
+        if one.key.repo not in numbers:
+            body = {key: sprint[key] for key in ("title", "description", "due_on")}
+            made = write(one.repo_name, "POST", f"/repos/{one.key.repo}/milestones", body)
+            numbers[one.key.repo] = _number(cast("Json", made))
+            left -= 1
+        if left:
+            _ = write(one.repo_name, "PATCH", path, {"milestone": numbers[one.key.repo]})
+            left -= 1
+            corrected.add(one.key)
+    return corrected
+
+
+def expire(github: GitHub, families: Sequence[Sequence[Thing]], past: Mapping[Key, History],
+           opened: Mapping[Key, datetime], settings: Settings, write: Write | None, now: datetime,
+           run_id: str) -> tuple[dict[Key, dict[str, object]], set[Key], list[str], bool]:
+    rows: dict[Key, dict[str, object]] = {}
+    closed: set[Key] = set()
+    unexplained: list[str] = []
+    stopped = False
+    for family in families:
+        due = {one.key: now if _ended(one, now.date()) else opened[one.key] + DAY * settings.days
+               for one in family if one.ours}
+        ready = max(due.values(), default=now) <= now
+        for one in family:
+            if write is None or not ready or not one.ours or len(closed) >= settings.most:
+                stopped = stopped or (write is not None and ready and one.ours)
+                rows[one.key] = _row(one, due.get(one.key))
+                continue
+            if not _unchanged(github, one):
+                continue
+            if _close(one, past[one.key], settings.label, write, now):
+                unexplained.append(str(one.key))
+            closed.add(one.key)
+            print(json.dumps({"component": "issue-expiry", "step": "close", "run_id": run_id, "issue": str(one.key)}), flush=True)
+    return rows, closed, unexplained, stopped
 
 
 def app_write(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
     """Write to one repository's issues as the GitHub App. ``repo`` has no owner."""
     token = installation_token(permissions={"issues": "write"}, repositories=[repo])
-    return api_json(method, path, token, dict(body))
+    return api_json(method, path, token, dict(body))[0]
 
 
 def measure(settings: Settings, ledger: issue_ledger.Settings, check_id: str, bucket: str, publish: bool, now: datetime,
@@ -190,29 +262,65 @@ def measure(settings: Settings, ledger: issue_ledger.Settings, check_id: str, bu
     repos = [cast("str", repo["full_name"]) for repo in org_repos(ledger.org, token)
              if not repo.get("archived") and cast("str", repo["name"]) not in ledger.left_out]
     github = GitHub(token)
-    since = now - DAY
+    since, recent = now - DAY, now - 2 * DAY
     with ThreadPoolExecutor(issue_ledger.READERS) as pool:
-        reading = issue_ledger.read_lists(github, repos, since, ledger, pool)
+        reading = issue_ledger.read_lists(github, repos, recent, ledger, pool)
         issues = [one for one in reading.things.values() if not one.is_pull]
-        if not any(one.is_open and planned(one, ledger) for one in issues):
-            # A renamed track repository or a parent that GitHub no longer shows: every planned issue would lose its home.
-            raise ValueError("no open issue belongs to a track, so nothing can be said to be without one")
-        safe = homes(reading, ledger, settings, now.date())
-        homeless = [one for one in issues if one.is_open and one.key not in safe]
-        rows, expired, stopped = expire(github, reading, homeless, ledger, settings, write if publish else None, now, run_id, pool)
+        tracks = {one.key for one in issues if issue_ledger.is_track(one, ledger)}
+        if not any(one.is_open and one.key in tracks for one in issues):
+            raise ValueError("no open issue is a track")
+
+        def read(one: Thing) -> tuple[Key, History]:
+            return one.key, issue_ledger.history(github.pages(
+                f"/repos/{one.key.repo}/issues/{one.key.number}/timeline?per_page=100"), ledger)
+
+        past = dict(pool.map(read, [one for one in issues if one.is_open and one.key not in tracks
+                                    and one.repo_name not in settings.kept_repositories]))
+
+    def candidate(one: Thing) -> bool:
+        if not one.ours or one.key in tracks or "sprint" in one.labels or one.repo_name in settings.kept_repositories:
+            return False
+        if one.is_open:
+            return not one.due or AD_HOC in one.labels
+        return bool(AD_HOC in one.labels and not one.due and one.completed and one.closed and one.closed >= recent)
+
+    possible = [one for one in issues if candidate(one)] if publish else []
+    begun = [one for one in possible if not one.is_open or one.assignees or one.labels.intersection(ledger.start_labels)
+             or _pulled(one, reading, past[one.key])]
+    sprint, move, numbers = _sprint(github, ledger, now, begun)
+    opened = {key: history.reopened or reading.things[key].created for key, history in past.items()}
+    families = homes(reading, tracks, settings, now.date(), past, move)
+    rows, closed, unexplained, stopped = expire(github, families, past, opened, settings, write if publish else None, now, run_id)
+    expired = len(closed)
+    remaining = [one for one in possible if one.key not in closed]
+    corrected = _correct(github, remaining, sprint, move, numbers, write, settings.most - expired)
+    for key in corrected:
+        _ = rows.pop(key, None)
+    old = sorted((opened[one.key], one.key) for one in issues
+                 if one.key in past and (AD_HOC in one.labels or one.key in corrected)
+                 and not one.labels & settings.unlimited_labels and not _waits(past[one.key], now.date())
+                 and opened[one.key] < now - settings.days * DAY)
+    oldest = ", ".join(f"{key} ({(now - start).days} days)" for start, key in old[:5])
     counts = {"open": sum(one.is_open for one in issues) - expired,
               "opened": sum(one.created >= since for one in issues),
               "closed": sum(one.closed is not None and one.closed >= since for one in issues) + expired,
-              "without_home": len(rows)}
+              "without_home": len(rows), "kinds": len(corrected)}
     print(json.dumps({"component": check_id, "step": "pass", "run_id": run_id, "repositories": len(repos),
                       "reads": github.reads, "expired": expired, **counts}), flush=True)
-    store_rows(check_id, rows, bucket=bucket, now=now, publish=publish)
-    ended = datetime.now(timezone.utc)
+    for _, key in old:
+        rows[key] = _row(reading.things[key], None)
+    store_rows(check_id, list(rows.values()), bucket=bucket, now=now, publish=publish)
+    observed = datetime.now(timezone.utc)
     return [
         Measurement(key="expired", state="attention" if stopped else "ok", value=expired,
                     detail=f"{expired} closed" + (", and more are due: it stopped at the limit" if stopped else ""),
-                    observed_at=ended, max_age=MAX_AGE, final_at=now),
-        *(Measurement(key=key, state="ok", detail=str(value), value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
+                    observed_at=observed, max_age=MAX_AGE, final_at=now),
+        Measurement(key="unexplained", state="attention" if unexplained else "ok", value=len(unexplained),
+                    detail=", ".join(unexplained[:5]) or "0", observed_at=observed, max_age=MAX_AGE, final_at=now),
+        Measurement(key="too_old", state="attention" if old else "ok", value=len(old),
+                    detail=f"{oldest}. Finish it, put it on the next week, or close it with Dropped: <why>." if old else "0",
+                    observed_at=observed, max_age=MAX_AGE, final_at=now),
+        *(Measurement(key=key, state="ok", detail=str(value), value=value, observed_at=observed, max_age=MAX_AGE, final_at=now)
           for key, value in counts.items())]
 
 
@@ -223,16 +331,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--config", type=Path, required=True, help="the settings: see class Settings")
     _ = parser.add_argument("--ledger", type=Path, required=True, help="the settings of nousergon_lib.issue_ledger")
     args = parser.parse_args(argv)
-    try:
-        settings = Settings.model_validate(load_private(cast("Path", args.config)))
-        ledger = issue_ledger.Settings.model_validate(load_private(cast("Path", args.ledger)))
-    except Exception as exc:  # noqa: BLE001 - the message can quote a value of a private file
-        parser.error(f"the settings are not valid: {config_refusal(exc, Settings, issue_ledger.Settings)}")
-    check_id, bucket, publish = cast("str", args.check_id), cast("str", args.bucket), cast("bool", args.publish)
-    now = datetime.now(timezone.utc)
-    return run_check(check_id, lambda: measure(settings, ledger, check_id, bucket, publish, now), label="Issues without a home",
-                     expected=EXPECTED, bucket=bucket, cadence_minutes=cast("int", args.cadence_minutes),
-                     grace_minutes=cast("int", args.grace_minutes), publish=publish)
+    with ExitStack() as stack:
+        try:
+            if args.publish:
+                handle = stack.enter_context(cast("Path", args.config).open("rb"))
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            settings = Settings.model_validate(load_private(cast("Path", args.config)))
+            ledger = issue_ledger.Settings.model_validate(load_private(cast("Path", args.ledger)))
+        except Exception as exc:  # noqa: BLE001 - the message can quote a value of a private file
+            parser.error(f"the settings are not valid: {config_refusal(exc, Settings, issue_ledger.Settings)}")
+        check_id, bucket, publish = cast("str", args.check_id), cast("str", args.bucket), cast("bool", args.publish)
+        now = datetime.now(timezone.utc)
+        return run_check(check_id, lambda: measure(settings, ledger, check_id, bucket, publish, now), label="Issues without a home",
+                         expected=EXPECTED, bucket=bucket, cadence_minutes=cast("int", args.cadence_minutes),
+                         grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 
 if __name__ == "__main__":

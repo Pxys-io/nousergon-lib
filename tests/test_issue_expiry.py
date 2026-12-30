@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import re
 from collections.abc import Mapping
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,11 +14,11 @@ import pytest
 from nousergon_lib import issue_expiry
 from nousergon_lib.run_check import Measurement
 from tests.test_issue_ledger import SETTINGS as LEDGER
-from tests.test_issue_ledger import T0, World, iso
+from tests.test_issue_ledger import SPRINTS, T0, World, iso, milestone
 
 SETTINGS = issue_expiry.Settings(
-    days=14, new_days=1, new_since=date(2026, 12, 10), kept_labels=frozenset({"decision"}), kept_repositories=frozenset({"b"}),
-    queues={"a": frozenset({"ready"})}, label="not-now", most=2)
+    days=14, kept_labels=frozenset({"decision"}), kept_repositories=frozenset({"b"}),
+    queues={"a": frozenset({"ready"})}, label="not-now", most=20)
 
 
 def repositories(*extra: str, archived: tuple[str, ...] = ()) -> list[dict[str, Any]]:
@@ -28,6 +29,16 @@ def repositories(*extra: str, archived: tuple[str, ...] = ()) -> list[dict[str, 
 class Run:
     def __init__(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
         self.world = world
+        self.settings = SETTINGS
+        self.ledger = LEDGER
+        self.local: list[dict[str, Any]] = []
+
+        def api(method: str, path: str, token: str) -> tuple[object, str]:
+            if path.startswith("/repos/example/a/milestones?"):
+                return self.local, ""
+            return world.api(method, path, token)
+
+        monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", api)
         self.written: list[tuple[str, str]] = []
         self.rows: list[dict[str, Any]] = []
         monkeypatch.setenv("GITHUB_TOKEN", "read")
@@ -36,13 +47,23 @@ class Run:
 
     def write(self, repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
         self.written.append((method, path))
+        if path == "/repos/example/a/milestones":
+            assert method == "POST" and not self.local
+            self.local.append({**body, "number": 42})
+            return self.local[0]
         found = re.search(r"/repos/example/(\w+)/issues/(\d+)", path)
         assert found
         item = self.world.items[found[1], int(found[2])]
         if path.endswith("/comments"):
             self.world.say(item, str(body["body"]), who="helper")
         elif path.endswith("/labels"):
-            self.world.label(item, "not-now")
+            labels = body["labels"]
+            assert isinstance(labels, list) and len(labels) == 1
+            self.world.label(item, labels[0])
+        elif "milestone" in body:
+            assert method == "PATCH" and body["milestone"] == 42
+            item["milestone"] = self.local[0]
+            self.world.event(item, "milestoned", milestone=self.local[0])
         else:
             assert body == {"state": "closed", "state_reason": "not_planned"}
             self.world.close(item, reason="not_planned")
@@ -51,16 +72,14 @@ class Run:
     def __call__(self, days: float, *, publish: bool = True) -> dict[str, Measurement]:
         self.world.now = T0 + timedelta(days=days)
         return {one.key: one for one in issue_expiry.measure(
-            SETTINGS, LEDGER, "issue-expiry", "bucket", publish, self.world.now, self.write)}
+            self.settings, self.ledger, "issue-expiry", "bucket", publish, self.world.now, self.write)}
 
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
     world = World()
-    monkeypatch.setattr(issue_expiry.issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_expiry.issue_ledger, "safe_urlopen", world.urlopen)
     world.label(world.add("plans", 99, body="## Goal\nIt works."), "track:other")
-    under(world.add("a", 99), "plans", 99)
     return world
 
 
@@ -95,54 +114,47 @@ def test_an_issue_that_somebody_will_finish_is_closed(world: World, run: Run) ->
     items["child"]["assignees"] = [{"login": "ann"}]
     items["outside"].update(author_association="NONE", performed_via_github_app={"slug": "agent"})
     _ = world.add("b", 1)
-    assert run(13)["expired"].value == 0
-    assert {row["number"]: row["closes_on"] for row in run.rows} == {1: "2026-12-15", 12: None}
-    assert run(14, publish=False)["expired"].value == 0
+    assert run(13, publish=False)["expired"].value == 0
+    assert {row["number"]: row["closes_on"] for row in run.rows} == {
+        1: "2026-12-15", 2: "2026-12-15", 3: "2026-12-15", 12: None}
     assert run.written == []
     found = run(14)
-    assert (found["expired"].value, found["open"].value, found["closed"].value, found["without_home"].value) == (1, 15, 1, 1)
-    assert is_open(world) == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20]
-    # The dates have passed: the promise of a date holds only until then.
-    _ = run(16)
-    assert is_open(world) == [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 20]
+    assert (found["expired"].value, found["open"].value, found["closed"].value, found["without_home"].value) == (3, 12, 3, 1)
+    assert is_open(world) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 20]
     _ = run(17)
-    assert (is_open(world), is_open(world, "b")) == ([2, 3, 4, 5, 6, 7, 10, 11, 12, 20], [1])
+    assert is_open(world) == [4, 5, 6, 7, 8, 9, 10, 11, 12, 20]
+    _ = run(18)
+    assert (is_open(world), is_open(world, "b")) == ([4, 5, 6, 7, 8, 10, 11, 12, 20], [1])
 
 
-def test_every_planned_issue_closes_after_a_track_lost_its_label(world: World, run: Run) -> None:
-    track, item, below = world.add("plans", 1), world.add("a", 1), world.add("a", 2)
-    track["sub_issues_summary"]["total"] = 1
-    under(item, "plans", 1)
-    under(below, "a", 1)
-    _ = run(20)
-    assert (is_open(world), is_open(world, "plans")) == ([1, 2], [1])
+def test_a_track_or_its_repository_keeps_unfinished_work_forever(world: World, run: Run) -> None:
+    run.settings = SETTINGS.model_copy(update={"days": 1})
+    parent = world.add("plans", 1)
+    parent["sub_issues_summary"]["total"] = 1
+    under(world.add("a", 1), "plans", 1)
+    under(world.add("a", 2), "plans", 99)
+    sibling = world.add("a", 3)
+    under(sibling, "plans", 99)
+    world.label(sibling, "ready")
+    _ = run(3)
+    assert (is_open(world), is_open(world, "plans")) == ([3], [])
+    assert world.items["plans", 99]["state"] == "open"
 
 
-def test_every_planned_issue_closes_when_github_no_longer_shows_the_parents(world: World, run: Run) -> None:
-    for number in (1, 99):
-        world.items.pop(("a", number), None)
-        _ = world.add("a", number)
-    with pytest.raises(ValueError, match="no open issue belongs to a track"):
+def test_a_missing_track_goes_unnoticed_when_parent_links_remain(world: World, run: Run) -> None:
+    world.close(world.items["plans", 99])
+    under(world.add("a", 1), "plans", 99)
+    with pytest.raises(ValueError, match="no open issue is a track"):
         _ = run(20)
-    assert is_open(world) == [1]
+    assert run.written == []
 
 
-def test_an_agents_new_issue_waits_two_weeks_without_a_home(world: World, run: Run) -> None:
-    world.now = T0 + timedelta(days=10)
-    typed, filed, robot = (world.add("a", number) for number in (1, 2, 3))
-    filed["performed_via_github_app"] = {"slug": "agent"}
+def test_a_bot_gets_less_time_than_a_person(world: World, run: Run) -> None:
+    robot = world.add("a", 1)
     robot["user"] = {"login": "robot[bot]", "type": "Bot"}
     robot["author_association"] = "NONE"
-    _ = run(11)
+    _ = run(3)
     assert is_open(world) == [1]
-    # Brought back without a home, it has one more day, and then goes with a new comment.
-    filed.update(state="open", closed_at=None)
-    world.event(filed, "reopened")
-    _ = run(11.4)
-    assert is_open(world) == [1, 2]
-    _ = run(12)
-    assert (is_open(world), typed["state"]) == ([1], "open")
-    assert sum(path.endswith("/2/comments") for _, path in run.written) == 2
 
 
 def test_an_old_issue_that_was_brought_back_has_one_day(world: World, run: Run) -> None:
@@ -150,7 +162,7 @@ def test_an_old_issue_that_was_brought_back_has_one_day(world: World, run: Run) 
     item["performed_via_github_app"] = {"slug": "agent"}
     world.now = T0 + timedelta(days=12)
     world.event(item, "reopened")
-    _ = run(25.9)
+    _ = run(25.9, publish=False)
     assert is_open(world) == [1]
     _ = run(26)
     assert is_open(world) == []
@@ -159,6 +171,7 @@ def test_an_old_issue_that_was_brought_back_has_one_day(world: World, run: Run) 
 def test_one_run_closes_everything_after_a_wrong_setting(world: World, run: Run) -> None:
     for number in (1, 2, 3):
         _ = world.add("a", number)
+    run.settings = SETTINGS.model_copy(update={"most": 2})
     found = run(15)["expired"]
     assert (found.state, found.value, is_open(world)) == ("attention", 2, [3])
     assert "more are due" in found.detail
@@ -186,9 +199,9 @@ def test_an_issue_that_someone_just_took_is_closed(world: World, run: Run, monke
 def test_an_issue_closes_hours_after_it_was_opened_because_midnight_passed(world: World, run: Run) -> None:
     world.now = T0 + timedelta(days=10, hours=11, minutes=30)
     world.add("a", 1)["performed_via_github_app"] = {"slug": "agent"}
-    _ = run(11)
+    _ = run(24, publish=False)
     assert is_open(world) == [1]
-    _ = run(11.5)
+    _ = run(24.5)
     assert is_open(world) == []
 
 
@@ -250,3 +263,153 @@ def test_an_issue_in_a_left_out_repository_is_not_read(
     found = run(15)
     assert (item["state"], found["expired"].value) == ("open", 0)
     assert not any("/repos/example/old/" in path for path in world.asked)
+
+
+def test_the_queue_or_family_keeps_last_weeks_work_after_monday(world: World, run: Run) -> None:
+    items = {n: world.add("a", n) for n in range(3, 12)}
+    for item in items.values():
+        item["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T00:00:00Z"}
+    world.label(items[3], "ready")
+    world.say(items[3], "Dropped: old reason")
+    world.event(items[3], "reopened")
+    world.say(items[3], "Dropped: outsider", trust="NONE")
+    world.say(items[4], "Update\nDropped: the vendor has no such data")
+    _ = world.add("a", 20, pull=True, body="Closes #5")
+    world.say(items[6], "Waiting for: the vendor until 2027-01-10")
+    items[7]["milestone"] = {"title": "Week 2", "due_on": "2027-01-10T00:00:00Z"}
+    under(items[3], "a", 7)
+    items[8]["milestone"] = {"title": "Later", "due_on": None}
+    items[9]["assignees"] = [{"login": "ann"}]
+    world.label(items[10], "decision")
+    world.say(items[11], "Waiting for: the vendor until 2027-01-02")
+    world.say(items[11], "Dropped: no reply")
+    assert run(34)["expired"].value == 1  # only the undated issue
+    run.written.clear()
+    found = run(35)
+    assert is_open(world) == [5, 6, 7, 9, 10, 20]
+    assert (found["unexplained"].state, found["unexplained"].value) == ("attention", 1)
+    assert "#3" in found["unexplained"].detail
+    assert [path for _, path in run.written if path.endswith("/comments")] == ["/repos/example/a/issues/3/comments"]
+    assert world.events[items[3]["node_id"]][-3]["body"].startswith("Dropped: not finished in Week 1.")
+    assert run(36)["unexplained"].value == 0
+
+
+def test_a_queue_hides_old_ad_hoc_work_or_reports_a_recent_reopening(world: World, run: Run) -> None:
+    run.settings = SETTINGS.model_copy(update={"unlimited_labels": frozenset({"ongoing"})})
+    for n in range(9, 13):
+        item = world.add("a", n)
+        world.label(item, "ad-hoc")
+        world.label(item, "ready")
+    world.label(world.items["a", 10], "ongoing")
+    world.say(world.items["a", 11], "Waiting for: the vendor until 2027-01-10")
+    assert run(13)["too_old"].value == 0
+    world.event(world.items["a", 12], "reopened")
+    found = run(15)["too_old"]
+    assert (found.value, found.state, is_open(world)) == (1, "attention", [9, 10, 11, 12])
+    assert "#9" in found.detail and "15 days" in found.detail and "Dropped: <why>" in found.detail
+    assert [(row["number"], row["closes_on"]) for row in run.rows] == [(9, None)]
+
+
+@pytest.mark.parametrize("undated", [False, True])
+def test_unscheduled_work_misses_the_running_sprint_or_gets_tomorrows(
+        world: World, run: Run, undated: bool) -> None:
+    run.ledger = SPRINTS
+    for n, start in enumerate((-11, -4, 3), 1):
+        _ = milestone(world, n, T0 + timedelta(days=start))
+
+    run.settings = SETTINGS.model_copy(update={"days": 1})
+    items = {n: world.add("a", n) for n in range(13, 17)}
+    for n in (13, 14, 15, 16):
+        world.label(items[n], "ad-hoc")
+    world.close(items[15])
+    world.now = T0 + timedelta(days=1)
+    for n in (12, 17, 18, 19):
+        items[n] = world.add("a", n)
+    if undated:
+        for item in items.values():
+            item["milestone"] = {"title": "Later", "due_on": None}
+    _ = world.add("a", 20, pull=True, body="Refs #13")
+    world.label(items[16], "started")
+    items[16]["milestone"] = world.milestones[0]
+    world.label(items[17], "sprint")
+    items[18]["author_association"] = "NONE"
+    items[19]["assignees"] = [{"login": "ann"}]
+    assert run(1.5, publish=False)["kinds"].value == 0
+    assert run.written == []
+    found = run(1.5)
+    assert (found["kinds"].state, found["kinds"].value, found["closed"].value) == ("ok", 5, 0)
+    current = world.milestones[1]
+    assert run.local == [{"title": "Sprint 2", "number": 42, "description": current["description"], "due_on": current["due_on"]}]
+    assert items[12]["labels"] == items[19]["labels"] == [{"name": "ad-hoc"}]
+    for n in (13, 15, 16, 19):
+        assert items[n]["milestone"] == run.local[0]
+    for n in (12, 14):
+        assert not (items[n]["milestone"] or {}).get("due_on")
+    assert items[16]["state"] == "open"
+    assert len(run.written) == 7
+    run.written.clear()
+    assert run(2)["kinds"].value == 0
+    assert run.written == []
+
+
+def test_old_ad_hoc_work_is_closed_or_missed_until_the_next_run(world: World, run: Run) -> None:
+    world.label(world.add("a", 1), "ad-hoc")
+    world.label(world.add("a", 2), "ready")
+    found = run(15)
+    assert (found["expired"].value, found["too_old"].value, found["kinds"].value) == (0, 2, 1)
+    assert [(row["number"], row["closes_on"]) for row in run.rows] == [(1, None), (2, None)]
+
+
+def test_corrections_exceed_the_limit_or_repeat_on_retry(world: World, run: Run) -> None:
+    run.settings = SETTINGS.model_copy(update={"most": 1})
+    for n in (1, 2):
+        _ = world.add("a", n)
+    assert [run(1)["kinds"].value for _ in range(3)] == [1, 1, 0]
+    assert len(run.written) == 2
+
+
+def test_retry_after_milestone_creation_makes_a_duplicate(world: World, run: Run) -> None:
+    run.ledger = SPRINTS
+    run.settings = SETTINGS.model_copy(update={"most": 1})
+    _ = milestone(world)
+    item = world.add("a", 1)
+    world.label(item, "ad-hoc")
+    world.label(item, "started")
+
+    assert run(1)["kinds"].value == 0
+    assert run(1)["kinds"].value == 1
+    assert item["milestone"] == run.local[0]
+    assert len(run.written) == 2
+
+
+def test_retry_after_a_failed_close_loses_the_warning_or_repeats_the_comment(
+        world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = world.add("a", 1)
+    item["milestone"] = {"title": "Week 1", "due_on": "2027-01-03T00:00:00Z"}
+    with monkeypatch.context() as patch:
+        def fail(*_args: object, **_kwargs: object) -> None:
+            raise TimeoutError
+
+        patch.setattr(world, "close", fail)
+        with pytest.raises(TimeoutError):
+            _ = run(35)
+    assert run(35)["unexplained"].value == 1
+    assert sum(path.endswith("/comments") for _, path in run.written) == 1
+    assert sum(path.endswith("/labels") for _, path in run.written) == 1
+
+
+def test_two_publishers_can_act_on_the_same_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, ledger = tmp_path / "settings", tmp_path / "ledger"
+    _ = config.write_text(SETTINGS.model_dump_json())
+    _ = ledger.write_text(LEDGER.model_dump_json())
+
+    def check(*_args: object, **_kwargs: object) -> int:
+        with config.open("rb") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return 0
+
+    monkeypatch.setattr(issue_expiry, "run_check", check)
+    assert issue_expiry.main(["--config", str(config), "--ledger", str(ledger), "--publish",
+                              "--bucket", "b", "--cadence-minutes", "1", "--grace-minutes", "1"]) == 0
+    with config.open("rb") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
