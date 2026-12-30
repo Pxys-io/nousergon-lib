@@ -1173,13 +1173,13 @@ def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_coun
     # A digit that is not ASCII, past the six fraction digits fromisoformat reads.
     "starts: 2026-12-28T17:00:00.123456\uff17Z"])
 def test_a_plan_start_that_is_not_an_exact_rfc3339_time_falls_back_to_when_the_plan_was_made(description: str) -> None:
-    assert issue_ledger._starts(description) is None  # noqa: SLF001
+    assert issue_ledger.plan_start(description) is None
 
 
 def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
-    assert issue_ledger._starts("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)  # noqa: SLF001
+    assert issue_ledger.plan_start("starts: 2026-12-21t09:00:00z") == datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
 
 
 def test_a_plan_start_is_read_in_any_line_ending() -> None:
-    assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
+    assert issue_ledger.plan_start("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(
         2026, 12, 28, 17, tzinfo=timezone.utc)
