@@ -7,10 +7,10 @@ reports to it, so a worker that stops can't lose an issue.
 ``Tracker:`` line, or a claim in a work queue (``claims``) or in a tool's record in the bucket (``claim_records``). A
 record starts an issue at ``taken`` without a label or person. Claims that ended since the last run count too, unless
 the ledger already marked the issue done or dropped. An open pull request that names no open issue enters by itself.
-A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>``) that nothing started
-enters with its close, so that its proof is looked for too; one closed as not planned stays out. The authors in
-``ignored_authors`` are left out. The first run takes every open issue whose history holds such a start; an issue that
-closed before that run stays out.
+A closed sub-issue of a track (an issue of ``track_repository`` with a label ``track:<name>`` and a ``## Goal`` in its
+text; an issue with the label alone only names its track) that nothing started enters with its close, so that its proof
+is looked for too; one closed as not planned stays out. The authors in ``ignored_authors`` are left out. The first run
+takes every open issue whose history holds such a start; an issue that closed before that run stays out.
 
 **Where an item stands** is worked out from its whole GitHub history, so a missed event repairs itself. A run reads the
 history of each item that is in progress or that something touched since the last run. The first run of each UTC day
@@ -60,11 +60,10 @@ reader can show an item's whole path from its rows: the states it went through, 
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
-**Open reviews.** With ``reviews`` in the settings, ``reviews.json`` lists the covered pull requests still waiting
-for the configured reviewer, oldest request first. Every run reads the full list for the configured label. The plan
-shows the oldest open request naming each item, without changing its state, and the check reports requests older than
-``hours``. Like ``merged.json``, this is a snapshot, not another ledger table: GitHub keeps the history. GitHub's
-scheduled reminders post to chat and don't know which change asks for a review.
+**Open reviews.** ``reviews.key`` names the reviewer's record in the check's bucket. Each issue in ``reviewing``
+without an end counts from ``taken``. The check reports waits longer than ``reviews.hours``. The snapshot in
+``reviews.json`` lists all waits oldest first. Pull requests already read for the ledger supply titles and links
+to the items they name in the plan.
 
 **Each day's share.** With ``share`` in the settings, ``share.json``, next to it, has one row for each of the last 14
 days in the configured time zone, newest first, with the day, how many pull requests of the organization were merged
@@ -101,14 +100,14 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no inline types.
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from nousergon_lib.github_http import api_json, api_request, safe_urlopen
 from nousergon_lib.github_repos import org_repos
 from nousergon_lib.pg_schema import create_schema
 from nousergon_lib.required_env import required_env
-from nousergon_lib.review_request import pages, review_request
-from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
+from nousergon_lib.review_request import Sha
+from nousergon_lib.run_check import CLOCK_SKEW, Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
 if TYPE_CHECKING:
@@ -253,12 +252,11 @@ class Share(BaseModel):
 
 
 class Reviews(BaseModel):
-    """The label that asks for a review, whose answer counts, and how long to wait."""
+    """The reviewer's record in the check's bucket and how long to wait."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    label: str = Field(min_length=1)
-    reviewer: str = Field(min_length=1)
+    key: str = Field(min_length=1)
     hours: float = Field(gt=0, allow_inf_nan=False, strict=True)
 
 
@@ -574,7 +572,8 @@ def starts(item: Thing, past: History, pulls: Sequence[Thing], claim: Claim | Se
 
 
 def is_track(item: Thing, settings: Settings) -> bool:
-    return (item.repo_name == settings.track_repository and not item.is_pull
+    """Whether an issue is itself a track: it has a track label and says its goal. The label alone may only name a track."""
+    return (item.repo_name == settings.track_repository and not item.is_pull and item.goal is not None
             and any(label.startswith(TRACK_LABEL) for label in item.labels))
 
 
@@ -1054,7 +1053,7 @@ def cycle(github: GitHub, settings: Settings, pool: ThreadPoolExecutor) -> list[
     def track_of(one: Thing) -> Key | None:
         # GitHub nests sub-issues at most eight deep; an ancestor it does not show ends the walk. The walk follows parents
         # through any repository, but a track is what is_track says, the ledger's one definition: an issue of the track
-        # repository with a track label, so a labelled issue elsewhere is a sub-goal, not a track.
+        # repository with a track label and a goal, so a labelled issue elsewhere is a sub-goal, not a track.
         for _ in range(GITHUB_NESTING):
             key = one.parent
             if key is None:
@@ -1103,66 +1102,38 @@ def merged(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, 
     return sorted(rows.values(), key=lambda row: str(row["merged_at"]), reverse=True)
 
 
-class OpenReview(NamedTuple):
-    pull: Thing
-    commit: str
+@dataclass(frozen=True)
+class ReviewWait:
+    key: Key
     asked: datetime
+    commit: str | None
+    pull: Thing | None = None
 
     @property
     def name(self) -> str:
-        key = self.pull.key
-        return f"{key.repo}#{key.number}"
+        return f"{self.key.repo}#{self.key.number}"
 
     def hours(self, now: datetime) -> float:
         return max(0.0, (now - self.asked).total_seconds() / 3600)
 
     def row(self, now: datetime) -> dict[str, object]:
-        return {"table": "review", "pull": self.name, "title": self.pull.title, "url": self.pull.url,
+        return {"table": "review", "pull": self.name, "title": self.pull.title if self.pull else None,
+                "url": self.pull.url if self.pull else f"https://github.com/{self.key.repo}/pull/{self.key.number}",
                 "commit": self.commit, "asked": self.asked.isoformat(), "hours": round(self.hours(now), 1),
-                "items": [str(item) for item in sorted(self.pull.names)]}
+                "items": [str(item) for item in sorted(self.pull.names)] if self.pull else []}
 
 
-def read_reviews(github: GitHub, repos: Sequence[str], spec: Reviews) -> list[OpenReview]:
-    """Read open requests independently of the ledger's incremental reads."""
-    label = urllib.parse.quote(spec.label, safe="")
-
-    def read(repo: str) -> list[OpenReview]:
-        seen: set[int] = set()
-        found: list[OpenReview] = []
-        for item in pages(github.get, f"/repos/{repo}/issues?state=open&labels={label}"):
-            number, url = item.get("number"), item.get("html_url")
-            if type(number) is not int or number <= 0 or not isinstance(url, str):
-                raise TypeError("GitHub listed an item without its number or URL")
-            if "pull_request" not in item and url.endswith(f"/issues/{number}"):
-                continue
-            if (not _json(item.get("pull_request")) or not url.endswith(f"/pull/{number}")
-                    or not isinstance(item["body"], (str, type(None))) or not isinstance(item["title"], str)):
-                raise TypeError("GitHub listed a pull request without its details")
-            pull = thing(item)
-            if pull.key.repo != repo.lower():
-                raise ValueError("GitHub listed a pull request in the wrong repository")
-            if number not in seen:
-                seen.add(number)
-                request = review_request(github.get, repo, number, spec.label, spec.reviewer)
-                if request is not None and request.verdict is None:
-                    found.append(OpenReview(pull, request.commit, request.asked.astimezone(timezone.utc)))
-        return found
-
-    with ThreadPoolExecutor(READERS) as pool:
-        return sorted((one for group in pool.map(read, repos) for one in group), key=lambda one: (one.asked, one.pull.key))
-
-
-def review_figures(reviews: Sequence[OpenReview], spec: Reviews, now: datetime, observed_at: datetime) -> list[Measurement]:
+def review_figures(reviews: Sequence[ReviewWait], spec: Reviews, now: datetime, observed_at: datetime) -> list[Measurement]:
     oldest = round(reviews[0].hours(now), 1) if reviews else 0.0
     late = [one.name for one in reviews if one.hours(now) > spec.hours]
     detail = (f"waited more than {spec.hours:g} hours for a review: {', '.join(late[:NAMED])}"
               + (f" and {len(late) - NAMED} more" if len(late) > NAMED else ""))
     count_key, oldest_key = REVIEW_KEYS
     return [Measurement(key=count_key, state="ok", detail=str(len(reviews)), value=len(reviews),
-                        observed_at=observed_at, max_age=MAX_AGE, final_at=now),
+                        observed_at=observed_at, max_age=MAX_AGE, final_at=min(now, observed_at)),
             Measurement(key=oldest_key, state="attention" if late else "ok",
                         detail=detail if late else f"longest wait {oldest:g} hours", value=oldest,
-                        observed_at=observed_at, max_age=MAX_AGE, final_at=now)]
+                        observed_at=observed_at, max_age=MAX_AGE, final_at=min(now, observed_at))]
 
 
 def share(github: GitHub, settings: Settings, now: datetime) -> list[dict[str, object]]:
@@ -1219,11 +1190,13 @@ def blockers(github: GitHub, tracks: Iterable[tuple[Thing, Sequence[Thing]]],
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
          now: datetime, ranks: Mapping[int, int] | None = None,
          blocked: Mapping[Key, list[dict[str, object]]] | None = None,
-         reviews: Sequence[OpenReview] | None = None) -> list[dict[str, object]]:
+         reviews: Sequence[ReviewWait] | None = None) -> list[dict[str, object]]:
     """The rows of the console's plan page, which reads them by name. ``rank`` is null when unlisted or unknown."""
     places = {row.key: row for row in rows.values()}
-    oldest: dict[Key, OpenReview] = {}
+    oldest: dict[Key, ReviewWait] = {}
     for review in reviews or ():
+        if review.pull is None:
+            continue
         for key in review.pull.names:
             _ = oldest.setdefault(key, review)
     made: list[dict[str, object]] = []
@@ -1242,7 +1215,7 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
                                 else (DROPPED, None) if item.not_planned else (WAITING, "proof: it was closed without the ledger"))
             review = oldest.get(item.key)
             review_fields = {} if reviews is None else {"review_since": review.asked.isoformat() if review else None,
-                                                        "review_url": review.pull.url if review else None}
+                                                        "review_url": review.pull.url if review and review.pull else None}
             made.append({
                 "table": "item", "track": str(track.key), "item": str(item.key), "title": item.title, "url": item.url,
                 "order": order, "state": state, "waits_for": waits_for, "blocked_by": (blocked or {}).get(item.key, []),
@@ -1339,29 +1312,60 @@ def _record_key(item: object) -> Key | None:
     return Key(repo.lower(), int(number))
 
 
-def _record_claims(payload: Json, record: ClaimRecord, now: datetime) -> tuple[list[Claim], bool]:
-    """The claims in one record, and whether its ``ran_at`` is stale."""
+def _record_rows(s3: _RecordS3, bucket: str, path: str) -> tuple[datetime, list[Json]]:
+    body = s3.get_object(Bucket=bucket, Key=path)["Body"].read()
+    payload = _json(json.loads(body))
     ran_at = _time(payload.get("ran_at"))
     if ran_at is None or ran_at.tzinfo is None:
         raise ValueError("record has no readable ran_at")
     rows = payload.get("rows")
     if not isinstance(rows, list):
         raise ValueError("record has no rows list")
-    found: list[Claim] = []
-    for value in cast("list[object]", rows):
-        row = _json(value)
-        if row.get("table") != "issue":
+    return ran_at, [_json(value) for value in cast("list[object]", rows)]
+
+
+def _record_item(row: Json) -> tuple[Key, datetime, datetime | None]:
+    key = _record_key(row.get("item"))
+    taken = _time(row.get("taken"))
+    if key is None or taken is None or taken.tzinfo is None:
+        raise ValueError("issue row has no readable item or taken")
+    ended_value = row.get("ended")
+    ended = _time(ended_value) if ended_value is not None else None
+    if ended_value is not None and (ended is None or ended.tzinfo is None):
+        raise ValueError("issue row has an unreadable ended")
+    return key, taken, ended
+
+
+_REVIEW_COMMIT = TypeAdapter(Sha | None)
+
+
+def review_waits(bucket: str, spec: Reviews, now: datetime) -> tuple[datetime, list[ReviewWait]]:
+    s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
+    ran_at, rows = _record_rows(s3, bucket, spec.key)
+    if not -CLOCK_SKEW <= now - ran_at <= MAX_AGE:
+        raise ValueError("review record is not current")
+    waits: list[ReviewWait] = []
+    for row in rows:
+        table = row.get("table")
+        if not isinstance(table, str) or not table or table != table.strip():
+            raise ValueError("review record has no readable table")
+        if table != "issue":
             continue
-        key = _record_key(row.get("item"))
-        taken = _time(row.get("taken"))
-        if key is None or taken is None or taken.tzinfo is None:
-            raise ValueError("issue row has no readable item or taken")
-        ended_value = row.get("ended")
-        ended = _time(ended_value) if ended_value is not None else None
-        if ended_value is not None and (ended is None or ended.tzinfo is None):
-            raise ValueError("issue row has an unreadable ended")
-        found.append(Claim(key, record.owner, taken, ended))
-    return found, now - ran_at > MAX_AGE
+        stage = row.get("stage")
+        if not isinstance(stage, str) or not stage or stage != stage.strip():
+            raise ValueError("review record has no stage")
+        if stage != "reviewing":
+            continue
+        key, taken, ended = _record_item(row)
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", key.repo) or key.number < 1 or taken > ran_at + CLOCK_SKEW:
+            raise ValueError("invalid review item or start")
+        if ended is not None:
+            if not taken <= ended <= ran_at + CLOCK_SKEW:
+                raise ValueError("invalid review end")
+            continue
+        commit = _REVIEW_COMMIT.validate_python(row.get("commit"))
+        waits.append(ReviewWait(key, taken.astimezone(timezone.utc), commit))
+    return ran_at, sorted(waits, key=lambda one: (one.asked, one.key))
 
 
 def read_claim_records(bucket: str, settings: Settings, now: datetime,
@@ -1379,13 +1383,14 @@ def read_claim_records(bucket: str, settings: Settings, now: datetime,
         try:
             if s3 is None:
                 s3 = cast("_RecordS3", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 has no stubs
-            body = s3.get_object(Bucket=bucket, Key=record.key)["Body"].read()
-            found, stale = _record_claims(_json(json.loads(body)), record, now)
+            ran_at, rows = _record_rows(s3, bucket, record.key)
+            issues = (row for row in rows if row.get("table") == "issue")
+            found = [Claim(key, record.owner, taken, ended) for key, taken, ended in map(_record_item, issues)]
         except Exception:  # noqa: BLE001 - one bad record must not stop the run
             failures.append(f"claim record {record.owner} ({record.key}) cannot be read")
             failed.setdefault(record.owner, set())
             continue
-        if stale:
+        if now - ran_at > MAX_AGE:
             failures.append(f"claim record {record.owner} ({record.key}) is more than an hour old")
             failed.setdefault(record.owner, set()).update(one.key for one in found if one.ended is None)
         else:
@@ -1416,8 +1421,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
     github = GitHub(token)
     spec = settings.reviews
     # Fail an incomplete review read before even preparing the database.
-    reviews = read_reviews(github, covered, spec) if spec is not None else None
-    reviewed_at = datetime.now(timezone.utc) if spec is not None else now
+    reviewed_at, reviews = review_waits(bucket, spec, now) if spec is not None else (now, None)
     connect: Callable[[], Connection] | None = None
     rows: dict[str, Row] = {}
     since, opened, claims, last_run = None, now, [], None
@@ -1446,6 +1450,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         tracks = read_tracks(github, settings, now, pool)
         week = cycle(github, settings, pool)
         blocked = blockers(github, tracks, pool)
+    if reviews is not None:
+        reviews = [replace(one, pull=reading.things.get(one.key)) for one in reviews]
     ranks = read_ranks(github, settings)
     landed = merged(github, settings, now)
     shares = share(github, settings, now) if settings.share is not None else None
