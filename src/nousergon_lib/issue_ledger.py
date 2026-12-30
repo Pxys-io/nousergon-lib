@@ -60,6 +60,10 @@ null when the text has no such section. ``focus`` says whether the track has the
 ``paths.json`` has every move of each item that is on the plan or that moved within ``PATH_DAYS``, in order, so a
 reader can show an item's whole path from its rows: the states it went through, when, for whom, and what it waited for.
 
+With ``--publish``, ``lost`` checks each unclosed sprint through its due date (UTC). It counts issues that left
+(except moves to a later week) and each open track's shortfall against its saved priority count. Open, done and
+dropped priorities all count. A missing section counts as zero. Any loss is ``attention``.
+
 **What merged.** ``merged.json``, next to it, has one row for each pull request of the organization that was merged in
 the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
@@ -123,6 +127,7 @@ NEW_OWNER, PROOF, SUB_ISSUES, MISSING = "a new owner", "proof", "its open sub-is
 #: An item that waits for one of these is closed on GitHub, or not there.
 NOT_OPEN = frozenset({PROOF, SUB_ISSUES, MISSING})
 EXPECTED = ("books", "started", "in_progress", "waiting", "done", "dropped", "oldest_open_days", "proven_percent")
+LOST = "lost"
 REVIEW_KEYS = ("open_reviews", "oldest_review_hours")
 MAX_AGE = timedelta(hours=1)
 #: Read again on the next run: GitHub's lists can lag its events.
@@ -1421,6 +1426,45 @@ def _with_counts(row: Json) -> dict[str, object]:
     return {**row, "counts": counts}
 
 
+def lost(github: GitHub, settings: Settings, snapshots: Iterable[Json], tracks: Iterable[Thing], now: datetime) -> Measurement:
+    current = {str(track.key): track for track in tracks}
+    today = now.astimezone(timezone.utc).date()
+    total = 0
+    names: list[str] = []
+    for row in snapshots:
+        if row["closed_at"] or (row["due"] and date.fromisoformat(str(row["due"])) < today):
+            continue
+        for item in cast("list[Json]", row["items"]):
+            if item["state"] == "left":
+                total += 1
+                names.append(f"{item['item']} left {row['week']}")
+        for saved in cast("list[Json]", row["tracks"]):
+            name = str(saved["track"])
+            if name not in current:
+                # A track can lose its goal or label while still open, or have closed before PLAN_KEEPS.
+                repo, number = name.split("#")
+                if repo != settings.track_repository or not number.isdecimal():
+                    raise ValueError("invalid sprint track")
+                found = github.one(Key(f"{settings.org}/{repo}", int(number)))
+                if found is None:
+                    raise ValueError("cannot locate a track from the sprint")
+                current[name] = found
+            track = current[name]
+            if not track.is_open:
+                continue
+            before = saved["priorities"]
+            if before is not None and not isinstance(before, list):
+                raise ValueError("invalid sprint priorities")
+            fewer = len(cast("list[object] | None", before) or ()) - len(track.priorities or ())
+            if fewer > 0:
+                total += fewer
+                noun = "priority" if fewer == 1 else "priorities"
+                names.append(f"{name} has {fewer} {noun} fewer than when the sprint began")
+    return Measurement(key=LOST, state="attention" if total else "ok", value=total,
+                       detail=", ".join(names[:NAMED]) or "0", observed_at=datetime.now(timezone.utc),
+                       max_age=MAX_AGE, final_at=now)
+
+
 def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row], settings: Settings,
          now: datetime, ranks: Mapping[int, int] | None = None,
          blocked: Mapping[Key, list[dict[str, object]]] | None = None,
@@ -1719,8 +1763,8 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                 for snapshot in snapshots:
                     cursor.execute(SAVE_SPRINT, {**snapshot, "run_id": run_id,
                                    **{key: json.dumps(snapshot[key]) for key in ("tracks", "items", "ad_hoc")}})
-                snapshots = [_with_counts(row) for row in _sprint_rows(cursor, console_schema)]
             write(cursor, made, run_id, now)
+            snapshots = [_with_counts(row) for row in _sprint_rows(cursor, console_schema)]
             rows = current(cursor)
             cursor.execute(BROKEN)
             broken = [f"{rows[item].key} has a break in its rows" for (item,) in cast("list[tuple[str]]", cursor.fetchall())]
@@ -1732,6 +1776,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
         rows = {move.row.item: move.row for move in made}
         steps = []
         snapshots = [_with_counts(row) for row in snapshots]
+    losses = [lost(github, settings, snapshots, (track for track, _ in tracks), now)] if publish else []
     wrong = (record_problems + broken + disagreements(reading, rows, settings, archived)
              + (["the tracks' ranks can't be read"] if ranks is None else []))
     counts = figures(rows, now)
@@ -1760,6 +1805,7 @@ def measure(settings: Settings, check_id: str, console_schema: str, bucket: str,
                     observed_at=ended, max_age=MAX_AGE, final_at=now),
         *(Measurement(key=key, state="ok", detail=f"{value:g}", value=value, observed_at=ended, max_age=MAX_AGE, final_at=now)
           for key, value in counts.items()),
+        *losses,
         *(review_figures(reviews, spec, now, reviewed_at) if reviews is not None and spec is not None else [])]
 
 
@@ -1778,9 +1824,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         places = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['type']}" for error in exc.errors())
         parser.error(f"the settings are not valid: {places}")
     now, bucket = datetime.now(timezone.utc), cast("str", args.bucket)
+    expected = EXPECTED + ((LOST,) if publish else ()) + (REVIEW_KEYS if settings.reviews is not None else ())
     return run_check(
         check_id, lambda: measure(settings, check_id, cast("str", args.console_schema), bucket, publish, now),
-        label="Ledger of started issues", expected=EXPECTED + (REVIEW_KEYS if settings.reviews is not None else ()), bucket=bucket,
+        label="Ledger of started issues", expected=expected, bucket=bucket,
         cadence_minutes=cast("int", args.cadence_minutes), grace_minutes=cast("int", args.grace_minutes), publish=publish)
 
 
