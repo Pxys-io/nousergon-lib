@@ -75,7 +75,7 @@ class Repo:
             "GIT_CONFIG_NOSYSTEM": "1",
         }
         (folder / "template/hooks").mkdir(parents=True)
-        (folder / "template/hooks/pre-commit").symlink_to(PACKAGE / "pre-commit")
+        (folder / "template/hooks/commit-msg").symlink_to(PACKAGE / "commit-msg")
         self.git("init", "--quiet", f"--template={folder}/template")
         for key, value in {"user.name": "a", "user.email": "a@example.com"}.items():
             self.git("config", key, value)
@@ -108,3 +108,10 @@ def test_a_key_does_not_get_into_a_commit(repo: Repo) -> None:
 def test_a_commit_that_was_not_scanned_is_refused(repo: Repo) -> None:
     repo.env["PATH"] = os.environ["PATH"].replace(SCRIPTS, "")
     assert "kingfisher" in repo.commit("clean", "y", ok=False)
+
+
+def test_what_another_hook_stages_is_scanned_too(repo: Repo) -> None:
+    other = repo.folder / ".git/hooks/pre-commit"
+    other.write_text(f"#!/bin/sh\necho '{FOUND['nousergon-router-key']}' > made\ngit add made\n")
+    other.chmod(0o755)
+    assert "made" in repo.commit("clean", "y", ok=False)
