@@ -507,6 +507,9 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     track, old, held, idle = world.add("plans", 1), world.add("plans", 2), world.add("b", 1), world.add("a", 1)
     track["milestone"] = {"title": "Week 1", "due_on": "2027-01-07T08:00:00Z"}
     track["user"] = {"login": "helper"}
+    track["body"] = ("## Goal\r\n\r\nIt runs alone.\r\nMore words.\r\n\r\n## Priorities\r\n- [ ] The first\r\n- [x] The second\r\n"
+                     "- [X] The third (dropped: not needed)\r\n- a note\r\n\r\n## Done when\r\n- [ ] Not a priority\r\n")
+    world.label(track, "focus")
     for item in (track, old):
         world.label(item, "track:console")
     world.close(old)
@@ -535,7 +538,9 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
     item = {"table": "item", "track": "plans#1"}
     assert world.plans[-1] == [
         {"table": "track", "track": "plans#1", "title": "plans 1", "url": track["html_url"], "state": "open",
-         "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
+         "due": "2027-01-07", "milestone": "Week 1", "rank": 2, "goal": "It runs alone.", "focus": True,
+         "priorities": [{"text": "The first", "state": "open"}, {"text": "The second", "state": "done"},
+                        {"text": "The third (dropped: not needed)", "state": "dropped"}], "most": 15, "open": 2, "opened_7d": 4, "closed_7d": 2, "overdue": 0,
          "no_finish_line": 1},
         {**item, "item": "b#1", "title": "b 1", "url": held["html_url"], "order": 1, "state": "waiting",
          "waits_for": "the vendor", "blocked_by": [], "owner": "bob", "until": "2027-02-28", "moved_at": "2026-12-01T14:00:00+00:00"},
@@ -547,7 +552,7 @@ def test_the_plan_leaves_out_part_of_a_track_or_calls_an_item_what_it_is_not(wor
          "waits_for": "proof: it was closed without the ledger", "blocked_by": [], "owner": None, "until": None,
          "moved_at": "2026-12-01T14:00:00+00:00"},
         {"table": "track", "track": "plans#2", "title": "plans 2", "url": old["html_url"], "state": "closed",
-         "due": None, "milestone": None, "rank": 1, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
+         "due": None, "milestone": None, "rank": 1, "goal": None, "focus": False, "priorities": None, "most": 15, "open": 0, "opened_7d": 0, "closed_7d": 0, "overdue": 0,
          "no_finish_line": 0}]
     # Each plan item's whole path, for the console's one-click view of it.
     assert [(row["seq"], row["from"], row["to"], row["waits_for"]) for row in world.paths[-1] if row["item"] == "b#1"] == [

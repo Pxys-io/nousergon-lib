@@ -50,6 +50,10 @@ with whether each blocker is still open. Every author's track counts, also one i
 ``rank`` is its place
 in the ``priorities`` file; it is null for a track the file leaves out, and for every track when the file can't be read,
 which also puts the books out of balance so that an unknown order never reads as no order.
+It also carries what the track's own text says, so the
+list of priorities has one home: ``goal``, the first line under ``## Goal``; ``priorities``, the tasks under
+``## Priorities`` in order, each ``open``, ``done`` (ticked) or ``dropped`` (ticked, with ``(dropped: why)``); each is
+null when the text has no such section. ``focus`` says whether the track has the ``focus_label``.
 ``paths.json`` has every move of each item that is on the plan or that moved within ``PATH_DAYS``, in order, so a
 reader can show an item's whole path from its rows: the states it went through, when, for whom, and what it waited for.
 
@@ -276,6 +280,8 @@ class Settings(BaseModel):
     #: The file in the track repository that ranks the tracks, one ``<rank>. #<track> ...`` line each. A track it
     #: leaves out has no rank.
     priorities: str | None = None
+    #: The label of the tracks that this week's plan is about.
+    focus_label: str = "focus"
     quiet_hours: int = Field(gt=0)
     #: The title that names a week's plan: every milestone whose title starts with it, in any repository, is one. An
     #: issue on it is expected; one put on it after the plan starts is added. A milestone's description gives the start
@@ -345,6 +351,28 @@ _PROOF = re.compile(r"^[^\w\n]*(?:Proof|Landed by \w+)[^\w\n]*:[^\w\n]*" + _PULL
 _DROPPED = re.compile(r"^[ \t]*Dropped:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
+_TASK = re.compile(r"^[-*][ \t]+\[(?P<box>[ xX])\][ \t]+(?P<text>\S.*?)[ \t\r]*$", re.MULTILINE)
+_REASON = re.compile(r"\(dropped:[ \t]*\S", re.IGNORECASE)
+
+
+def _section(body: str, name: str) -> str | None:
+    """The text under the ``## name`` heading, up to the next heading of that level or above."""
+    found = re.search(rf"^##[ \t]+{name}[ \t\r]*$(.*?)(?=^##?[ \t]|\Z)", body, re.IGNORECASE | re.MULTILINE | re.DOTALL)
+    return found[1] if found else None
+
+
+def _goal(body: str) -> str | None:
+    return next((line.strip() for line in (_section(body, "Goal") or "").splitlines() if line.strip()), None)
+
+
+def _priorities(body: str) -> tuple[tuple[str, str], ...] | None:
+    section = _section(body, "Priorities")
+    if section is None:
+        return None
+    return tuple((task["text"], "open" if task["box"] == " " else "dropped" if _REASON.search(task["text"]) else "done")
+                 for task in _TASK.finditer(section))
+
+
 def _keys(matches: Iterable[re.Match[str]], repo: str) -> frozenset[Key]:
     """The issues that the matches name: ``#1`` is one of ``repo``, ``name#1`` and ``name-I1`` are of its owner."""
     found: set[Key] = set()
@@ -390,6 +418,9 @@ class Thing:
     names: frozenset[Key]
     #: Whether its text says when it is done.
     finish_line: bool
+    #: What a track's text says: its goal, and its priorities, each with its state. None without the section.
+    goal: str | None = None
+    priorities: tuple[tuple[str, str], ...] | None = None
     #: How many issues GitHub's dependencies say block it, open or closed.
     blocked_by: int = 0
 
@@ -430,7 +461,7 @@ def thing(payload: Json) -> Thing:
         assignees=tuple(login for one in cast("list[object]", payload.get("assignees") or []) if (login := _login(one))),
         parent=Key(parent[1].lower(), int(parent[2])) if parent else None,
         sub_issues=total, open_sub_issues=total > completed, closes=closes, names=closes | tracked,
-        finish_line=bool(_FINISH.search(body)),
+        finish_line=bool(_FINISH.search(body)), goal=_goal(body), priorities=_priorities(body),
         blocked_by=cast("int", _json(payload.get("issue_dependencies_summary")).get("total_blocked_by", 0)))
 
 
@@ -1199,7 +1230,10 @@ def plan(tracks: Iterable[tuple[Thing, Sequence[Thing]]], rows: Mapping[str, Row
     for track, items in tracks:
         made.append({"table": "track", "track": str(track.key), "title": track.title, "url": track.url,
                      "state": "open" if track.is_open else "closed", "due": track.due, "milestone": track.milestone,
-                     "rank": (ranks or {}).get(track.key.number),
+                     "rank": (ranks or {}).get(track.key.number), "goal": track.goal,
+                     "focus": settings.focus_label in track.labels,
+                     "priorities": None if track.priorities is None
+                     else [{"text": text, "state": state} for text, state in track.priorities],
                      "most": settings.track_items, **_counts(items, rows, now)})
         for order, item in enumerate(items, 1):
             row = rows.get(item.id) or places.get(item.key)
