@@ -133,6 +133,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `pr_rubric` †, `review_rubric`: Check a pull request body and its review answers.
 - `principles_review` †: Run review tools on a change and report only new findings.
 - `private_repo_check` †: Refuse general code in a private repository.
+- `pre-commit`: Refuse a commit that holds a key or a password. A git hook: point `core.hooksPath` at the folder that holds it. It applies `secret-rules.toml` with [Kingfisher](https://github.com/mongodb/kingfisher).
 - `repo_lines` †: Count lines per repository.
 
 ### Language models and documents

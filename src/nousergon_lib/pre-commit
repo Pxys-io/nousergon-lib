@@ -1,0 +1,10 @@
+#!/bin/bash
+# Refuses a commit that holds a key or a password (githooks(5), pre-commit): `git config core.hooksPath` names its folder.
+# Kingfisher scans what is staged (kingfisher-bin on PyPI). A line that is right ends in `kingfisher:ignore`.
+set -euo pipefail
+rules=$(dirname "$(realpath "$0")")/secret-rules.toml
+kingfisher scan . --staged --rules-path "$rules" --no-validate --redact --no-update-check --quiet >&2
+
+# core.hooksPath turns a repository's own hook off, so it runs here.
+own=$(git rev-parse --git-common-dir)/hooks/pre-commit
+if [[ -x $own && ! $own -ef $0 ]]; then exec "$own" "$@"; fi
