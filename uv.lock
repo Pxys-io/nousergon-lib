@@ -1160,6 +1160,7 @@ source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "cronsim" },
+    { name = "cryptography" },
     { name = "krepis" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1224,6 +1225,7 @@ requires-dist = [
     { name = "arcticdb", marker = "extra == 'arcticdb'", specifier = ">=6.11,<7" },
     { name = "boto3", specifier = ">=1.35.69" },
     { name = "cronsim", specifier = ">=2.6" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "jsonschema", marker = "extra == 'contracts'", specifier = ">=4.21" },
     { name = "jsonschema", marker = "extra == 'gates'", specifier = ">=4.21" },
