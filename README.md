@@ -137,7 +137,9 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 
 #### Before a push
 
-Set `core.hooksPath` to the absolute directory holding the packaged `pre-push` hook, `secrets.toml` and `publication.toml`. Git runs it even on versions before 2.54, without a per-repository pre-commit installation. It needs Gitleaks 8.30.1 and jq on PATH. It checks outgoing history with the shared and repository rules, honours the repository baseline, then runs any executable `.git/hooks/pre-push`. Set `git config nousergon.public true` to check publication rules too.
+Set `core.hooksPath` to the absolute directory holding the packaged `pre-push` hook, `secrets.toml` and `publication.toml`. The standard Git hook works before Git 2.54's config-based hooks and does not need a per-repository pre-commit installation. It needs Gitleaks 8.30.1 and jq on PATH.
+
+`secrets.toml` enables Gitleaks' built-in detectors for outgoing commits. The hook also checks any `.gitleaks.toml` rules and honours `.gitleaks-baseline.json` for secret findings. Set `git config nousergon.public true` to additionally check `publication.toml`. If the checks pass, Git's usual executable `hooks/pre-push` in the repository's Git directory still runs.
 
 ### Language models and documents
 

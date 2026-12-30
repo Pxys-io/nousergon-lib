@@ -17,10 +17,10 @@ def git(*args: str) -> str:
     return subprocess.check_output([GIT, *args], text=True).strip()
 
 
-def commit(content: str) -> str:
+def commit(content: str, *, message: str = "update") -> str:
     Path("notes.txt").write_text(content + "\n")
     git("add", "notes.txt")
-    git("commit", "-qm", "update")
+    git("commit", "-qm", message)
     return git("rev-parse", "HEAD")
 
 
@@ -45,6 +45,7 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hooks.mkdir()
     shutil.copy(PACKAGE / "pre-push", hooks)
     shutil.copy(PACKAGE / "publication.toml", hooks)
+    shutil.copy(PACKAGE / "secrets.toml", hooks)
     git("config", "core.hooksPath", str(hooks))
     commit("clean")
 
@@ -53,10 +54,7 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def rules(tmp_path: Path) -> Path:
     if not GITLEAKS or not shutil.which("jq"):
         pytest.skip("Requires Gitleaks and jq")
-    # Exercise Gitleaks' built-in detectors independently of changes to fleet policy.
-    path = tmp_path / "hooks/secrets.toml"
-    path.write_text("[extend]\nuseDefault = true\n")
-    return path
+    return tmp_path / "hooks/secrets.toml"
 
 
 def test_missing_shared_rules_block_push(rules: Path) -> None:
@@ -65,7 +63,7 @@ def test_missing_shared_rules_block_push(rules: Path) -> None:
 
 
 def test_missing_gitleaks_blocks_push(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    for name in ("git", "dirname", "realpath", "cat", "mktemp", "rm"):
+    for name in ("git", "realpath", "cat", "mktemp", "rm"):
         (tmp_path / name).symlink_to(shutil.which(name) or pytest.fail(name))
     monkeypatch.setenv("PATH", str(tmp_path))
     assert "Gitleaks is missing" in push(blocked=True)
@@ -77,7 +75,7 @@ def test_invalid_rules_block_without_printing_input(rules: Path) -> None:
 
 
 def test_key_removed_before_push_still_blocks(rules: Path) -> None:
-    first = commit(KEY)
+    first = commit(KEY, message=KEY)
     commit(KEY + "\nmore")
     commit("removed")
     assert f"github-pat\tnotes.txt\t1\t{first[:9]}" in push(blocked=True)
@@ -90,6 +88,14 @@ def test_new_branch_omits_remote_history_and_can_be_deleted(rules: Path) -> None
     commit("clean")
     push("topic")
     push(":topic")
+
+
+def test_known_remote_tip_is_excluded_without_a_tracking_ref(rules: Path) -> None:
+    commit(KEY)
+    git("push", "--no-verify", "origin", "main")
+    git("update-ref", "-d", "refs/remotes/origin/main")
+    commit("removed")
+    push()
 
 
 def test_publication_rules_only_apply_to_public_pushes(rules: Path) -> None:
@@ -107,6 +113,12 @@ def test_local_hook_receives_original_arguments_and_input_and_can_refuse(rules: 
     push(blocked=True)
     assert Path("args").read_text() == f"origin {git('remote', 'get-url', 'origin')}\n"
     assert Path("refs").read_text() == f"refs/heads/main {git('rev-parse', 'HEAD')} refs/heads/main {'0' * 40}\n"
+
+
+def test_hook_installed_in_git_directory_does_not_chain_to_itself(rules: Path) -> None:
+    Path(".git/hooks/pre-push").symlink_to(rules.with_name("pre-push"))
+    git("config", "--unset", "core.hooksPath")
+    push()
 
 
 def test_repository_rule_and_baseline_survive_a_rewritten_commit(rules: Path) -> None:

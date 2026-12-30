@@ -1,21 +1,22 @@
 #!/bin/bash
 # Git supplies one update per line. Keep stdin for the repository's own hook.
-set -eu
+set -euo pipefail
 fail() { echo "pre-push: $1" >&2; exit 1; }
-here=$(dirname "$(realpath "$0")")
-tmp=$(mktemp -d) || fail "Cannot create the scan directory."
+script=$(realpath "$0" 2>/dev/null) || fail "Cannot resolve the hook's location."
+here=${script%/*}
+tmp=$(mktemp -d 2>/dev/null) || fail "Cannot create the scan directory."
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/refs" || fail "Cannot read the updates."
 
 scan() {
-    local rules=$1 status=0
+    local rules=$1 status=0 report
     [[ -f $rules && -s $rules && -r $rules ]] || fail "Cannot read ${rules##*/}."
-    rm -f "$tmp/report"
-    gitleaks git --redact --config "$rules" --log-opts="$range" --exit-code 42 \
-        --report-format json --report-path "$tmp/report" </dev/null >/dev/null 2>&1 || status=$?
+    # Gitleaks redacts matches, not commit messages. Don't save its report to disk.
+    report=$(gitleaks git --redact --config "$rules" --log-opts="$range" --exit-code 42 \
+        --report-format json --report-path - </dev/null 2>/dev/null) || status=$?
     (( status == 0 || status == 42 )) || fail "Gitleaks failed to scan ${rules##*/}."
     # Match the action's baseline identity even after a squash changes the SHA.
-    jq -rs --slurpfile baseline "$2" --argjson status "$status" '
+    printf '%s' "$report" | jq -rs --slurpfile baseline "$2" --argjson status "$status" '
         def identity:
             if (.RuleID | type == "string" and length > 0) and (.File | type == "string" and length > 0)
                and ([.StartColumn, .EndColumn, .Entropy] | all(type == "number"))
@@ -26,9 +27,12 @@ scan() {
            or ($baseline | length != 1 or (.[0] | type != "array"))
         then error("invalid report or baseline") end |
         ($baseline[0] | map(identity)) as $accepted |
-        .[] | select(identity as $id | $accepted | index([$id]) == null) |
+            .[] | if (.StartLine | type == "number" and . > 0)
+                 and (.Commit | test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
+              then . else error("incomplete finding location") end |
+        select(identity as $id | $accepted | index([$id]) == null) |
         [.RuleID, .File, .StartLine, .Commit[:9]] | @tsv
-    ' "$tmp/report" > "$tmp/findings" 2>/dev/null || fail "Cannot read the scan report or baseline."
+    ' > "$tmp/findings" 2>/dev/null || fail "Cannot read the scan report or baseline."
     if [[ -s $tmp/findings ]]; then
         cat "$tmp/findings" >&2
         exit 1
@@ -59,5 +63,6 @@ while read -r ref local_oid remote_ref remote_oid; do
     if [[ $public == true ]]; then scan "$here/publication.toml" "$tmp/empty"; fi
 done < "$tmp/refs"
 
-hook=$(git rev-parse --git-common-dir)/hooks/pre-push
-if [[ -x $hook && ! $hook -ef $0 ]]; then "$hook" "$@" < "$tmp/refs"; fi
+git_dir=$(git rev-parse --git-common-dir 2>/dev/null) || fail "Cannot locate the repository's hooks."
+hook=$git_dir/hooks/pre-push
+if [[ -f $hook && -x $hook && ! $hook -ef $script ]]; then "$hook" "$@" < "$tmp/refs"; fi
