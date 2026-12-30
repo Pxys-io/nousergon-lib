@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -424,8 +425,13 @@ def test_a_missing_product_is_installed_once_and_a_failed_one_neither_stops_the_
     aws: Aws,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    on_host.block["package"] = "sample"
     assert deploy_missing(on_host, tmp_path) == 1
     assert on_host.systemd.active == {WORKER, TIMER} and aws.stored == ["ok"]
+    record = json.loads(aws.bodies[-1])
+    assert record["release"] == {"package": "sample", "version": "1.0"}
+    assert datetime.fromisoformat(record["live_since"]) == datetime.fromtimestamp(
+        (on_host.root / "current").lstat().st_mtime, timezone.utc)
     assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {"ok": False, "failed": ["absent/config.yaml"]}
     on_host.block["key_of_a_newer_version"] = 1
     assert (deploy_missing(on_host, tmp_path), on_host.calls) == (1, [])  # its own timer deploys it from here
@@ -456,12 +462,15 @@ def test_a_staged_product_and_a_stopped_first_install_are_deployed_again(
     aws: Aws,  # noqa: F811
 ) -> None:
     """Neither has a timer of its own that would."""
+    on_host.block["package"] = "sample"
     on_host.block["release"]["staged"] = True
     _ = deploy_missing(on_host, tmp_path)
     assert (on_host.root / "current").is_symlink() and not on_host.systemd.active
+    assert not {"release", "live_since"} & json.loads(aws.bodies[-1]).keys()
     on_host.block["release"]["staged"], on_host.tree = False, "b" * 40
     _ = deploy_missing(on_host, tmp_path)
     assert on_host.systemd.active == {WORKER, TIMER}
+    assert json.loads(aws.bodies[-1])["release"] == {"package": "sample", "version": "1.0"}
     current = (on_host.root / "current").resolve()
     host_release.Activation(current, None, None, "").write(on_host.root)
     _ = deploy_missing(on_host, tmp_path)
@@ -1795,3 +1804,33 @@ def test_an_installer_waiting_for_a_release_cannot_use_another_products_build(
     _product_lists(repository, {"products.yaml": "a/b"})
     assert repository.check() == 1
     assert capsys.readouterr().err.strip() == "products.yaml: installer a/b: no release was built for it"
+
+
+def test_the_record_dates_the_running_pin_even_after_rollback(
+    on_host: Host, tmp_path: Path, aws: Aws  # noqa: F811
+) -> None:
+    host = on_host
+    host.block["package"] = "sample"
+    argv = ["--config", str(host.write(tmp_path / "bootstrap")), "deploy"]
+    assert host_deploy.main(argv) == 0
+    first = json.loads(aws.bodies[-1])
+    assert first["release"] == {"package": "sample", "version": "1.0"}
+    assert host_deploy.main(argv) == 0
+    assert json.loads(aws.bodies[-1])["live_since"] == first["live_since"]
+
+    host.tree = "b" * 40
+    host.block["release"]["version"] = "2.0"
+    assert host_deploy.main(argv) == 0
+    assert json.loads(aws.bodies[-1])["release"]["version"] == "2.0"
+    host.tree = "c" * 40
+    host.block["release"]["version"] = "3.0"
+    host.failing = f"{host.tree}/config/probe"
+    assert host_deploy.main(argv) == 1
+    restored = json.loads(aws.bodies[-1])
+    assert restored["release"] == {"package": "sample", "version": "2.0"}
+    assert restored["live_since"] > json.loads(aws.bodies[-2])["live_since"]
+
+    host.not_ready = True
+    assert host_deploy.main(argv) == 1
+    failed = json.loads(aws.bodies[-1])
+    assert "release" not in failed and "live_since" not in failed

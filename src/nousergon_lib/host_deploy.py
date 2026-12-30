@@ -99,6 +99,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, suppress
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
 from threading import Lock
@@ -118,7 +119,7 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nousergon_lib import component_registry, host_files, host_release
+from nousergon_lib import component_registry, fleet_check_result, host_files, host_release
 from nousergon_lib.artifact_freshness import registry_problems
 from nousergon_lib.github_app import CredentialConfig, GitHubAppTokenError, build_app_jwt
 from nousergon_lib.host_release import (
@@ -744,17 +745,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         deploy_idle.forget(block.root)
         return host_release.set_aside(spec(block, candidate=candidate))
     if name == "deploy":
-        release, started = spec(block, candidate=candidate), time.time()
-        deployer = host_release.Deployer(release)
-        store = _print_result if candidate else host_release.publisher(release, deployer.findings)
-
-        def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
-            deploy_idle.forget(block.root)
-            store(status, summary)
-            if status == "ok" and block.credentials:
-                _let_the_next_runs_be_short(block, started)
-
-        return host_release.main(release, publish=publish, deployer=deployer)
+        return _deploy(block, candidate=candidate)
     if name == "contract":
         return host_release.describe(block.product, block.metric.namespace, alarm)
     check(config, block)
@@ -762,6 +753,34 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
         app_signing_works()
     print(json.dumps({"ok": True}))
     return 0
+
+
+def _deploy(block: Deploy, *, candidate: bool = False) -> int:
+    release, started = spec(block, candidate=candidate), time.time()
+    deployer = host_release.Deployer(release)
+
+    def emit(fields: host_release.DeployResult) -> str | None:
+        envelope = fleet_check_result.build(**fields)
+        # Activation and rollback replace the link. An unchanged run leaves its mtime alone.
+        link = block.root / "current"
+        with suppress(Exception):  # An unreadable pin must not keep the result from being published.
+            current = host_release.linked(link)
+            if current and not host_release.Activation.read(block.root):
+                pin = deployer.pin(current)
+                if pin.package and pin.version and not pin.staged and (fields["status"] == "ok" or deployer.live(current)):
+                    since = datetime.fromtimestamp(link.lstat().st_mtime, timezone.utc)
+                    envelope.update(release={"package": pin.package, "version": pin.version}, live_since=since.isoformat())
+        return fleet_check_result.emit(envelope)
+
+    store = _print_result if candidate else host_release.publisher(release, deployer.findings, emit=emit)
+
+    def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
+        deploy_idle.forget(block.root)
+        store(status, summary)
+        if status == "ok" and block.credentials:
+            _let_the_next_runs_be_short(block, started)
+
+    return host_release.main(release, publish=publish, deployer=deployer)
 
 
 def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
@@ -834,14 +853,14 @@ def deploy_missing(listed: Path, repository: Path, *, rehearsal: bool) -> int:
             if not rehearsal and _deploys_itself(wanted):
                 outcome = "deploys itself"
             else:
-                _ = load(repository / file)  # this run acts on the section, so it must know every key
+                block = load(repository / file)  # this run acts on the section, so it must know every key
                 if not (wanted.root / "current").is_symlink():
                     # A first install that failed is tried again: nothing runs that holding it protects, and on
                     # a new host the cause is often what another product or the network did not bring yet.
                     for held in (*wanted.root.glob("held/*"), *wanted.root.glob("releases/*/.held")):
                         held.unlink()
-                run = host_release.rehearse if rehearsal else host_release.main
-                outcome = ("rehearsed" if rehearsal else "installed") if run(wanted) == 0 else "failed"
+                status = host_release.rehearse(wanted) if rehearsal else _deploy(block)
+                outcome = ("rehearsed" if rehearsal else "installed") if status == 0 else "failed"
         except Exception as failure:  # the other products are still installed
             outcome = f"failed: {reason(failure)}"
         if outcome.startswith("failed"):

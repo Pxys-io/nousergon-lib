@@ -20,7 +20,7 @@ import pytest
 from moto import mock_aws
 from pydantic import ValidationError
 
-from nousergon_lib import issue_ledger
+from nousergon_lib import fleet_check_result, issue_ledger, run_check
 from nousergon_lib.run_check import Measurement
 
 T0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
@@ -71,10 +71,13 @@ class World:
         self.moved: dict[tuple[str, int], tuple[str, int]] = {}
         self.broken = ""
         self.asked: list[str] = []
+        self.compares: dict[str, str] = {}
+        self.merge_shas: dict[tuple[str, int], str] = {}
         self.children: dict[int, list[dict[str, Any]]] = {}
         self.plans: list[list[dict[str, Any]]] = []
         self.paths: list[list[dict[str, Any]]] = []
         self.merges: list[Any] = []
+        self.live: list[Any] = []
         self.shares: list[list[dict[str, Any]]] = []
         self.reviews: list[list[dict[str, Any]]] = []
         self.incomplete = False
@@ -132,6 +135,7 @@ class World:
             start, end = window.split("..")
             def within(when: str) -> bool:
                 return start <= when <= end
+        only = re.search(r"^repo:\S+/([^\s]+)", query)
         repos = set(re.findall(r"-repo:\S+/([^\s]+)", query))
         phrases = [phrase.lower() for phrase in re.findall(r'NOT "([^"]*)"', query)]
         author = re.search(r"\bauthor:(\S+)", query)
@@ -139,6 +143,8 @@ class World:
         for item in self.items.values():
             merged_at = (item.get("pull_request") or {}).get("merged_at") or ""
             if not merged_at or not within(merged_at):
+                continue
+            if only and not item["repository_url"].endswith("/" + only[1]):
                 continue
             if item["repository_url"].rsplit("/", 1)[-1] in repos:
                 continue
@@ -165,7 +171,14 @@ class World:
             if params.get("per_page") == ["1"]:
                 return {"incomplete_results": self.incomplete or self.incomplete_counts,
                         "total_count": len(self._search(query)), "items": []}, ""
-            return {"incomplete_results": self.incomplete, "items": self._search(query)}, ""
+            items = self._search(query)
+            return {"incomplete_results": self.incomplete, "total_count": len(items), "items": items}, ""
+        if pull := re.fullmatch(r"/repos/example/(\w+)/pulls/(\d+)", path):
+            return {"merge_commit_sha": self.merge_shas[pull[1], int(pull[2])]}, ""
+        if "/compare/" in path:
+            if path not in self.compares:
+                raise urllib.error.HTTPError(path, 404, "Not Found", Message(), None)
+            return {"status": self.compares[path]}, ""
         repo = path.split("/")[3]
         since = re.search(r"since=([^\s&]+)", path)
         found = [item for (name, _), item in self.items.items() if name == repo
@@ -212,7 +225,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(issue_ledger, "api_json", world.api)
     monkeypatch.setattr(issue_ledger, "safe_urlopen", world.urlopen)
     def store_rows(_id: str, rows: Any, *, name: str = "rows", **_: object) -> None:
-        {"rows": world.plans, "merged": world.merges, "share": world.shares, "paths": world.paths, "reviews": world.reviews}[name].append(rows)
+        {"rows": world.plans, "merged": world.merges, "live": world.live, "share": world.shares,
+         "paths": world.paths, "reviews": world.reviews}[name].append(rows)
     monkeypatch.setattr(issue_ledger, "store_rows", store_rows)
     monkeypatch.setattr(issue_ledger, "org_repos", lambda _org, _token: [
         {"full_name": f"example/{name}", "name": name, "archived": name in world.archived} for name in ("a", "b", "plans", "old", "past")])
@@ -600,6 +614,7 @@ def test_a_ledger_without_reviews_reads_and_measures_nothing_more(world: World) 
     measured = issue_ledger.measure(SETTINGS, "issue-ledger", "console", "bucket", False, world.now)
     assert {one.key for one in measured} == set(issue_ledger.EXPECTED)
     assert not world.reviews
+    assert world.live == [[]]
     assert not any("labels=" in path or "/pulls/" in path or "/activity?" in path for path in world.asked)
 
 
@@ -1183,3 +1198,139 @@ def test_a_plan_start_in_lower_case_is_read_as_rfc3339_allows() -> None:
 def test_a_plan_start_is_read_in_any_line_ending() -> None:
     assert issue_ledger._starts("The plan.\r\nStarts: 2026-12-28T17:00:00Z\r\n") == datetime(  # noqa: SLF001
         2026, 12, 28, 17, tzinfo=timezone.utc)
+
+
+def deploy_record(product: str, version: str, at: datetime) -> None:
+    check = f"{product}_deploy"
+    envelope = fleet_check_result.build(check_id=check, label="deploy", status="ok", summary="running",
+                                       cadence_minutes=90, now=at)
+    envelope.update(release={"package": "a", "version": version}, live_since=iso(at))
+    write_record(fleet_check_result.key_for(check), envelope)
+
+
+def live_rows() -> list[dict[str, Any]]:
+    body = boto3.client("s3").get_object(Bucket="bucket", Key="ops/checks/issue-ledger/live.json")["Body"]
+    return json.loads(body.read())["rows"]
+
+
+@mock_aws
+def test_an_upgrade_keeps_the_first_live_time_and_a_rollback_can_clear_it(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(issue_ledger, "store_rows", run_check.store_rows)
+    settings = issue_ledger.Settings.model_validate({**SETTINGS.model_dump(), "deploys": ["first_deploy", "second_deploy"]})
+    world.now -= timedelta(days=46)
+    world.close(world.add("a", 1, pull=True), merged=True)
+    world.now = T0 - timedelta(hours=2)
+    world.close(world.add("b", 1, pull=True), merged=True)
+    world.add("a", 2)
+    world.close(world.request("a", 3, body="Fixes #2"), merged=True)
+    sha = "a" * 40
+    world.merge_shas["a", 3] = sha
+    compare = f"/repos/example/a/compare/{sha}...v"
+    world.compares = {compare + "4": "behind", compare + "5": "identical", compare + "6": "ahead"}
+
+    def run(at: datetime, version: str) -> list[dict[str, Any]]:
+        deploy_record("first", version, at)
+        deploy_record("second", "4", at)
+        world.now = at + timedelta(minutes=20)
+        assert not issue_ledger.live(issue_ledger.GitHub("t"), settings, "issue-ledger", "bucket", world.now, True)
+        row, = live_rows()
+        assert (row["repo"], row["pull"], row["merge_sha"], row["issues"]) == ("example/a", 3, sha, ["a#2"])
+        return row["products"]
+
+    assert [p["live_since"] for p in run(T0 - timedelta(hours=1), "4")] == [None, None]
+    first, second = run(T0, "5")
+    assert (first["product"], first["live_since"], second["product"], second["live_since"]) == ("first", iso(T0), "second", None)
+    tomorrow = T0 + timedelta(days=1)
+    assert run(tomorrow, "6")[0]["live_since"] == iso(T0)
+    assert run(tomorrow + timedelta(minutes=30), "4")[0]["live_since"] is None
+    assert [path for path in world.asked if "/compare/" in path] == list(world.compares)
+
+    write_record(fleet_check_result.key_for("first_deploy"), b"private text")
+    world.now += timedelta(hours=2)
+    books = issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)[0]
+    assert issue_ledger.live(issue_ledger.GitHub("t"), settings, "issue-ledger", "bucket", world.now, True)
+    assert books.state == "attention" and "cannot be read" in books.detail and "stale" in books.detail
+    assert all(p["unknown"] and p["live_since"] is None for p in live_rows()[0]["products"])
+
+
+@mock_aws
+def test_an_incomplete_comparison_or_unreadable_history_cannot_replace_live_times(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(issue_ledger, "store_rows", run_check.store_rows)
+    settings = SETTINGS.model_copy(update={"deploys": ("first_deploy",)})
+    world.close(world.request("a", 1), merged=True)
+    sha = "b" * 40
+    world.merge_shas["a", 1] = sha
+    compare = f"/repos/example/a/compare/{sha}...v"
+    world.compares = {compare + "5": "ahead", compare + "6": "invalid"}
+    github = issue_ledger.GitHub("t")
+    deploy_record("first", "5", T0)
+    assert not issue_ledger.live(github, settings, "issue-ledger", "bucket", T0, True)
+    later = T0 + timedelta(hours=2)
+    assert issue_ledger.live(github, settings, "issue-ledger", "bucket", later, True)
+    before = live_rows()
+    product, = before[0]["products"]
+    assert product["unknown"] and product["live_since"] == iso(T0)
+    with pytest.raises(ValueError, match="newer live snapshot"):
+        issue_ledger.live(github, settings, "issue-ledger", "bucket", T0, True)
+    assert live_rows() == before
+
+    deploy_record("first", "6", later)
+    with pytest.raises(ValueError, match="comparison"):
+        issue_ledger.live(github, settings, "issue-ledger", "bucket", later, True)
+    assert live_rows() == before
+    del world.compares[compare + "6"]
+    with pytest.raises(urllib.error.HTTPError) as missing:
+        issue_ledger.live(github, settings, "issue-ledger", "bucket", later, True)
+    assert missing.value.code == 404
+    assert live_rows() == before
+
+    # A snapshot without the previous deploy mappings is partial, even if its rows are readable.
+    write_record("ops/checks/issue-ledger/live.json", {"generated_utc": iso(later), "rows": before})
+    with pytest.raises(ValidationError):
+        issue_ledger.live(github, settings, "issue-ledger", "bucket", later, True)
+    assert live_rows() == before
+
+
+@mock_aws
+def test_a_missing_deploy_does_not_hide_new_merges_after_an_empty_snapshot(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(issue_ledger, "store_rows", run_check.store_rows)
+    settings = SETTINGS.model_copy(update={"deploys": ("first_deploy",)})
+    deploy_record("first", "5", T0)
+    github = issue_ledger.GitHub("t")
+    assert not issue_ledger.live(github, settings, "issue-ledger", "bucket", T0, True)
+    assert live_rows() == []
+
+    boto3.client("s3").delete_object(Bucket="bucket", Key=fleet_check_result.key_for("first_deploy"))
+    world.now += timedelta(minutes=5)
+    world.close(world.request("a", 1), merged=True)
+    world.merge_shas["a", 1] = "a" * 40
+    problems = issue_ledger.live(github, settings, "issue-ledger", "bucket", world.now, True)
+    assert len(problems) == 1 and "cannot be read" in problems[0]
+    row, = live_rows()
+    assert (row["repo"], row["pull"]) == ("example/a", 1)
+    assert row["products"] == [{"product": "first", "version": "5", "live_since": None, "unknown": True}]
+    assert not any("/compare/" in path for path in world.asked)
+
+
+def test_the_search_limit_does_not_lose_merges_in_a_busy_package() -> None:
+    start, end = T0, T0 + timedelta(seconds=1)
+
+    def search(path: str) -> tuple[object, str]:
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        span = params["q"][0].split("merged:")[1]
+        numbers = {f"{iso(start)}..{iso(end)}": range(1001), f"{iso(start)}..{iso(start)}": range(500),
+                   f"{iso(end)}..{iso(end)}": range(500, 1001)}[span]
+        page = int(params.get("page", ["1"])[0])
+        items = [{"number": n} for n in numbers[(page - 1) * 100:page * 100]]
+        following = path.split("&page=")[0] + f"&page={page + 1}"
+        link = f'<{following}>; rel="next"' if page * 100 < min(len(numbers), 1000) else ""
+        return {"total_count": len(numbers), "incomplete_results": False, "items": items}, link
+
+    rows = issue_ledger._merges(issue_ledger.GitHub("t", search), "example/a", start, end)  # noqa: SLF001
+    assert [row["number"] for row in rows] == list(range(1001))
