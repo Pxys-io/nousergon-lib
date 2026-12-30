@@ -1262,6 +1262,78 @@ def test_focus_changes_rewrite_a_started_week_or_freeze_a_draft(world: World) ->
     assert fixed["tracks"] == [track] and fixed["items"] == []
 
 
+def test_an_issue_off_the_sprint_stays_lost_until_restored_or_moved_later(world: World, ledger: Ledger) -> None:
+    week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
+    item = world.add("a", 1)
+    put(world, item, week)
+    ledger.run(settings=SPRINTS)
+    put(world, item, None)
+    for _ in range(2):
+        lost = ledger.run(settings=SPRINTS)["lost"]
+        assert (lost.state, lost.value, lost.detail) == ("attention", 1, "a#1 left Sprint 1")
+    put(world, item, week)
+    restored = ledger.run(settings=SPRINTS)["lost"]
+    assert (restored.state, restored.value) == ("ok", 0)
+    put(world, item, later)
+    assert ledger.run(settings=SPRINTS)["lost"].value == 0
+
+
+def test_a_lost_issue_still_warns_after_the_due_date_or_sprint_closure(world: World) -> None:
+    item = world.add("a", 1)
+    put(world, item, milestone(world))
+    original = snapshots(world)
+    put(world, item, None)
+    left = snapshots(world, original)
+    github = issue_ledger.GitHub("t")
+    due = T0 + timedelta(days=6)
+    assert issue_ledger.lost(github, SPRINTS, left.values(), [], due).value == 1
+    tomorrow = due + timedelta(days=1)
+    assert issue_ledger.lost(github, SPRINTS, left.values(), [], tomorrow).value == 0
+    world.close(sprint_issue(world, 1, ""))
+    closed = snapshots(world, left)
+    assert issue_ledger.lost(github, SPRINTS, closed.values(), [], due).value == 0
+
+
+def test_removed_priorities_are_lost_but_reworded_or_dropped_ones_still_count(world: World) -> None:
+    milestone(world)
+    three = GOAL + "\n## Priorities\n- [ ] first\n- [x] second\n- [ ] third"
+    five = three + "\n- [ ] fourth\n- [ ] fifth"
+    track = world.add("plans", 1, body=five)
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    original = snapshots(world)
+
+    def check(body: str) -> Measurement:
+        track["body"] = body
+        return issue_ledger.lost(issue_ledger.GitHub("t"), SPRINTS, original.values(), [issue_ledger.thing(track)], world.now)
+
+    lost = check(three)
+    assert (lost.state, lost.value) == ("attention", 2)
+    assert lost.detail == "plans#1 has 2 priorities fewer than when the sprint began"
+    assert check(five.replace("first", "new wording")).value == 0
+    assert check(three + "\n- [x] fourth (dropped: late)\n- [x] fifth (dropped: late)").value == 0
+    assert check(five + "\n- [ ] sixth").value == 0
+    assert check(GOAL).value == 5
+    world.close(track)
+    assert check(GOAL).value == 0
+
+
+def test_a_track_missing_from_the_plan_is_mistaken_for_a_closed_track(world: World) -> None:
+    milestone(world)
+    track = world.add("plans", 1, body=GOAL + "\n## Priorities\n- [ ] first")
+    world.label(track, "track:x")
+    world.label(track, "focus")
+    original = snapshots(world)
+    github = issue_ledger.GitHub("t")
+    track["body"] = ""
+    assert issue_ledger.lost(github, SPRINTS, original.values(), [], world.now).value == 1
+    world.close(track)
+    assert issue_ledger.lost(github, SPRINTS, original.values(), [], world.now).value == 0
+    del world.items["plans", 1]
+    with pytest.raises(ValueError, match="cannot locate a track"):
+        issue_ledger.lost(github, SPRINTS, original.values(), [], world.now)
+
+
 def test_moved_issues_lose_their_reason_or_count_twice_on_a_retry(world: World) -> None:
     week, later = milestone(world), milestone(world, 2, T0 + timedelta(days=7))
     done, moved, dropped, added = (world.add("a", i) for i in range(1, 5))
@@ -1317,7 +1389,8 @@ invalid
 Look again.
 ## Note
 One more.""")
-    issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
+    measured = issue_ledger.measure(SPRINTS, "issue-ledger", "console", "bucket", False, world.now)
+    assert "lost" not in {one.key for one in measured}
     assert world.cycles == [[]]
     future, running = world.sprints[0]
     assert [one["item"] for one in future["ad_hoc"]] == ["a#4"]
