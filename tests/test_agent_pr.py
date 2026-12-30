@@ -59,6 +59,7 @@ class GitHub:
         self.enqueued: object = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "Q"}}}}
         self.posted: object = None
         self.open_pulls: list[object] = []
+        self.events: list[object] = []
         self.comments: list[object] = []
         self.reviews: list[object] = []
         self.held: list[list[dict[str, object]]] = [[]]
@@ -97,6 +98,7 @@ class GitHub:
             "/rulesets/1": {"rules": rules},
             "/branches/main/protection": {},
             "head=acme:fix": self.open_pulls,
+            "/issues/7/events?per_page=100": self.events,
             "/issues/7/comments?per_page=100": self.comments,
             "/collaborators/owner/permission": {"permission": "admin"},
             "/collaborators/outsider/permission": {"permission": "read"},
@@ -143,6 +145,8 @@ def case(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(agent_pr, "GITHUB", f"file://{tmp_path}")
     monkeypatch.setattr(agent_pr, "POLL_SECONDS", 0)
     monkeypatch.setattr(agent_pr, "mode_token", lambda config, mode, repo: "secret-token")
+    monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
+    monkeypatch.setenv("AGENT_PR_BOT", "robot[bot]")
     made = Case()
     made.change("code.py", "a = 2\n")
     return made
@@ -223,6 +227,58 @@ def test_a_body_that_leaves_the_merge_to_a_person_is_merged(case):
 
 
 ASK = ("POST", "/repos/acme/app/issues/7/labels", {"labels": ["gate:operator"]})
+
+
+def test_an_agent_queues_what_waits_for_a_person(case):
+    case.github.queue = True
+    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
+    assert case.github.writes == []
+
+
+def test_an_approved_change_stays_stuck_or_an_old_approval_lets_it_through(case):
+    case.github.pull["labels"].append({"name": agent_pr.ASK_LABEL})
+    comment = {"user": _user("owner"), "body": f"approve {case.head}", "created_at": "T1", "updated_at": "T1",
+               "performed_via_github_app": None}
+    case.github.comments = [{**comment, "body": "approve " + "0" * 40}, {**comment, "user": _user("outsider")},
+                            {**comment, "updated_at": "T2"}, {**comment, "performed_via_github_app": {"slug": "agent"}}]
+    assert case.run("merge")["reason"] == "person_merges"
+    assert case.github.writes == []
+    case.github.comments.append(comment)
+    assert case.run("merge")["state"] == "merged"
+
+
+@pytest.mark.parametrize("login", ["outsider", "other[bot]", None])
+def test_an_agent_takes_the_label_off_and_merges(case, login):
+    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login) if login else None},
+                          {"event": "unlabeled", "label": {"name": "bug"}, "actor": _user("owner")}]
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("refused", "person_merges")
+    assert case.github.writes == []
+
+
+def test_an_unreadable_second_page_hides_a_label_removal(case, monkeypatch):
+    events = f"{ISSUES}/7/events?per_page=100"
+
+    def api(method, path, token, body=None):
+        if path == events:
+            return [{"event": "assigned"}], f'<{events}&page=2>; rel="next"'
+        if path == f"{events}&page=2":
+            raise http.client.IncompleteRead(b"secret-token")
+        return case.github(method, path, token, body)
+
+    monkeypatch.setattr(agent_pr, "api_json", api)
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "github_IncompleteRead")
+    assert "secret-token" not in case.output
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize("login", ["owner", "robot[bot]"])
+def test_a_change_stays_stuck_after_the_operator_or_bot_lifts_the_hold(case, login):
+    case.github.events = [{"event": "unlabeled", "label": {"name": agent_pr.ASK_LABEL}, "actor": _user(login)}]
+    assert case.run("merge")["state"] == "merged"
 
 
 def test_a_red_line_refusal_puts_the_pull_request_on_the_operators_list(case):

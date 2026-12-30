@@ -27,6 +27,8 @@ the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``ma
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, the change is on a red line, its own ``Merge:`` line
 leaves it to a person, it cannot be classified, or the review it needs has not passed this commit. It never approves, and never asks GitHub to bypass a rule.
+With :data:`ASK_LABEL`, it also needs an unedited ``approve SHA`` comment from ``AGENT_PR_APPROVER``, the red-line
+approver's login. Only that login or the App's own login (``AGENT_PR_BOT``) can lift the hold by removing the label.
 
 ``review`` writes GitHub's own review of exactly that commit, so a later commit needs a new one. It refuses when the
 reviewer is of the model family that wrote the change (:func:`~nousergon_lib.merge_policy.reviewers`). Give it an App of
@@ -64,7 +66,7 @@ from nousergon_lib.merge_policy import Family, complexity_of, may_judge, review_
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, reviews_of
+from nousergon_lib.redline.approval import VOTES, Comment, reviews_of, said_yes
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -246,6 +248,32 @@ def _pages(repo: Repository, path: str, field: str | None = None) -> Iterable[Js
         page, link = repo.call("GET", path)
         yield from _rows(_obj(page).get(field) if field else page)
         path = _next(link)
+
+
+def _label_name(row: Json) -> str:
+    name = row.get("name")
+    if not isinstance(name, str) or not name:
+        raise Stopped("failed", "github_answer_malformed")
+    return name
+
+
+def _person_merges(repo: Repository, pull: int, head: str, labels: Sequence[str]) -> bool:
+    approver = os.environ.get("AGENT_PR_APPROVER")
+    held = ASK_LABEL in labels
+    if not held:
+        # Issue events run oldest first. Only the last change to this label determines who lifted the hold.
+        bot = os.environ.get("AGENT_PR_BOT")
+        for row in _pages(repo, f"issues/{pull}/events?per_page=100"):
+            event = row.get("event")
+            if not isinstance(event, str) or not event:
+                raise Stopped("failed", "github_answer_malformed")
+            if event in ("labeled", "unlabeled") and _label_name(_obj(row.get("label"))) == ASK_LABEL:
+                actor = _obj(row.get("actor")).get("login")
+                held = event == "labeled" or not actor or actor not in (approver, bot)
+    if not held or not approver:
+        return held
+    comments = _pages(repo, f"issues/{pull}/comments?per_page=100")
+    return not said_yes((Comment.model_validate(row) for row in comments), head, approver)
 
 
 def _verdicts(repo: Repository, pull: int, reviewers: Sequence[str]) -> list[tuple[str, str]]:
@@ -616,7 +644,10 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     pull = _obj(repo.repo(f"pulls/{args.pull}"))
     if reason := merge_refusal(pull, repo=repo, head=head):
         raise Stopped("refused", reason)
-    complexity = complexity_of(str(row.get("name")) for row in _rows(pull.get("labels")))
+    labels = [_label_name(row) for row in _rows(pull.get("labels"))]
+    if _person_merges(repo, args.pull, head, labels):
+        raise Stopped("refused", "person_merges")
+    complexity = complexity_of(labels)
     log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
     statuses = _rows(combined.get("statuses"))
