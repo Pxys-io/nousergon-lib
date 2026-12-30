@@ -1,0 +1,63 @@
+#!/bin/bash
+# Git supplies one update per line. Keep stdin for the repository's own hook.
+set -eu
+fail() { echo "pre-push: $1" >&2; exit 1; }
+here=$(dirname "$(realpath "$0")")
+tmp=$(mktemp -d) || fail "Cannot create the scan directory."
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/refs" || fail "Cannot read the updates."
+
+scan() {
+    local rules=$1 status=0
+    [[ -f $rules && -s $rules && -r $rules ]] || fail "Cannot read ${rules##*/}."
+    rm -f "$tmp/report"
+    gitleaks git --redact --config "$rules" --log-opts="$range" --exit-code 42 \
+        --report-format json --report-path "$tmp/report" </dev/null >/dev/null 2>&1 || status=$?
+    (( status == 0 || status == 42 )) || fail "Gitleaks failed to scan ${rules##*/}."
+    # Match the action's baseline identity even after a squash changes the SHA.
+    jq -rs --slurpfile baseline "$2" --argjson status "$status" '
+        def identity:
+            if (.RuleID | type == "string" and length > 0) and (.File | type == "string" and length > 0)
+               and ([.StartColumn, .EndColumn, .Entropy] | all(type == "number"))
+            then [.RuleID, .File, .StartColumn, .EndColumn, .Entropy]
+            else error("incomplete finding") end;
+        if length != 1 then error("missing report") end | .[0] |
+        if type != "array" or (length == 0) != ($status == 0)
+           or ($baseline | length != 1 or (.[0] | type != "array"))
+        then error("invalid report or baseline") end |
+        ($baseline[0] | map(identity)) as $accepted |
+        .[] | select(identity as $id | $accepted | index([$id]) == null) |
+        [.RuleID, .File, .StartLine, .Commit[:9]] | @tsv
+    ' "$tmp/report" > "$tmp/findings" 2>/dev/null || fail "Cannot read the scan report or baseline."
+    if [[ -s $tmp/findings ]]; then
+        cat "$tmp/findings" >&2
+        exit 1
+    fi
+}
+
+echo '[]' > "$tmp/empty"
+baseline=$tmp/empty
+if [[ -e .gitleaks-baseline.json || -L .gitleaks-baseline.json ]]; then
+    baseline=.gitleaks-baseline.json
+    [[ -f $baseline && -r $baseline ]] || fail "Cannot read the repository baseline."
+fi
+public=$(git config --bool nousergon.public 2>/dev/null) || [[ $? == 1 ]] || fail "Cannot read nousergon.public."
+while read -r ref local_oid remote_ref remote_oid; do
+    [[ $local_oid =~ ^[0-9a-f]+$ && $remote_oid =~ ^[0-9a-f]+$ ]] || fail "Invalid ref update."
+    [[ $local_oid =~ ^0+$ ]] && continue
+    command -v gitleaks >/dev/null || fail "Gitleaks is missing from PATH."
+    command -v jq >/dev/null || fail "jq is missing from PATH."
+    [[ $(git rev-parse --is-shallow-repository) == false ]] || fail "A full checkout is required."
+    head=$(git rev-parse --verify --quiet "$local_oid^{commit}") || fail "Cannot resolve the pushed commit."
+    range="--full-history $head --not"
+    if git remote get-url -- "$1" >/dev/null 2>&1; then range+=" --remotes=$1"; fi
+    if base=$(git rev-parse --verify --quiet "$remote_oid^{commit}"); then range+=" $base"; fi
+    read -ra revisions <<< "$range"
+    git rev-list "${revisions[@]}" >/dev/null 2>&1 || fail "Cannot read the outgoing history."
+    scan "$here/secrets.toml" "$baseline"
+    if [[ -e .gitleaks.toml || -L .gitleaks.toml ]]; then scan .gitleaks.toml "$baseline"; fi
+    if [[ $public == true ]]; then scan "$here/publication.toml" "$tmp/empty"; fi
+done < "$tmp/refs"
+
+hook=$(git rev-parse --git-common-dir)/hooks/pre-push
+if [[ -x $hook && ! $hook -ef $0 ]]; then "$hook" "$@" < "$tmp/refs"; fi

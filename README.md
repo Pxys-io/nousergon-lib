@@ -135,6 +135,10 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `private_repo_check` †: Refuse general code in a private repository.
 - `repo_lines` †: Count lines per repository.
 
+#### Before a push
+
+Set `core.hooksPath` to the absolute directory holding the packaged `pre-push` hook, `secrets.toml` and `publication.toml`. Git runs it even on versions before 2.54, without a per-repository pre-commit installation. It needs Gitleaks 8.30.1 and jq on PATH. It checks outgoing history with the shared and repository rules, honours the repository baseline, then runs any executable `.git/hooks/pre-push`. Set `git config nousergon.public true` to check publication rules too.
+
 ### Language models and documents
 
 - `sft`: Records for fine-tuning data.
