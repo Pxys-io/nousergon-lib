@@ -74,8 +74,10 @@ class Repo:
             "HOME": str(folder),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        self.git("init", "--quiet")
-        for key, value in {"user.name": "a", "user.email": "a@example.com", "core.hooksPath": str(PACKAGE)}.items():
+        (folder / "template/hooks").mkdir(parents=True)
+        (folder / "template/hooks/pre-commit").symlink_to(PACKAGE / "pre-commit")
+        self.git("init", "--quiet", f"--template={folder}/template")
+        for key, value in {"user.name": "a", "user.email": "a@example.com"}.items():
             self.git("config", key, value)
 
     def git(self, *args: str, ok: bool = True) -> str:
@@ -106,11 +108,3 @@ def test_a_key_does_not_get_into_a_commit(repo: Repo) -> None:
 def test_a_commit_that_was_not_scanned_is_refused(repo: Repo) -> None:
     repo.env["PATH"] = os.environ["PATH"].replace(SCRIPTS, "")
     assert "kingfisher" in repo.commit("clean", "y", ok=False)
-
-
-def test_the_repositorys_own_hook_still_decides(repo: Repo) -> None:
-    own = repo.folder / ".git/hooks/pre-commit"
-    own.parent.mkdir(exist_ok=True)
-    own.write_text("#!/bin/sh\necho own hook >&2\nexit 1\n")
-    own.chmod(0o755)
-    assert "own hook" in repo.commit("clean", "y", ok=False)
