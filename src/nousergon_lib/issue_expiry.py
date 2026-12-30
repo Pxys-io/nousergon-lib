@@ -77,15 +77,21 @@ class Settings(BaseModel):
     most: int = Field(gt=0)
 
 
-def root(things: Mapping[Key, Thing], key: Key, boundaries: set[Key]) -> Key:
+def root(things: Mapping[Key, Thing], key: Key, tracks: set[Key]) -> Key:
     """The highest issue of the family that GitHub's lists hold."""
     seen = {key}
-    while key not in boundaries and (one := things.get(key)) and one.parent:
-        if one.parent in seen or one.parent in boundaries:
+    while key not in tracks and (one := things.get(key)) and one.parent:
+        if one.parent in seen or one.parent in tracks:
             break
         key = one.parent
         seen.add(key)
     return key
+
+
+def _with_family(held: set[Key], roots: Mapping[Key, Key], ended: set[Key]) -> set[Key]:
+    """An issue whose week ended can give its family a home but cannot inherit one."""
+    families = {roots[key] for key in held}
+    return held | {key for key, family in roots.items() if key not in ended and family in families}
 
 
 def homes(reading: Reading, opened: Sequence[Thing], tracks: set[Key], settings: Settings,
@@ -106,10 +112,8 @@ def homes(reading: Reading, opened: Sequence[Thing], tracks: set[Key], settings:
                 or any(pull.is_open for pull in reading.naming.get(one.key, {}).values())):
             held.add(one.key)
 
-    boundaries = tracks | ended
-    roots = {one.key: root(reading.things, one.key, boundaries) for one in opened}
-    families = {roots[key] for key in held}
-    return {key for key, family in roots.items() if family in families}, roots, ended
+    roots = {one.key: root(reading.things, one.key, tracks) for one in opened}
+    return _with_family(held, roots, ended), roots, ended
 
 
 def _row(one: Thing, due: datetime | None) -> dict[str, object]:
@@ -122,23 +126,24 @@ def expire(github: GitHub, roots: Mapping[Key, Key], homeless: Sequence[Thing], 
            run_id: str) -> tuple[list[dict[str, object]], int, bool, list[Key]]:
     """Close what is due, keeping rows for remaining issues and the keys of unexplained sprint closes."""
     unexplained: list[Key] = []
+    held = {one.key for one in homeless
+            if _waiting(past[one.key], now.date()) or any(pull.is_open for pull in past[one.key].pulls)}
+    safe = _with_family(held, roots, ended)
     families: dict[Key, list[Thing]] = {}
     for one in sorted(homeless, key=lambda one: (one.created, one.key)):
-        families.setdefault(roots[one.key], []).append(one)
+        if one.key not in safe:
+            families.setdefault(roots[one.key], []).append(one)
     rows: list[dict[str, object]] = []
     closed = 0
     stopped = False
     for family in families.values():
-        if any(_waiting(past[one.key], now.date()) or any(pull.is_open for pull in past[one.key].pulls) for one in family):
-            continue
         due = {one.key: now if one.key in ended else (past[one.key].reopened or one.created) + DAY * settings.days
                for one in family if one.ours and AD_HOC not in one.labels}
-        if write is None or max(due.values(), default=now) > now:
-            rows += [_row(one, due.get(one.key)) for one in family]
-            continue
+        family_due = max(due.values(), default=now) <= now
         for one in family:
-            if one.key not in due or closed >= settings.most:
-                stopped = stopped or one.key in due
+            ready = one.key in due and (one.key in ended or family_due)
+            if write is None or not ready or closed >= settings.most:
+                stopped = stopped or (write is not None and ready)
                 rows.append(_row(one, due.get(one.key)))
                 continue
             latest = github.one(one.key)

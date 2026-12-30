@@ -158,6 +158,28 @@ def test_a_queue_or_family_hides_an_unfinished_week(world: World, run: Run) -> N
     assert run(36)["unexplained"].value == 0
 
 
+@pytest.mark.parametrize("home", ["assignment", "wait"])
+def test_an_ended_week_splits_siblings_that_share_a_home(world: World, run: Run, home: str) -> None:
+    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    child = world.add("a", 2)
+    under(child, "a", 1)
+    under(world.add("a", 3), "a", 1)
+    if home == "assignment":
+        child["assignees"] = [{"login": "ann"}]
+    else:
+        world.say(child, "Waiting for: the vendor until 2027-01-10")
+    _ = run(35)
+    assert is_open(world) == [2, 3]
+
+
+def test_a_recent_child_delays_the_close_of_an_unfinished_week(world: World, run: Run) -> None:
+    world.add("a", 1)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    world.now = T0 + timedelta(days=34)
+    under(world.add("a", 2), "a", 1)
+    _ = run(35)
+    assert is_open(world) == [2]
+
+
 def test_retry_after_a_comment_loses_the_unexplained_close(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
     world.add("a", 3)["milestone"] = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
     write = run.write
