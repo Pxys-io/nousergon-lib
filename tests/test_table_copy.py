@@ -14,6 +14,7 @@ from botocore.stub import ANY, Stubber
 from moto import mock_aws
 
 from nousergon_lib import table_copy
+from nousergon_lib.fleet_check_result import ALLOW_TEST_WRITES_ENV
 
 BUCKET = "example-bucket"
 
@@ -75,6 +76,53 @@ def test_the_list_is_of_the_same_moment_as_the_copy_and_a_wrong_query_is_not_rea
 
     assert run("SELECT name AS item, state FROM job") == ("ok", [{"item": "router", "state": "error"}])
     assert run("SELECT nothing FROM job") == ("unknown", [{"item": "router", "state": "error"}])
+
+
+@mock_aws
+@pytest.mark.parametrize("broken", ["SELECT private_column FROM job", "DROP TABLE job", "'  '"],
+                         ids=["missing-column", "would-change-the-next-list", "empty-query"])
+def test_two_readers_get_separate_lists_and_a_broken_query_leaves_only_its_own_list_old(
+        broken: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def copy(database_url: str, schema: str, target: Path) -> dict[str, int]:
+        with closing(sqlite3.connect(target)) as made:
+            made.execute("CREATE TABLE job AS SELECT 'router' AS name, 'error' AS state")
+        return {"job": 1}
+
+    monkeypatch.setenv("DATABASE_URL", "unused")
+    monkeypatch.setattr(table_copy, "copy", copy)
+    monkeypatch.setenv(ALLOW_TEST_WRITES_ENV, "1")
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=BUCKET)
+    query = tmp_path / "rows.yaml"
+
+    def run(first: str, second: str) -> int:
+        query.write_text(f"lists:\n  reader-1: {first}\n  other: {second}")
+        return table_copy.main(["--schema", "jobs", "--bucket", BUCKET, "--check-id", "table-copy",
+                                "--cadence-minutes", "60", "--grace-minutes", "5", "--rows-sql", str(query), "--publish"])
+
+    def read(name: str) -> bytes:
+        return s3.get_object(Bucket=BUCKET, Key=f"ops/checks/table-copy/{name}.json")["Body"].read()
+
+    assert run("SELECT name FROM job", "SELECT state FROM job") == 0
+    old = read("reader-1")
+    assert json.loads(old)["rows"] == [{"name": "router"}]
+    assert json.loads(read("other"))["rows"] == [{"state": "error"}]
+
+    assert run(broken, "SELECT count(*) AS total FROM job") == 1
+    assert read("reader-1") == old
+    assert json.loads(read("other"))["rows"] == [{"total": 1}]
+    [finding] = json.loads(read("latest"))["findings"]
+    assert "reader-1 unknown" in finding["detail"] and "private_column" not in finding["detail"]
+
+
+@pytest.mark.parametrize("config", ["sql: SELECT 1\nlists: {a: SELECT 2}", "lists: {}", "lists: [a]",
+                                    "lists: {a: SELECT 1}\nb: SELECT 2",
+                                    "lists: {../bad: SELECT 1}", "lists: {latest: SELECT 1}"])
+def test_ambiguous_empty_or_unsafe_lists_are_refused_before_writing(config: str, tmp_path: Path) -> None:
+    query = tmp_path / "rows.yaml"
+    query.write_text(config)
+    with pytest.raises(ValueError):
+        table_copy._queries(query, "table-copy")
 
 
 @pytest.mark.parametrize("option", ["--log-group", "--log-units-sql"])

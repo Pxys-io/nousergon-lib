@@ -12,9 +12,9 @@ run the old one, which says its age.
 With ``--log-group``, the query in ``--log-units-sql`` names failed units in its ``unit`` column, without .service.
 Before listing rows, add their last day of CloudWatch logs as ``failure_log``. A log failure leaves the copy available.
 
-``--rows-sql`` names a YAML file whose ``sql`` is one query for the finished copy. What it returns is stored beside the copy as
-``rows.json`` (:func:`nousergon_lib.run_check.store_rows`), for a reader that wants one list and no SQL, such as a job
-that starts an agent only when the list has something new.
+``--rows-sql`` names a YAML file with either ``sql``, one query stored as ``rows.json``, or ``lists``, a mapping from
+names to queries stored as ``<name>.json`` beside the copy. Names match ``[a-z][a-z0-9-]*`` except ``latest``, the verdict.
+A failed query leaves its previous list in place and the other queries still run.
 
 SQLite has fewer types than Postgres. Whole numbers and text stay as they are, any other number becomes a floating-point
 one, true and false become 1 and 0, a time its ISO text with the offset, a document its JSON, and the rest its text.
@@ -45,7 +45,7 @@ from krepis.rehearsal import namespaced_key, rehearsal_token
 from nousergon_lib.argument_pattern import argument_pattern
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.required_env import required_env
-from nousergon_lib.run_check import Measurement, run_check, store_rows
+from nousergon_lib.run_check import DEFAULT_ROWS_NAME, Measurement, rows_key, run_check, store_rows
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -113,13 +113,35 @@ def copy(database_url: str, schema: str, target: Path) -> dict[str, int]:
 
 def listed(file: Path, query: str) -> list[dict[str, object]]:
     """What the query returns from the copy, one mapping for each row."""
-    with closing(sqlite3.connect(file)) as made:
+    with closing(sqlite3.connect(f"{file.resolve().as_uri()}?mode=ro", uri=True)) as made:
         made.row_factory = sqlite3.Row
-        return [dict(cast("sqlite3.Row", row)) for row in made.execute(query)]
+        cursor = made.execute(query)
+        if cursor.description is None:
+            raise ValueError("expected a query returning rows")
+        return [dict(cast("sqlite3.Row", row)) for row in cursor]
 
 
 def _query(path: Path) -> str:
     return cast("dict[str, str]", safe_load_unique(path.read_text(encoding="utf-8")))["sql"]
+
+
+def _queries(path: Path, check_id: str) -> dict[str, object]:
+    loaded = safe_load_unique(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("expected a mapping")
+    config = cast("dict[str, object]", loaded)
+    if "sql" in config and "lists" not in config:
+        return {DEFAULT_ROWS_NAME: config["sql"]}
+    if set(config) != {"lists"}:
+        raise ValueError("expected either sql or lists")
+    queries = config["lists"]
+    if not isinstance(queries, dict) or not queries:
+        raise ValueError("expected a nonempty mapping of lists")
+    for name in cast("dict[object, object]", queries):
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+            raise ValueError("invalid list name")
+        _ = rows_key(check_id, name)
+    return cast("dict[str, object]", queries)
 
 
 class _Event(TypedDict):
@@ -199,13 +221,20 @@ def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetim
             detail = f"{len(rows)} tables, {sum(rows.values())} rows, {file.stat().st_size / 2**20:.1f} MiB"
             if publish:
                 cast("_S3", importlib.import_module("boto3").client("s3")).upload_file(str(file), bucket, key)
+            state = "ok"
             if rows_sql is not None:
-                found = listed(file, _query(rows_sql))
-                # store_rows prints the entire result on a dry run, which could include log lines.
-                if publish or log_group is None:
-                    store_rows(check_id, found, bucket=bucket, now=now, publish=publish)
-                detail += f", {len(found)} rows listed"
-        state = "ok"
+                for name, query in _queries(rows_sql, check_id).items():
+                    try:
+                        if not isinstance(query, str):
+                            raise ValueError("expected SQL text")
+                        found = listed(file, query)
+                        # store_rows prints the entire result on a dry run, which could include log lines.
+                        if publish or log_group is None:
+                            store_rows(check_id, found, bucket=bucket, now=now, publish=publish, name=name)
+                        detail += f", {len(found)} rows listed ({name})"
+                    except Exception as exc:  # noqa: BLE001 - one list must not hold up another
+                        state = "unknown"
+                        detail += f", {name} unknown: {failure_location(exc)}"
     except Exception as exc:  # noqa: BLE001 - what was not replaced stays, and says its age
         state, detail = "unknown", f"not finished: {failure_location(exc)}"
     step_log(check_id, "copy", run_id, state=state, detail=detail)
@@ -220,7 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--check-id", required=True)
     _ = parser.add_argument("--cadence-minutes", type=int, required=True, help="minutes between scheduled runs")
     _ = parser.add_argument("--grace-minutes", type=int, required=True, help="minutes a run may be late")
-    _ = parser.add_argument("--rows-sql", type=Path, help="YAML file with an sql query for the copy, stored as rows.json")
+    _ = parser.add_argument("--rows-sql", type=Path, help="YAML file with sql for rows.json or lists of named queries")
     _ = parser.add_argument("--log-group", help="CloudWatch Logs group for failed units")
     _ = parser.add_argument("--log-units-sql", type=Path, help="YAML file with an sql query for failed units")
     _ = parser.add_argument("--publish", action="store_true", help="store and publish; only the scheduled unit does")
