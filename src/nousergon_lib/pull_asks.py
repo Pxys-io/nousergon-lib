@@ -17,15 +17,20 @@ from urllib.parse import quote
 
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt
 
-from nousergon_lib.agent_pr import GREEN
+from nousergon_lib.agent_pr import not_green
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GITHUB_API, api_json
+from nousergon_lib.merge_queue import required_contexts
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 
 MAX_AGE = timedelta(hours=2)
 PAGE = 100
+
+
+class _Account(BaseModel):
+    type: Literal["Organization", "User"]
 
 
 class _Page(BaseModel):
@@ -39,6 +44,36 @@ class _Search(_Page):
 
 class _Checks(_Page):
     check_runs: list[dict[str, object]]
+
+
+class _Statuses(_Page):
+    statuses: list[dict[str, object]]
+
+
+class _StatusContext(BaseModel):
+    context: Name
+
+
+class _Status(_StatusContext):
+    state: Literal["error", "failure", "pending", "success"]
+
+
+class _Ruleset(BaseModel):
+    id: StrictInt
+    enforcement: Literal["active", "disabled", "evaluate"]
+
+
+class _Rule(BaseModel):
+    type: Name
+    parameters: dict[str, object] | None = None
+
+
+class _RulesetDetail(BaseModel):
+    rules: list[_Rule]
+
+
+class _RequiredChecks(BaseModel):
+    required_status_checks: list[_StatusContext]
 
 
 class _Hit(BaseModel):
@@ -80,16 +115,19 @@ class _Event(BaseModel):
     label: _Label | None = None
 
 
-def _counted(get: Get, path: str, *, search: bool = False) -> Iterator[dict[str, object]]:
-    """Search and check runs wrap their lists. Refuse partial results, including GitHub's search limit."""
+def _counted(get: Get, path: str, key: Literal["items", "statuses", "check_runs"]) -> Iterator[dict[str, object]]:
+    """Refuse partial results, including GitHub's search limit."""
     total, seen, page = None, 0, 1
     while total is None or seen < total:
-        body, _ = get(f"{path}&per_page={PAGE}&page={page}")
-        if search:
+        body, _ = get(f"{path}{'&' if '?' in path else '?'}per_page={PAGE}&page={page}")
+        if key == "items":
             found = _Search.model_validate(body)
             if found.incomplete_results or found.total_count > 1000:
                 raise ValueError("incomplete search")
             count, items = found.total_count, found.items
+        elif key == "statuses":
+            combined = _Statuses.model_validate(body)
+            count, items = combined.total_count, combined.statuses
         else:
             checks = _Checks.model_validate(body)
             count, items = checks.total_count, checks.check_runs
@@ -111,9 +149,11 @@ def _owner(text: str) -> str:
 def _pulls(get: Get, owner: str, label: str) -> Iterator[tuple[str, int]]:
     if not label.strip() or re.search(r'["\r\n]', label):
         raise ValueError("invalid search")
-    query = quote(f'user:{owner} is:pr is:open label:"{label}"', safe="")
+    account = _Account.model_validate(get(f"/users/{owner}")[0])
+    qualifier = "org" if account.type == "Organization" else "user"
+    query = quote(f'{qualifier}:{owner} is:pr is:open label:"{label}"', safe="")
     seen: set[tuple[str, int]] = set()
-    for item in _counted(get, f"/search/issues?q={query}", search=True):
+    for item in _counted(get, f"/search/issues?q={query}", "items"):
         hit = _Hit.model_validate(item)
         prefix = f"{GITHUB_API}/repos/"
         repo = hit.repository_url.removeprefix(prefix)
@@ -126,21 +166,43 @@ def _pulls(get: Get, owner: str, label: str) -> Iterator[tuple[str, int]]:
         yield repo, hit.number
 
 
-def _checks(get: Get, repo: str, sha: str) -> list[_Check]:
-    newest: dict[str, _Check] = {}
-    seen: set[int] = set()
-    for item in _counted(get, f"/repos/{repo}/commits/{sha}/check-runs?filter=all"):
+def _checks(get: Get, repo: str, sha: str) -> tuple[bool, _Check | None]:
+    """Whether checks allow an ask, and the failed workflow the owner must rerun."""
+    commit = f"/repos/{repo}/commits/{sha}"
+    runs: dict[int, _Check] = {}
+    for item in _counted(get, f"{commit}/check-runs?filter=all", "check_runs"):
         check = _Check.model_validate(item)
         if (check.status == "completed") != (check.conclusion is not None):
             raise ValueError("inconsistent check status")
-        if check.id in seen:
+        if check.id in runs:
             raise ValueError("repeated check run")
-        seen.add(check.id)
-        if check.name not in newest or check.id > newest[check.name].id:
-            newest[check.name] = check
-    if not newest:
+        runs[check.id] = check
+    statuses = [_Status.model_validate(item) for item in _counted(get, f"{commit}/status", "statuses")]
+    if len({status.context for status in statuses}) != len(statuses):
+        raise ValueError("repeated combined status")
+    if not runs and not statuses:
         raise ValueError("no check has reported")
-    return [check for check in newest.values() if check.status != "completed" or check.conclusion not in GREEN]
+
+    def api(path: str) -> object:
+        if path.endswith("/rulesets"):
+            return [_Ruleset.model_validate(item).model_dump() for item in pages(get, path)]
+        body = get(path)[0]
+        if "/rulesets/" in path:
+            for rule in _RulesetDetail.model_validate(body).rules:
+                if rule.type == "required_status_checks":
+                    _ = _RequiredChecks.model_validate(rule.parameters)
+        return body
+
+    waiting = not_green((run.model_dump() for run in runs.values()), (s.model_dump() for s in statuses),
+                        required_contexts(repo, api=api))
+    if not waiting:
+        return True, None
+    if waiting != ["principles"] or any(s.state != "success" for s in statuses):
+        return False, None
+    # Only a real failed run can be rerun. A missing context has no run.
+    latest = max((r for r in runs.values() if r.name == waiting[0] and r.conclusion != "skipped"),
+                 key=lambda r: r.id, default=None)
+    return (True, latest) if latest and latest.conclusion == "failure" else (False, None)
 
 
 def _command(repo: str, number: int, sha: str, check: _Check) -> str:
@@ -191,9 +253,8 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     if not pull.mergeable:
         return "conflict"
     sha = pull.head.sha
-    failed = _checks(get, repo, sha)
-    if any(check.name != "principles" or check.status != "completed" or check.conclusion != "failure"
-           for check in failed):
+    ready, failed = _checks(get, repo, sha)
+    if not ready:
         return "checks"
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
@@ -202,7 +263,7 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     return {
         "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
         "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
-        "command": _command(repo, number, sha, failed[0]) if failed else None, "since": _since(get, repo, number, label),
+        "command": _command(repo, number, sha, failed) if failed else None, "since": _since(get, repo, number, label),
     }
 
 

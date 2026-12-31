@@ -22,6 +22,8 @@ ARGS = ["--owner", "acme", "--label", "ask:merge", "--reviewer", "reviewer", "--
 SHA = "a" * 40
 REPO = "/repos/acme/widgets"
 CHECKS = f"{REPO}/commits/{SHA}/check-runs"
+STATUS = f"{REPO}/commits/{SHA}/status"
+PROTECTION = f"{REPO}/branches/main/protection"
 PULL = f"{REPO}/pulls/1"
 URL = "https://github.com/acme/widgets"
 SINCE = "2026-01-02T00:00:00Z"
@@ -45,7 +47,8 @@ def add_pull(replies: Replies, number: int, **changes: object) -> None:
 
 @pytest.fixture
 def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[Replies]:
-    replies: Replies = {"/search/issues": [], CHECKS: [check(1, "success")]}
+    replies: Replies = {"/users/acme": {"type": "Organization"}, "/search/issues": [], CHECKS: [check(1, "success")],
+                        STATUS: [], f"{REPO}/rulesets": [], PROTECTION: {"required_status_checks": {"contexts": ["build"]}}}
     add_pull(replies, 1)
 
     def api(method: str, path: str, token: str) -> tuple[object, str]:
@@ -62,8 +65,11 @@ def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[Replies]:
         rows = data[first:first + size]
         link = '<next>; rel="next"' if first + size < len(data) else ""
         if url.path == "/search/issues":
-            assert query["q"] == ['user:acme is:pr is:open label:"ask:merge"']
+            scope = replies.get("scope", "org")
+            assert query["q"] == [f'{scope}:acme is:pr is:open label:"ask:merge"']
             return {"items": rows, "total_count": len(data), "incomplete_results": replies.get("partial", False)}, link
+        if url.path == STATUS:
+            return {"statuses": rows, "total_count": len(data)}, link
         if url.path == CHECKS:
             assert query["filter"] == ["all"]
             return {"check_runs": rows, "total_count": len(data)}, link
@@ -214,3 +220,65 @@ def test_a_rejected_owner_leaks_into_the_record_or_exit_text(capsys: pytest.Capt
         pull_asks.main([*ARGS, "--owner", "secret/value"])
     captured = capsys.readouterr()
     assert "secret" not in captured.err + captured.out
+
+
+def test_personal_repositories_disappear_from_an_organization_search(github: Replies) -> None:
+    github["/users/acme"]["type"] = "User"
+    github["scope"] = "user"
+    assert pull_asks.main(ARGS) == 0
+    assert len(published("rows")["rows"]) == 1
+
+
+@pytest.mark.parametrize("conclusion", ["failure", None])
+def test_a_skipped_rerun_hides_a_failed_or_running_build(github: Replies, conclusion: str | None) -> None:
+    github[CHECKS] = [check(2, "skipped"), check(1, conclusion)]
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"] == []
+    assert "1 checks" in published("latest")["summary"]
+
+
+@pytest.mark.parametrize("state", ["failure", "pending", "error", None])
+def test_a_bad_or_missing_required_status_allows_a_merge(github: Replies, state: str | None) -> None:
+    github[PROTECTION]["required_status_checks"]["contexts"].append("external")
+    if state:
+        github[STATUS] = [{"context": "external", "state": state}]
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"] == []
+    assert "1 checks" in published("latest")["summary"]
+
+
+def test_a_principles_rerun_cannot_fix_a_failed_commit_status(github: Replies) -> None:
+    github[CHECKS].append(check(2, "failure", "principles"))
+    github[STATUS] = [{"context": "principles", "state": "failure"}]
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"] == []
+
+
+@pytest.mark.parametrize("path", ["/users/acme", STATUS, PROTECTION, f"{REPO}/rulesets"])
+def test_an_unreadable_merge_requirement_clears_the_list(github: Replies, path: str) -> None:
+    assert pull_asks.main(ARGS) == 0
+    before = published("rows")
+    del github[path]
+    assert pull_asks.main(ARGS) == 1
+    assert published("rows") == before
+
+
+def test_a_missing_ruleset_context_is_mistaken_for_a_rerunnable_failure(github: Replies) -> None:
+    github[f"{REPO}/rulesets"] = [{"id": 7, "enforcement": "active"}]
+    github[f"{REPO}/rulesets/7"] = {"rules": [{"type": "required_status_checks",
+        "parameters": {"required_status_checks": [{"context": "principles"}]}}]}
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"] == []
+    assert "1 checks" in published("latest")["summary"]
+    github[STATUS] = [{"context": "principles", "state": "success"}]
+    assert pull_asks.main(ARGS) == 0
+    assert published("rows")["rows"][0]["step"] == "button"
+
+
+def test_a_partial_ruleset_silently_drops_required_checks(github: Replies) -> None:
+    assert pull_asks.main(ARGS) == 0
+    before = published("rows")
+    github[f"{REPO}/rulesets"] = [{"id": 7, "enforcement": "active"}]
+    github[f"{REPO}/rulesets/7"] = {"rules": [{"type": "required_status_checks"}]}
+    assert pull_asks.main(ARGS) == 1
+    assert published("rows") == before
