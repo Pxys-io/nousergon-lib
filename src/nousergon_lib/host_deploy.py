@@ -746,7 +746,7 @@ def step(name: str, config: Path, alarm: Path | None, *, candidate: bool = False
     if name == "deploy":
         release, started = spec(block, candidate=candidate), time.time()
         deployer = host_release.Deployer(release)
-        store = _print_result if candidate else host_release.publisher(release, deployer.findings)
+        store = _print_result if candidate else host_release.publisher(release, deployer=deployer)
 
         def publish(status: str, summary: str) -> None:  # called under the deploy lock, whatever the result
             deploy_idle.forget(block.root)

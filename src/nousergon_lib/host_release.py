@@ -67,15 +67,16 @@ import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final, Literal, Protocol, TypedDict, cast, get_args
 
 from pydantic import TypeAdapter
 from typing_extensions import Required
 
+from nousergon_lib import fleet_check_result
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
-    emit_result,
     failure_location,
     key_for,
 )
@@ -338,6 +339,9 @@ class ReleaseSpec:
     def checkout(self) -> Path:
         return self.root / "source"
 
+    def pin(self, release: Path) -> ReleasePin:
+        return self.load_pin(release / "config" / self.config_path.name)
+
 
 class ContractMetric(TypedDict):
     namespace: str
@@ -513,13 +517,17 @@ class Finding(TypedDict, total=False):
     since: str
 
 
-def publisher(spec: ReleaseSpec, findings: Sequence[Finding] = ()) -> Publish:
+def publisher(
+    spec: ReleaseSpec, findings: Sequence[Finding] = (), *, deployer: Deployer | None = None
+) -> Publish:
     """Publish the envelope, with the run's typed findings as they stand when it is sent, and a
     binary deploy-ok metric for each deploy result. Both are tried; it raises unless both were stored."""
     declared = contract(spec.product, spec.metric_namespace)
+    if deployer is not None:
+        findings = deployer.findings
 
     def publish(status: str, summary: str) -> None:
-        stored = emit_result(
+        envelope = fleet_check_result.build(
             check_id=declared["component_id"],
             label=f"{spec.product.title()} deploy",
             status=status,
@@ -527,6 +535,27 @@ def publisher(spec: ReleaseSpec, findings: Sequence[Finding] = ()) -> Publish:
             cadence_minutes=declared["interval_minutes"],
             findings=[dict(finding) for finding in findings],
         )
+        # Activation and rollback replace the symlink. Refreshing installed.json after a
+        # worker restart leaves the link's own timestamp alone.
+        current = spec.root / "current"
+        with suppress(OSError, ValueError, RuntimeError):
+            proof = Proof.read(spec.root)
+            release = linked(current)
+            if (
+                proof
+                and release
+                and (deployer is None or deployer.observed == proof)
+                and release.name == proof.release
+                and release.parent == (spec.root / "releases").resolve()
+                and Activation.read(spec.root) is None
+            ):
+                pin = spec.pin(release)
+                if pin.package.strip() and pin.version.strip():
+                    since = datetime.fromtimestamp(current.lstat().st_mtime, timezone.utc)
+                    envelope.update(
+                        release={"package": pin.package, "version": pin.version}, live_since=since.isoformat()
+                    )
+        stored = fleet_check_result.emit(envelope)
         boto3 = cast(_Boto3, importlib.import_module("boto3"))
         _ = boto3.client("cloudwatch", region_name=spec.metric_region).put_metric_data(
             Namespace=declared["metric"]["namespace"],
@@ -796,6 +825,8 @@ class Deployer:
     #: Raises and clears the alert of one failure class; None sends none. It never stops a run.
     alert: Alert | None = None
     run_id: str = field(init=False)
+    #: An earlier installation proof cannot speak for a failed or skipped observation this run.
+    observed: Proof | None = field(init=False, default=None)
     #: This run's typed envelope findings.
     findings: list[Finding] = field(init=False, default_factory=list)
 
@@ -919,7 +950,7 @@ class Deployer:
                 raise Refused(f"qualification command {number} exited {failure.returncode}") from None
 
     def pin(self, release: Path) -> ReleasePin:
-        return self.spec.load_pin(release / "config" / self.spec.config_path.name)
+        return self.spec.pin(release)
 
     def units(self, release: Path) -> Units | None:
         """What `release` declares; None for a staged release."""
@@ -1192,6 +1223,7 @@ class Deployer:
         worker's. Two answers of systemd are not used: is-enabled is yes for a template instance whose
         enablement link is gone, and in 255 NeedDaemonReload is yes on every unit once any file of the
         host has changed. It reloads first instead, so what it shows is what the files say now."""
+        self.observed = None
         units = self.units(release)
         if units:
             _ = self.run(["systemctl", "daemon-reload"])
@@ -1231,7 +1263,8 @@ class Deployer:
             raise Unproven("health.report names a process that is no worker's main process")
         if observation.config != self.config(release):
             raise Unproven("health.report names another release than the current one")
-        return Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
+        self.observed = Proof(release.name, links, self.boot_id.read_text().strip(), invocations)
+        return self.observed
 
     def ready(self, release: Path, limit: float, *at_once: type[Unproven]) -> tuple[Proof, float]:
         """The first proof `release` gives within `limit` seconds, and how long it took. What `at_once`
@@ -1497,6 +1530,7 @@ class Deployer:
         superseded by a newer head. The one `ok` is returned only for the head's release observed
         live, installed as it was when it was proven; `main` publishes it as an error when `tend`
         left a problem to report. A record still open at the end is reported."""
+        self.observed = None
         self.findings.clear()
         try:
             try:
@@ -1841,7 +1875,7 @@ def main(
                 deployer.log("deploy", "failed", reason=summary)
                 with suppress(OSError):  # a full disk must not keep the failure from being published
                     write_record(deployer.problem, summary)
-            (publish or publisher(spec, deployer.findings))(status, summary)
+            (publish or publisher(spec, deployer=deployer))(status, summary)
             deployer.problem.unlink(missing_ok=True)
     except Exception as failure:  # its text never leaves: an AWS refusal names the account
         deployer.log("run", "failed", reason=reason(failure))
