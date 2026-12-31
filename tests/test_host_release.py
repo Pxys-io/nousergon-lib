@@ -2014,11 +2014,11 @@ def test_a_second_product_keeps_its_commands_assets_and_signals_separate(
             assert (service, region_name) == ("cloudwatch", "other-region")
             return CloudWatch()
 
-    def emit(**envelope: object) -> str:
+    def emit(envelope: dict[str, object]) -> str:
         sent.append(envelope)
         return "stored"
 
-    monkeypatch.setattr(deploy, "emit_result", emit)
+    monkeypatch.setattr(deploy.fleet_check_result, "emit", emit)
     monkeypatch.setattr(deploy.importlib, "import_module", lambda _: Boto3())
     worker = host.deployer()
     worker.spec = replace(
