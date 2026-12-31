@@ -65,7 +65,9 @@ def board(monkeypatch):
         yield fake
 
 
-def test_ready_issue_closed_as_not_planned_names_each_stale_source_once(board):
+@pytest.mark.parametrize("shipru", [_SHIPRU, {"table": "issue", "item": "acme/app#7:acme/target", "stage": "ready"}])
+def test_ready_issue_closed_as_not_planned_names_each_stale_source_once(board, shipru):
+    board.records["shipru"]["rows"] = [shipru]
     board.records["ledger"]["rows"] = [_LEDGER, _LEDGER]
     board.answer = _CLOSED
     findings = board.run(ATTENTION_EXIT)

@@ -86,6 +86,8 @@ def _issue(row: _Row, owner: str | None) -> str:
     key = _text(ref)
     if match := _ISSUE.fullmatch(key):
         key = f"{match[1]}#{match[2]}"
+    elif "issue" not in row and row.get("table", row.get("kind")) == "issue":
+        key = key.partition(":")[0]
     if row.get("url"):
         match = _ISSUE.fullmatch(_text(row["url"]))
         if not match:
